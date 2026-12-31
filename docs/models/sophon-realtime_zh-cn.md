@@ -3,15 +3,15 @@
 [← 返回模型索引](README_zh-cn.md) | [English](sophon-realtime.md)
 
 Adventists AI 的 Sophon-Realtime-4B-Flash 用中文和英文进行语音对话。它直接听用户的声音，不先转写成文字；从听到的内容判断用户
-是否已经说完；回复一边写一边说。用户随时可以打断它。更大的后继型号 [Sophon-Realtime v2 29B](sophon-realtime-v2_zh-cn.md) 还能边想边说，
-并调用函数。
+是否已经说完；回复一边写一边说。用户随时可以打断它。更大的后继型号 [Sophon-Realtime v2 29B](sophon-realtime-v2_zh-cn.md) 还能边想边说、
+看图片、写下用户说的话，并调用函数。
 
 它由三部分组成，在同一块设备上一起运行：
 
 - **thinker**：微调过的 Qwen3-4B，负责写回复。作为模型加载的 GGUF 就是它；
 - **ear**：Qwen3-ASR 的音频编码器加一个投影器，把语音变成 thinker 的输入行。`--mmproj` 指定的就是它；
 - **talker**：微调过的 Qwen3-TTS 解码器，带编码预测器（code predictor）与编解码器（codec），把文本说出来。TensorSharp 会在
-  ear 旁边找到它和音色文件。
+  ear 旁边找到它和音色文件。从录音中提取音色的编码器也在它的文件里。
 
 | 属性 | 值 |
 |---|---|
@@ -20,7 +20,7 @@ Adventists AI 的 Sophon-Realtime-4B-Flash 用中文和英文进行语音对话�
 | 输入 | 文本；语音：在 `/v1/realtime` 上为实时流，在其他路由上为 WAV、MP3 或 Ogg Vorbis 片段 |
 | 输出 | 文本；24 kHz 语音 |
 | 语言 | 中文、英文 |
-| 音色 | `chelsie`（默认）与 `brand`，各有一个中文向量和一个英文向量 |
+| 音色 | `chelsie`（默认）与 `brand`，各有一个中文向量和一个英文向量；以及[由录音制作的音色](sophon-realtime-v2_zh-cn.md#用录音制作音色) |
 | 实时对话 | [`/v1/realtime`](../../TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md#实时语音对话v1realtime)，即 WebSocket 上的 OpenAI Realtime 协议 |
 | 思考 | `<think>`，不请求则关闭 |
 | 工具调用 | 协议可用，但这个 4B thinker 没有为此训练过（见[限制](#限制)） |
@@ -41,7 +41,9 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/s
 - `ws://localhost:5000/v1/realtime` 上的实时对话。OpenAI 的 SDK 与 Microsoft.Extensions.AI 的 `IRealtimeClient` 无需改动即可
   连接，见 [C# 与 Python 示例](../../TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md#实时语音对话v1realtime)；
 - `/v1/audio/speech` 上的语音合成；
-- `/v1/chat/completions`、`/v1/responses` 与 Web UI（**Speak replies**）中的语音提问和语音回复。
+- `/v1/chat/completions`、`/v1/responses` 与 Web UI（**Speak replies**）中的语音提问和语音回复；
+- 用录音制作音色，方法与 [v2](sophon-realtime-v2_zh-cn.md#用录音制作音色) 相同：3 到 12 秒的录音就能制作一个有名称的音色。只能使用你自己的
+  声音，或者声音的主人已经同意你使用的声音。两个模型都能用对方制作的音色说话。
 
 从文件读入一个问题，把回答写入另一个文件：
 
@@ -170,8 +172,8 @@ Q4_K_M 为 93%。原始回复的平均负对数似然：BF16 为 0.221，Q8_0 �
 
 这个模型没有自己的引擎：
 
-- thinker 是一个 `StandardDecoderModel`，使用所有解码器共用的图 IR、连续批处理、前缀缓存与张量执行器。ear、编码预测器与编解码器是同一批
-  执行器上的 `NetworkGraph` 程序。编解码器的 SnakeBeta 激活函数是图运算 `Snake`，每个执行器都实现了它。
+- thinker 是一个 `StandardDecoderModel`，使用所有解码器共用的图 IR、连续批处理、前缀缓存与张量执行器。ear、编码预测器、编解码器与音色编码器
+  是同一批执行器上的 `NetworkGraph` 程序。编解码器的 SnakeBeta 激活函数是图运算 `Snake`，每个执行器都实现了它。
 - ear 每次编码 8 秒，并记住最近编码过的内容，因此用户继续说话时，只需重新编码最后的 8 秒。
 - 语音轮次就是一个提示，其中的 `<|audio|>` 位置填入 ear 的输出行，每 160 ms 一行。询问一轮是否结束，是一个只有提示的请求，答案从最后的
   logits 读出，因此它会与引擎正在做的其他工作合批。
@@ -194,8 +196,8 @@ Q4_K_M 为 93%。原始回复的平均负对数似然：BF16 为 0.221，Q8_0 �
 - **知识。** 它是一个 4B 模型。需要答案准确时，原项目建议使用其更大的模型。知识库按用户输入的文字检索；语音提问没有文字，因此检索不到内容。
 - **时间。** 它不知道现在几点，被问到时多半回答听不见你说话：中文 30 次中有 19 次，英文 30 次中有 25 次；原项目的服务对同样的录音也给出同样的
   回答。在自己的指令中写明时间之后，90 次回答全部说对了。
-- **音色。** 只有发布的四个向量。talker 能够克隆声音，TensorSharp 没有提供这个功能。
+- **由录音制作的音色**只用合成语音的安静录音测试过（见[测量结果](sophon-realtime-v2_zh-cn.md#用录音制作音色)）。
 - **其他语言。** talker 还有德语、西班牙语、法语、意大利语、日语、韩语、葡萄牙语和俄语的语言代码。这些代码会传给它，但效果没有检查过。
 - **声音标签。** 回复中可能带有 `[laughter]` 或 `<strong>…</strong>` 这样的标签。它们影响说话的方式，并留在转写文本里；显示时请自行去掉。
 - **单设备。** 使用 `--tp` 或 `--layer-split` 时 thinker 可以加载，但不能说话。
-- **图像。** 发布的 4B 模型不接受图像，尽管它的系统提示说它看得见。
+- **图像。** 发布的 4B 模型不接受图像，尽管它的系统提示说它看得见。[v2](sophon-realtime-v2_zh-cn.md#图片) 可以。

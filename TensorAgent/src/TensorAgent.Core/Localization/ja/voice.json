@@ -1,0 +1,22 @@
+{
+  "voice.title": "録音から作る声",
+  "voice.name": "名前",
+  "voice.consent": "これは自分の声です。または、話している本人から使用の許可を得ています。",
+  "voice.record": "● 録音",
+  "voice.stop": "■ 停止 · {seconds} 秒",
+  "voice.choose": "録音を選ぶ…",
+  "voice.make": "声を作る",
+  "voice.making": "声を作っています…",
+  "voice.made": "「{name}」が使えるようになりました。",
+  "voice.delete": "削除",
+  "voice.deleteForGood": "完全に削除しますか？",
+  "voice.deleteNamed": "声「{name}」を削除",
+  "voice.close": "閉じる",
+  "voice.how": "録音の声で返答を読み上げられます。静かな場所で、一人がはっきり話している {least}～{most} 秒の録音を用意してください。",
+  "voice.example": "たとえばこの文を読んでください：「昼ごはんのあと日が差してきたので、川沿いを歩いてコーヒーを二つ買い、来年の夏はどこへ行こうかと話しました。」",
+  "voice.noMicrophone": "ブラウザーがマイクの使用を許すのは、localhost または HTTPS のページだけです。",
+  "voice.noRecording": "このアプリはここでは録音できません。代わりに録音を選んでください。",
+  "voice.microphoneRefused": "マイクが許可されていません。このページに許可してから、もう一度お試しください。",
+  "voice.microphoneMissing": "マイクが見つかりません。",
+  "voice.microphoneFailed": "マイクを使えませんでした：{error}"
+}

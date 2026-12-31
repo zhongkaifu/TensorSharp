@@ -603,7 +603,8 @@ public sealed class WebUiRoutesTests : IDisposable
             + TensorAgent.Core.Localization.PageStrings.Tag() + "\n";
         const string tag = "\n<link rel=\"stylesheet\" href=\"/mask-editor.css\">\n"
             + "<script src=\"/mask-editor.js\"></script>\n<script src=\"/tensoragent.js\"></script>\n"
-            + "<link rel=\"stylesheet\" href=\"/studio.css\"><script src=\"/studio.js\"></script>\n";
+            + "<link rel=\"stylesheet\" href=\"/studio.css\"><script src=\"/studio.js\"></script>\n"
+            + "<link rel=\"stylesheet\" href=\"/voice.css\"><script src=\"/voice.js\"></script>\n";
         string text = Encoding.UTF8.GetString(served);
         Assert.Contains(tag, text, StringComparison.Ordinal);
         Assert.Contains(head, text, StringComparison.Ordinal);
@@ -643,6 +644,8 @@ public sealed class WebUiRoutesTests : IDisposable
     [Theory]
     [InlineData("mask-editor.js", "text/javascript", "window.TensorSharpMaskEditor")]
     [InlineData("mask-editor.css", "text/css", ".ts-mask-modal")]
+    [InlineData("voice.js", "text/javascript", "window.TensorSharpVoice")]
+    [InlineData("voice.css", "text/css", ".ts-voice")]
     public async Task TheSelectionEditorShipsThroughTheSameLoopbackHost(string asset, string contentType, string marker)
     {
         _server.StaticRoot = Path.Combine(_root, "webui");

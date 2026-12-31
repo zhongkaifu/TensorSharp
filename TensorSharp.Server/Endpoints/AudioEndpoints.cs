@@ -13,8 +13,8 @@ using TensorSharp.Server.ProtocolAdapters;
 namespace TensorSharp.Server.Endpoints;
 
 /// <summary>
-/// OpenAI's audio routes (transcriptions, translations, speech) and a music route, served by
-/// whichever audio model is loaded (Whisper, Kokoro, ACE-Step).
+/// OpenAI's audio routes (transcriptions, translations, speech, custom voices) and a music route, served by
+/// whichever audio model is loaded (Whisper, Kokoro, ACE-Step, a language model that speaks).
 /// </summary>
 public static class AudioEndpoints
 {
@@ -29,6 +29,9 @@ public static class AudioEndpoints
         endpoints.MapPost("/v1/audio/speech",
             (HttpRequest req, AudioAdapter adapter) => adapter.SpeechAsync(req))
             .DisableRequestTimeout();
+        endpoints.MapGet("/v1/audio/voices", (AudioAdapter adapter) => adapter.ListVoices());
+        endpoints.MapPost("/v1/audio/voices", (HttpRequest req, AudioAdapter adapter) => adapter.CreateVoiceAsync(req));
+        endpoints.MapDelete("/v1/audio/voices/{id}", (HttpRequest req, string id, AudioAdapter adapter) => adapter.DeleteVoice(req, id));
         endpoints.MapPost("/v1/audio/music",
             (HttpRequest req, AudioAdapter adapter) => adapter.MusicAsync(req))
             .DisableRequestTimeout();

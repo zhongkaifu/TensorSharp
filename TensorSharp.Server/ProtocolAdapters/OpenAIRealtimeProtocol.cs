@@ -262,6 +262,8 @@ internal sealed partial class OpenAIRealtimeProtocol
     {
         RealtimeContentKind.InputText => new { type = "input_text", text = content.Text },
         RealtimeContentKind.OutputText => new { type = "output_text", text = content.Text },
+        RealtimeContentKind.InputImage when content.Image != null => new { type = "input_image", image_url = $"data:{content.ImageType};base64,{Convert.ToBase64String(content.Image)}" },
+        RealtimeContentKind.InputImage => new { type = "input_image" },
         RealtimeContentKind kind when content.Audio != null => new { type = AudioType(kind), audio = content.Audio, transcript = content.Text },
         RealtimeContentKind kind => new { type = AudioType(kind), transcript = content.Text },
     };

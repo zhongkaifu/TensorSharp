@@ -493,8 +493,9 @@ namespace TensorSharp.Models
 
         /// <summary>The MRoPE positions of the request's rows [promptStartToken, promptStartToken + tokenCount), one
         /// for each of them: the prompt's from its table, and past the prompt's end, where a request that gave its
-        /// slot back computes the tokens of its reply again, those decode gave them (index +
-        /// <see cref="PositionDelta"/>). Returns null if the request has no MRoPE positions (text-only request).</summary>
+        /// slot back computes the tokens of its reply again, or one goes on from a shared prompt
+        /// (<see cref="SharePreparedPrompt"/>), those decode gives them (index + <see cref="PositionDelta"/>).
+        /// Returns null if the request has no MRoPE positions (text-only request).</summary>
         internal int[] TryGetMRoPEPositionsForSlice(string requestId, int promptStartToken, int tokenCount)
         {
             if (tokenCount <= 0) return null;
@@ -572,9 +573,8 @@ namespace TensorSharp.Models
             if (from == to) throw new ArgumentException("A request shares another's prompt, not its own.", nameof(requestId));
             lock (_bucketLock)
             {
-                // The table of positions is made for one prompt's length.
-                if (_mropePositionsByRequest.ContainsKey(from))
-                    throw new NotSupportedException("A prompt with pictures is prepared for each request.");
+                // (What follows the shared prompt is text: its positions go on from the table's end, see TryGetMRoPEPositionsForSlice.)
+                if (_mropePositionsByRequest.TryGetValue(from, out int[] positions)) _mropePositionsByRequest[to] = positions;
                 if (_visionByRequest.TryGetValue(from, out var vision)) _visionByRequest[to] = new List<PreparedEmbeddingSpan>(vision);
                 if (_audioByRequest.TryGetValue(from, out var audio)) _audioByRequest[to] = new List<PreparedEmbeddingSpan>(audio);
             }

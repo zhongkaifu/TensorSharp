@@ -28,10 +28,14 @@ public class SophonSyntheticCompanion : IDisposable
     private const int F32 = MiniMaxH3ImageFixture.F32, BF16 = MiniMaxH3ImageFixture.BF16;
     private const int EarWidth = 128, EarChannels = 8, EarMlp = 192, EarMid = 96, Ffn = 96, Layers = 2;
     private const int Entry = 8, Latent = 32, CodecWidth = 64, Codes = 2048;
+    private const int VoiceChannels = 32, VoiceGate = 8, VoiceFeatures = 48;
 
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "ts-sophon-" + Guid.NewGuid().ToString("N"));
 
+    private const int SightWidth = 128, SightMlp = 192, SightGrid = 4;
+
     private static readonly string[] s_controls = { "<|audio|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>" };
+    private static readonly string[] s_pictures = { "<|vision_start|>", "<|image_pad|>", "<|vision_end|>" };
 
     public SophonSyntheticCompanion() : this(v2: false)
     {
@@ -47,7 +51,7 @@ public class SophonSyntheticCompanion : IDisposable
             Architecture = "qwen3", PreTokenizer = "qwen2", IncludeQkNorms = true, KeyLength = 64, ControlTokens = s_controls,
         }.Write(thinker) : new Qwen35DenseSyntheticModelBuilder
         {
-            Width = Hidden, Ff = Ffn, UntiedOutput = true, ControlTokens = s_controls, ContextLength = 8192, Tags = new[] { "duplexjev", "speech-to-decision" },
+            Width = Hidden, Ff = Ffn, UntiedOutput = true, ControlTokens = [.. s_pictures, .. s_controls], ContextLength = 8192, Tags = new[] { "duplexjev", "speech-to-decision" },
             NextNIsMissing = true,
             // It writes ASCII, with a mark now and then: words, for whoever cuts them into clauses.
             Transform = (name, values) => name != "output.weight" ? null
@@ -68,6 +72,8 @@ public class SophonSyntheticCompanion : IDisposable
             File.WriteAllText(Path.Combine(_dir, "talker", "vocab.json"),
                 JsonSerializer.Serialize(SyntheticGguf.ByteTokens(256).Select((token, id) => (token, id)).ToDictionary(t => t.token, t => t.id)));
             File.WriteAllText(Path.Combine(_dir, "talker", "merges.txt"), "#version: 0.2\n");
+            Directory.CreateDirectory(Path.Combine(_dir, "vision"));
+            MiniMaxH3ImageFixture.WriteSafetensors(Path.Combine(_dir, "vision", "visual.safetensors"), PictureTensors());
             return;
         }
         foreach (string voice in new[] { "chelsie_zh", "chelsie_en", "brand_en" })
@@ -86,14 +92,16 @@ public class SophonSyntheticCompanion : IDisposable
     }
 
     /// <summary>A clip of speech-like sound (a few drifting tones), 16 kHz.</summary>
-    internal static float[] Clip(double seconds, int seed = 7)
+    internal static float[] Clip(double seconds, int seed = 7) => Clip(seconds, seed, 16000);
+
+    internal static float[] Clip(double seconds, int seed, int rate)
     {
         var rng = new Random(seed);
         double[] tones = Enumerable.Range(0, 5).Select(_ => 120 + 2400 * rng.NextDouble()).ToArray();
-        var samples = new float[(int)(seconds * 16000)];
+        var samples = new float[(int)(seconds * rate)];
         for (int i = 0; i < samples.Length; i++)
         {
-            double t = i / 16000.0, v = 0.01 * (rng.NextDouble() - 0.5);
+            double t = i / (double)rate, v = 0.01 * (rng.NextDouble() - 0.5);
             for (int k = 0; k < tones.Length; k++) v += Math.Sin(2 * Math.PI * tones[k] * t * (1 + 0.02 * Math.Sin(3 * t + k))) * (0.5 + 0.5 * Math.Sin(7 * t + 2 * k)) / 12;
             samples[i] = (float)v;
         }
@@ -181,7 +189,63 @@ public class SophonSyntheticCompanion : IDisposable
             t.Add(Gen($"{predictor}model.codec_embedding.{s}.weight", BF16, 0.5f, 0, Hidden, Codes));
             Matrix(t, $"{predictor}lm_head.{s}.weight", BF16, Hidden, Codes);
         }
+        VoiceEncoder(t);
         return t;
+    }
+
+    private static List<T> PictureTensors()
+    {
+        var t = new List<T>();
+        const string p = "model.visual.";
+        void Layer(string name, int from, int to)
+        {
+            Matrix(t, p + name + ".weight", BF16, from, to);
+            Bias(t, p + name + ".bias", BF16, to);
+        }
+        void LayerNorm(string name)
+        {
+            Norm(t, p + name + ".weight", BF16, SightWidth);
+            Bias(t, p + name + ".bias", BF16, SightWidth);
+        }
+        t.Add(Gen(p + "patch_embed.proj.weight", BF16, 0.05f, 0, 16, 16, 2, 3, SightWidth));
+        Bias(t, p + "patch_embed.proj.bias", BF16, SightWidth);
+        t.Add(Gen(p + "pos_embed.weight", BF16, 0.3f, 0, SightWidth, SightGrid * SightGrid));
+        for (int l = 0; l < Layers; l++)
+        {
+            LayerNorm($"blocks.{l}.norm1");
+            LayerNorm($"blocks.{l}.norm2");
+            Layer($"blocks.{l}.attn.qkv", SightWidth, 3 * SightWidth);
+            Layer($"blocks.{l}.attn.proj", SightWidth, SightWidth);
+            Layer($"blocks.{l}.mlp.linear_fc1", SightWidth, SightMlp);
+            Layer($"blocks.{l}.mlp.linear_fc2", SightMlp, SightWidth);
+        }
+        LayerNorm("merger.norm");
+        Layer("merger.linear_fc1", 4 * SightWidth, 4 * SightWidth);
+        Layer("merger.linear_fc2", 4 * SightWidth, Hidden);
+        return t;
+    }
+
+    private static void VoiceEncoder(List<T> t)
+    {
+        const string p = "speaker_encoder.";
+        void Conv(string name, int taps, int from, int to, float gain = 1.7f)
+        {
+            t.Add(Gen(p + name + ".weight", BF16, gain / MathF.Sqrt(taps * from), 0, taps, from, to));
+            Bias(t, p + name + ".bias", BF16, to);
+        }
+        Conv("blocks.0.conv", 5, 128, VoiceChannels, gain: 0.3f);
+        for (int b = 1; b <= 3; b++)
+        {
+            Conv($"blocks.{b}.tdnn1.conv", 1, VoiceChannels, VoiceChannels);
+            for (int i = 0; i < 7; i++) Conv($"blocks.{b}.res2net_block.blocks.{i}.conv", 3, VoiceChannels / 8, VoiceChannels / 8);
+            Conv($"blocks.{b}.tdnn2.conv", 1, VoiceChannels, VoiceChannels);
+            Conv($"blocks.{b}.se_block.conv1", 1, VoiceChannels, VoiceGate);
+            Conv($"blocks.{b}.se_block.conv2", 1, VoiceGate, VoiceChannels);
+        }
+        Conv("mfa.conv", 1, 3 * VoiceChannels, VoiceFeatures);
+        Conv("asp.tdnn.conv", 1, 3 * VoiceFeatures, VoiceGate);
+        Conv("asp.conv", 1, VoiceGate, VoiceFeatures);
+        Conv("fc", 1, 2 * VoiceFeatures, Hidden);
     }
 
     private static List<T> CodecTensors()

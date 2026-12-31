@@ -119,23 +119,32 @@ namespace TensorSharp.Models.Sophon
         /// <summary>The prompt with each clip's rows in place of its token (<see cref="IMultimodalPromptExpander"/>).</summary>
         internal List<int> Expand(IMultimodalPromptContext context, List<ChatMessage> history, List<int> inputTokens)
         {
-            var clips = new List<string>();
+            List<int> prompt = Expand(context, history, inputTokens, out List<IMediaEmbedding> clips);
+            AddClips(context, prompt, clips);
+            return prompt;
+        }
+
+        /// <summary>The prompt with room for each clip's rows in place of its token, and those rows, in its order. Once nothing moves the
+        /// tokens any more they are given their places (<see cref="AddClips"/>).</summary>
+        internal List<int> Expand(IMultimodalPromptContext context, List<ChatMessage> history, List<int> inputTokens, out List<IMediaEmbedding> clips)
+        {
+            clips = new List<IMediaEmbedding>();
+            var paths = new List<string>();
             if (history != null)
                 foreach (ChatMessage message in history)
                     if (message?.AudioPaths != null)
-                        clips.AddRange(message.AudioPaths);
-            if (clips.Count == 0) return inputTokens;
+                        paths.AddRange(message.AudioPaths);
+            if (paths.Count == 0) return inputTokens;
             if (Ear == null) throw new NotSupportedException(Release.WithoutEar);
 
             int placeholders = 0;
             foreach (int t in inputTokens)
                 if (t == _audioToken) placeholders++;
-            if (placeholders != clips.Count)
+            if (placeholders != paths.Count)
                 throw new InvalidOperationException(
-                    $"{Architecture}: the prompt renders {placeholders} {AudioPlaceholder} placeholder(s) for {clips.Count} audio " +
+                    $"{Architecture}: the prompt renders {placeholders} {AudioPlaceholder} placeholder(s) for {paths.Count} audio " +
                     "attachment(s); the rendered prompt and the message attachments disagree.");
             var output = new List<int>(inputTokens.Count + 512);
-            int next = 0;
             foreach (int t in inputTokens)
             {
                 if (t != _audioToken)
@@ -143,16 +152,27 @@ namespace TensorSharp.Models.Sophon
                     output.Add(t);
                     continue;
                 }
-                string path = clips[next++];
+                string path = paths[clips.Count];
                 // Hashed off the GPU lock; the lookup under it finds the memoized id.
                 _model.RunOutsideGpuComputeLock(() => MediaContentId.OfFile(path));
                 IMediaEmbedding rows = context.GetOrCreateEmbedding(MediaCacheKind.Audio, path,
                     fullPath => new EncodedMedia(EncodeAudioFile(fullPath)));
-                int insert = output.Count;
+                clips.Add(rows);
                 for (int r = 0; r < rows.TokenCount; r++) output.Add(_audioToken);
-                context.AddAudioSpan(rows, insert, insert, output.Count);
             }
             return output;
+        }
+
+        /// <summary>The clips' rows go where <see cref="Expand"/> made room for them in the prompt.</summary>
+        internal void AddClips(IMultimodalPromptContext context, List<int> prompt, List<IMediaEmbedding> clips)
+        {
+            int at = 0;
+            foreach (IMediaEmbedding rows in clips)
+            {
+                at = prompt.IndexOf(_audioToken, at);
+                context.AddAudioSpan(rows, at, at, at + rows.TokenCount);
+                at += rows.TokenCount;
+            }
         }
 
         // ================================================================ a live conversation's turns

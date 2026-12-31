@@ -34,6 +34,10 @@ $resources = @{
     'TensorAgent.Core.WebUi.tensoragent.js' = 'TensorAgent/src/TensorAgent.Core/WebUi/tensoragent.js'
     'TensorAgent.Core.WebUi.mask-editor.js' = 'TensorSharp.Chat/WebUi/mask-editor.js'
     'TensorAgent.Core.WebUi.mask-editor.css' = 'TensorSharp.Chat/WebUi/mask-editor.css'
+    'TensorAgent.Core.WebUi.studio.js' = 'TensorSharp.Chat/WebUi/studio.js'
+    'TensorAgent.Core.WebUi.studio.css' = 'TensorSharp.Chat/WebUi/studio.css'
+    'TensorAgent.Core.WebUi.voice.js' = 'TensorSharp.Chat/WebUi/voice.js'
+    'TensorAgent.Core.WebUi.voice.css' = 'TensorSharp.Chat/WebUi/voice.css'
 }
 foreach ($resourceName in $resources.Keys) {
     $stream = $assembly.GetManifestResourceStream($resourceName)

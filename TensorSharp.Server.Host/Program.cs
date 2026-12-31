@@ -427,6 +427,8 @@ builder.Services.AddSingleton(sp => new ModelService(sp.GetRequiredService<ILogg
     // The speculation resolved above: a checkpoint's own draft head loads only when it is drafted with.
     Speculation = speculationOptions,
     TensorParallelGroupFactory = backend => DistributedTensorParallel.CreateGroup(backend, parallelism),
+    // The voices the user made from recordings (POST /v1/audio/voices, the Web UI).
+    VoiceLibrary = VoiceLibrary.Load(VoiceLibrary.DefaultPath, sp.GetRequiredService<ILogger<VoiceLibrary>>()),
     // Inline Jev image input lands in the same governed upload directory as chat
     // attachments, so --upload-max-mb, --upload-quota-mb and --upload-ttl-hours cover it.
     MediaStorage = uploadPolicy,

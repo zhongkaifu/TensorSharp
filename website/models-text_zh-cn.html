@@ -240,12 +240,12 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/l
   <p>→ <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/lfm3_zh-cn.md">模型卡</a>（文件、聊天模板、媒体占位符、采样）</p>
 
   <h3 id="sophon-realtime">Sophon-Realtime-4B-Flash（中文与英文语音对话）</h3>
-  <p>Adventists AI 的 Sophon-Realtime-4B-Flash 直接听用户的声音，从中判断用户是否说完，并边写边说自己的回复。它的文本模型是微调过的 Qwen3-4B（<code>general.architecture = qwen3</code>），运行在共享解码运行时上；语音编码器、Qwen3-TTS talker 及其编解码器运行在同一批张量执行器上。配置会下载全部文件（9.2 GB）。OpenAI 的 SDK 或 Microsoft.Extensions.AI 的 <code>IRealtimeClient</code> 可连接 <a href="http-api_zh-cn.html#realtime"><code>/v1/realtime</code></a>；<code>/v1/audio/speech</code> 以及聊天路由与 Web UI 中的语音轮次同样可用。</p>
+  <p>Adventists AI 的 Sophon-Realtime-4B-Flash 直接听用户的声音，从中判断用户是否说完，并边写边说自己的回复。它的文本模型是微调过的 Qwen3-4B（<code>general.architecture = qwen3</code>），运行在共享解码运行时上；语音编码器、Qwen3-TTS talker 及其编解码器运行在同一批张量执行器上。配置会下载全部文件（9.2 GB）。OpenAI 的 SDK 或 Microsoft.Extensions.AI 的 <code>IRealtimeClient</code> 可连接 <a href="http-api_zh-cn.html#realtime"><code>/v1/realtime</code></a>；<code>/v1/audio/speech</code> 以及聊天路由与 Web UI 中的语音轮次同样可用。除了自带的两个音色，它还能用<a href="http-api_zh-cn.html#voices">由录音制作的音色</a>说话：只能使用你自己的声音，或者声音的主人已经同意你使用的声音。</p>
   <pre data-lang="bash"><code>dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/sophon-realtime-4b-flash.json</code></pre>
   <p>→ <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/sophon-realtime_zh-cn.md">模型卡</a>（文件、与原项目服务的质量对照、各后端的延迟、限制）</p>
 
   <h3 id="sophon-realtime-v2">Sophon-Realtime v2 29B（语音对话，边想边说）</h3>
-  <p><a href="#sophon-realtime">Sophon-Realtime-4B-Flash</a> 更大的后继型号。它的文本模型 DuplexJev-27B 是微调过的 Qwen3.8-27B（<code>general.architecture = qwen35</code>），与同家族的其他模型一样运行在共享解码运行时上；语音编码器、talker 及其编解码器运行在同一批张量执行器上。在实时对话中，一个请求负责思考问题，其他请求逐句写出回复，因此它能立刻开口，结论仍来自完整的思考。它也能调用客户端的函数。配置会下载全部文件：使用 Q4_K_M 的 thinker 时为 22.1 GB，Q8_0 时为 33.9 GB。客户端与 4B 一样连接 <a href="http-api_zh-cn.html#realtime"><code>/v1/realtime</code></a>；<code>/v1/audio/speech</code> 以及聊天路由与 Web UI 中的语音轮次同样可用。</p>
+  <p><a href="#sophon-realtime">Sophon-Realtime-4B-Flash</a> 更大的后继型号。它的文本模型 DuplexJev-27B 是微调过的 Qwen3.8-27B（<code>general.architecture = qwen35</code>），与同家族的其他模型一样运行在共享解码运行时上；语音编码器、图片编码器、talker 及其编解码器运行在同一批张量执行器上。在实时对话中，一个请求负责思考问题，其他请求逐句写出回复，因此它能立刻开口，结论仍来自完整的思考。它也能调用客户端的函数，在聊天与实时对话中看图片，并在客户端要求时写下用户说的话。配置会下载全部文件：使用 Q4_K_M 的 thinker 时为 23.0 GB，Q8_0 时为 34.8 GB。客户端与 4B 一样连接 <a href="http-api_zh-cn.html#realtime"><code>/v1/realtime</code></a>；<code>/v1/audio/speech</code>、聊天路由与 Web UI 中的语音轮次，以及<a href="http-api_zh-cn.html#voices">由录音制作的音色</a>同样可用。</p>
   <pre data-lang="bash"><code>dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/sophon-realtime-v2-29b-q4.json</code></pre>
   <p>→ <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/sophon-realtime-v2_zh-cn.md">模型卡片</a>（文件、对话如何运行、与原项目服务对照的质量和延迟、限制）</p>
 

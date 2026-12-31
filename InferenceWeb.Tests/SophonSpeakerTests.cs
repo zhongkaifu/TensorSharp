@@ -14,6 +14,7 @@ using System.Threading.Tasks;
 using TensorSharp.Models;
 using TensorSharp.Models.Audio;
 using TensorSharp.Models.Sophon;
+using TensorSharp.Models.Video;
 using TensorSharp.Runtime;
 using TensorSharp.Runtime.Scheduling;
 using Xunit;
@@ -533,6 +534,56 @@ public sealed class SophonSpeakerTests : IClassFixture<SophonSyntheticCompanion>
         Assert.Equal(standard, await With("chelsie", "English", synthesis: true));
         Assert.Matches("'nl'.*zh, en, de", (await Assert.ThrowsAsync<ArgumentException>(() => With("chelsie", "nl", synthesis: true))).Message);
         Assert.Throws<ArgumentException>(() => model.Sophon.Synthesize("Twee of drie.", new SpeechSynthesisOptions { Language = "nl" }));
+    }
+
+    /// <summary>A voice made from a recording is spoken with as the model's own are; one that is taken away speaks to the end of what it began.</summary>
+    [Fact]
+    public async Task AVoiceIsMadeFromARecording()
+    {
+        using Qwen3Model model = Load(BackendType.Cpu);
+        IVoiceCloningModel cloner = model;
+        Assert.True(cloner.ClonesVoices, cloner.VoiceCloningUnavailableReason);
+        static DecodedAudio Recording(double seconds, int seed, int rate, int channels)
+            => new() { Channels = Enumerable.Repeat(SophonSyntheticCompanion.Clip(seconds, seed, rate), channels).ToArray(), SampleRate = rate };
+        float[] anna = cloner.VoiceOf(Recording(4, 1, 24000, 1)), bela = cloner.VoiceOf(Recording(4, 2, 44100, 2));
+        Assert.All(new[] { anna, bela }, voice => Assert.Equal(model.Sophon.Speaker.VoiceWidth, voice.Length));
+        Assert.NotEqual(anna, bela);
+        // Of a long recording the first twelve seconds are heard; too short a one, and one in which nothing is said, are refused.
+        Assert.Equal(cloner.VoiceOf(Recording(12, 1, 24000, 1)), cloner.VoiceOf(Recording(14, 1, 24000, 1)));
+        Assert.Contains("the recording has 2.9", Assert.Throws<ArgumentException>(() => cloner.VoiceOf(Recording(2.9, 1, 24000, 1))).Message);
+        Assert.Throws<ArgumentException>(() => cloner.VoiceOf(new DecodedAudio { Channels = new[] { new float[5 * 24000] }, SampleRate = 24000 }));
+        // The voice is as loud as the model's own, however far from the microphone its speaker was; the recording stays as it is.
+        DecodedAudio far = Recording(4, 1, 24000, 1);
+        float[] samples = far.Channels[0], quiet = samples.Select(v => v / 32).ToArray();
+        quiet.CopyTo(samples, 0);
+        float[] same = cloner.VoiceOf(far);
+        Assert.Equal(quiet, samples);
+        Assert.InRange(anna.Zip(same, (a, b) => (double)Math.Abs(a - b)).Max(), 0, 1e-3 * anna.Max(Math.Abs));
+        Assert.InRange(SophonRealtime.SpeechLevel(SophonSyntheticCompanion.Clip(4, 1, 24000)) - SophonRealtime.SpeechLevel(quiet), 30.0, 30.2);
+
+        async Task<string> With(ISpokenText speech)
+        {
+            using (speech)
+            {
+                speech.Append("Two or three.");
+                speech.Complete();
+                return (await Listen(speech)).Codes;
+            }
+        }
+        ISpokenText As(string voice) => model.Sophon.SpeakText(new SpeechReplyOptions { Voice = voice, Temperature = 0, MaxFrames = 6 });
+        string own = await With(As("chelsie")), brand = await With(As("brand"));
+        cloner.SetClonedVoices(new Dictionary<string, float[]> { ["Anna B."] = anna, ["bela"] = bela, ["Brand"] = anna, ["chelsie_en"] = anna, ["short"] = new float[3], ["odd"] = anna.Select(_ => float.NaN).ToArray() });
+        Assert.Equal(new[] { "chelsie", "brand", "Anna B.", "bela" }, model.Sophon.SpeechVoices);
+        Assert.True(model.Sophon.IsSpeechVoice("anna b."));
+        string first = await With(As("anna b."));
+        Assert.Equal(4, new[] { own, brand, first, await With(As("bela")) }.Distinct().Count());
+        // The model's own are what they were.
+        Assert.Equal(brand, await With(As("brand")));
+
+        ISpokenText speaking = As("Anna B.");
+        cloner.SetClonedVoices(new Dictionary<string, float[]> { ["bela"] = bela });
+        Assert.Throws<ArgumentException>(() => As("Anna B."));
+        Assert.Equal(first, await With(speaking));
     }
 
     /// <summary>Beside an ear in a folder of its own files may lie another program's that is only named like a voice: it is left

@@ -1,5 +1,9 @@
 using System;
+using System.IO;
+using System.Linq;
+using System.Security.Cryptography;
 using TensorSharp.Models;
+using TensorSharp.Models.Media;
 using Xunit;
 
 namespace InferenceWeb.Tests;
@@ -8,7 +12,8 @@ namespace InferenceWeb.Tests;
 /// The Qwen image processor resizes to a multiple of the patch factor; a
 /// screenshot that is already that size takes a direct composite-and-normalize
 /// path. These tests pin it bit-for-bit to the bilinear formula it replaces
-/// (every weight is exactly 0 or 1 there) and keep the general path covered.
+/// (every weight is exactly 0 or 1 there), keep the general path covered, and
+/// hold any other picture to what the processor of the model's own project makes of it.
 /// </summary>
 public class ImageResizeIdentityTests
 {
@@ -80,5 +85,31 @@ public class ImageResizeIdentityTests
         float[] expected = BilinearReference(rgba, srcW, srcH, dstW, dstH);
         float[] actual = ImageProcessorUtils.ResizeRgbaToChannelFirstNormalized(rgba, srcW, srcH, dstW, dstH);
         Assert.Equal(expected, actual);
+    }
+
+    /// <summary>transformers' Qwen2VLImageProcessorFast resizes with torchvision's antialiased bicubic, in 8 bits: the bytes are torchvision
+    /// 0.29.2's for this 70x45 picture (<c>F.resize(…, BICUBIC, antialias=True)</c>), smaller and larger.</summary>
+    [Theory]
+    [InlineData(48, 72, "AE54B824E9519678", "0,7,14,19,26,33,40,47,53,60,66,74,82,88,94,101")]
+    [InlineData(24, 40, "E70982C2A1DE7834", "11,30,54,70,89,113,96,100,124,144,159,186,187,174,201,198")]
+    public void QwensPicturesAreResizedAsItsOwnProcessorDoes(int height, int width, string hash, string first)
+    {
+        const int W = 70, H = 45;
+        var rgb = new byte[W * H * 3];
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++)
+                for (int c = 0; c < 3; c++) rgb[(y * W + x) * 3 + c] = (byte)(x * 7 + y * 13 + c * 29 + x * y % 11 * 9);
+        string path = Path.Combine(Path.GetTempPath(), $"qwen-resize-{Guid.NewGuid():N}.png");
+        try
+        {
+            File.WriteAllBytes(path, MediaCodecs.Image.EncodePng(rgb, W, H, 3));
+            byte[] seen = new Qwen35ImageProcessor(patchSize: 4, mergeSize: 2).ProcessImage(path, height, width).Select(v => (byte)MathF.Round((v + 1f) * 127.5f)).ToArray();
+            Assert.Equal(first, string.Join(",", seen.Take(16)));
+            Assert.Equal(hash, Convert.ToHexString(SHA256.HashData(seen))[..16]);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
     }
 }

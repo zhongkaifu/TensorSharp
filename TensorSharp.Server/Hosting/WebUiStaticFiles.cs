@@ -15,35 +15,25 @@ namespace TensorSharp.Server.Hosting;
 /// <summary>Serves bundled UI code with revalidation so a host update reaches returning browsers.</summary>
 public static class WebUiStaticFiles
 {
+    /// <summary>The files of TensorSharp.Chat/WebUi, which TensorAgent's page has too.</summary>
+    private static readonly string[] SharedAssets = { "mask-editor.js", "mask-editor.css", "studio.js", "studio.css", "voice.js", "voice.css" };
+
     public static WebApplication UseWebUiStaticFiles(this WebApplication app, string baseDirectory)
     {
         ArgumentNullException.ThrowIfNull(app);
         ArgumentException.ThrowIfNullOrEmpty(baseDirectory);
 
-        // Linked editor assets live in the build/publish output even when the
+        // Linked shared assets live in the build/publish output even when the
         // web root resolves to the project's source directory during dotnet run.
-        app.MapGet("/mask-editor.js", (HttpContext context) =>
+        foreach (string asset in SharedAssets)
         {
-            RequireRevalidation(context.Response);
-            return Results.File(Path.Combine(baseDirectory, "wwwroot", "mask-editor.js"),
-                "text/javascript; charset=utf-8");
-        });
-        app.MapGet("/mask-editor.css", (HttpContext context) =>
-        {
-            RequireRevalidation(context.Response);
-            return Results.File(Path.Combine(baseDirectory, "wwwroot", "mask-editor.css"),
-                "text/css; charset=utf-8");
-        });
-        app.MapGet("/studio.js", (HttpContext context) =>
-        {
-            RequireRevalidation(context.Response);
-            return Results.File(Path.Combine(baseDirectory, "wwwroot", "studio.js"), "text/javascript; charset=utf-8");
-        });
-        app.MapGet("/studio.css", (HttpContext context) =>
-        {
-            RequireRevalidation(context.Response);
-            return Results.File(Path.Combine(baseDirectory, "wwwroot", "studio.css"), "text/css; charset=utf-8");
-        });
+            app.MapGet("/" + asset, (HttpContext context) =>
+            {
+                RequireRevalidation(context.Response);
+                return Results.File(Path.Combine(baseDirectory, "wwwroot", asset),
+                    asset.EndsWith(".css", StringComparison.Ordinal) ? "text/css; charset=utf-8" : "text/javascript; charset=utf-8");
+            });
+        }
         app.UseDefaultFiles();
         app.UseStaticFiles(new StaticFileOptions
         {

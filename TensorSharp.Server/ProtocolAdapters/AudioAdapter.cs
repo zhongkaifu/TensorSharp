@@ -18,6 +18,9 @@
 //                                   input, voice (one of the model's), language, response_format
 //                                   (wav | pcm | pcm16), stream / stream_format (audio | sse),
 //                                   seed, temperature, max_frames; speed only 1
+//   GET, POST /v1/audio/voices, DELETE /v1/audio/voices/{id}
+//                                   the voices, and those made from recordings: multipart name,
+//                                   audio_sample, consent                                    -> Sophon-Realtime
 //   POST /v1/audio/music            JSON: prompt (style tags), lyrics, duration, bpm, key,
 //                                   time_signature, language, seed, steps -> WAV    -> ACE-Step
 //
@@ -128,7 +131,7 @@ public sealed class AudioAdapter
                 return Error(400, $"{sampled} applies to a model that samples its speech (LFM3-Omni, Sophon-Realtime); the loaded model's speech is not sampled.", "invalid_request_error");
             var options = new SpeechSynthesisOptions
             {
-                Voice = Str(root, "voice"),
+                Voice = VoiceOf(root),
                 Language = Str(root, "language"),
                 Speed = root.TryGetProperty("speed", out var sp) && sp.ValueKind == JsonValueKind.Number ? (float)sp.GetDouble() : 1f,
             };
@@ -164,9 +167,9 @@ public sealed class AudioAdapter
         string? input = Str(root, "input");
         if (string.IsNullOrWhiteSpace(input))
             return Error(400, "input is required.");
-        if (root.TryGetProperty("voice", out var voiceProp) && voiceProp.ValueKind is not (JsonValueKind.String or JsonValueKind.Null))
-            return Error(400, $"voice must be a string naming one of the model's voices ({string.Join(", ", speaker.SpeechVoices)}).");
-        string? voice = Str(root, "voice");
+        string? voice = VoiceOf(root);
+        if (voice == null && root.TryGetProperty("voice", out var voiceProp) && voiceProp.ValueKind != JsonValueKind.Null)
+            return Error(400, $"voice must name one of the model's voices ({string.Join(", ", speaker.SpeechVoices)}): a string, or {{\"id\": \"...\"}}.");
         if (voice != null && !speaker.IsSpeechVoice(voice))
             return Error(400, $"voice '{voice}' is not one of the loaded model's voices: {string.Join(", ", speaker.SpeechVoices)} " +
                              "(case does not matter). OpenAI clients send 'alloy' by default: name one of these instead.");
@@ -375,6 +378,76 @@ public sealed class AudioAdapter
 
     private static string? Str(JsonElement root, string name) =>
         root.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+
+    /// <summary>The voice a request names: a string, or OpenAI's object for a custom voice, <c>{"id": ...}</c>. Null for none, or one that is neither.</summary>
+    internal static string? VoiceOf(JsonElement root)
+        => root.TryGetProperty("voice", out var v) && v.ValueKind == JsonValueKind.Object ? Str(v, "id") : Str(root, "voice");
+
+    // ---- voices ------------------------------------------------------------
+
+    private static object Voice(ClonedVoice voice) => new { id = voice.Name, @object = "audio.voice", name = voice.Name, created_at = voice.Created.ToUnixTimeSeconds() };
+
+    /// <summary><c>GET /v1/audio/voices</c>: every voice the loaded model speaks with; those made here from recordings have <c>created_at</c>.</summary>
+    public IResult ListVoices()
+    {
+        var made = _svc.ClonedVoices;
+        System.Collections.Generic.IReadOnlyList<string> names = _svc.SpeechOutputModel is { HasSpeechOutput: true } speaker ? speaker.SpeechVoices
+            : (_svc.Model as ISpeechSynthesisModel)?.Voices ?? Array.Empty<string>();
+        return Results.Json(new
+        {
+            @object = "list",
+            data = names.Select(name => made.FirstOrDefault(v => v.Name == name) is { } voice ? Voice(voice) : new { id = name, @object = "audio.voice", name }).ToArray(),
+        });
+    }
+
+    /// <summary>
+    /// <c>POST /v1/audio/voices</c>, as OpenAI's custom voices: a form with <c>name</c>, <c>audio_sample</c> (a recording of 3 to 12 seconds of
+    /// one person's speech) and <c>consent</c>. OpenAI takes the id of the speaker's recorded consent there; here it is <c>true</c>, the caller's
+    /// statement that the voice is their own or that its speaker has agreed. The voice's id is its name.
+    /// </summary>
+    public async Task<IResult> CreateVoiceAsync(HttpRequest req)
+    {
+        if (!req.HasFormContentType)
+            return Error(400, "Send multipart/form-data with name, consent and the recording in an 'audio_sample' field.");
+        var (form, status, refusal) = await VoiceRequests.ReadFormAsync(req).ConfigureAwait(false);
+        if (form == null) return Error(status, refusal!);
+        if (form.Files.GetFile("audio_sample") is not { Length: > 0 } sample)
+            return Error(400, "The 'audio_sample' field is required: a recording of one person's speech.");
+        try
+        {
+            await using Stream recording = sample.OpenReadStream();
+            return Results.Json(Voice(await _svc.AddVoiceAsync(form["name"], form["consent"], sample.FileName, recording, req.HttpContext.RequestAborted).ConfigureAwait(false)));
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException)
+        {
+            return Error(400, ex.Message);
+        }
+        catch (ModelUnloadedException ex)
+        {
+            return Error(503, ex.Message, "server_error");
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException)
+        {
+            _logger.LogError(ex, "A voice could not be made");
+            return Error(500, ex.Message, "server_error");
+        }
+    }
+
+    /// <summary><c>DELETE /v1/audio/voices/{id}</c>: a voice that was made from a recording.</summary>
+    public IResult DeleteVoice(HttpRequest req, string id)
+    {
+        if (VoiceRequests.RefusalOf(req) is { } refusal) return Error(403, refusal);
+        try
+        {
+            return _svc.RemoveVoice(id) ? Results.Json(new { id, @object = "audio.voice.deleted", deleted = true })
+                : Error(404, $"There is no voice '{id}' that was made from a recording.");
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException)
+        {
+            _logger.LogError(ex, "A voice could not be deleted");
+            return Error(500, ex.Message, "server_error");
+        }
+    }
 
     private static IResult AudioResult(DecodedAudio audio, string format)
     {

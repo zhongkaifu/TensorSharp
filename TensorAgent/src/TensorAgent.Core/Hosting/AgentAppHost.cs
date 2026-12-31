@@ -278,6 +278,7 @@ public sealed class AgentAppHost : IDisposable
         });
 
         ModelService = modelService ?? new ModelService(_loggerFactory.CreateLogger<ModelService>());
+        ModelService.VoiceLibrary ??= VoiceLibrary.Load(paths.VoicesFile, _loggerFactory.CreateLogger<VoiceLibrary>());
         // Trusted OCR dependencies belong to the app, independently of model/code-runner
         // network settings. Preparation is lazy: ordinary startup and text imports are offline.
         if (PdfOcrProvisioner.IsSupported && PdfOcrProvisioner.ShouldManage(PdfOcrOptions.FromEnvironment()))
@@ -3747,6 +3748,8 @@ public sealed record AgentPaths(string DataRoot, string CacheRoot)
     public string ConversationsDirectory => Path.Combine(DataRoot, "conversations");
     /// <summary>Durable user sources and their index; never part of purgeable upload or workspace caches.</summary>
     public string KnowledgeDirectory => Path.Combine(DataRoot, "knowledge");
+    /// <summary>The voices the user made from recordings.</summary>
+    public string VoicesFile => Path.Combine(DataRoot, VoiceLibrary.FileName);
     /// <summary>Re-downloadable OCR dependencies, separate from durable user sources and model caches.</summary>
     public string PdfOcrDirectory => Path.Combine(CacheRoot, "knowledge-tools");
     public string UploadsDirectory => Path.Combine(CacheRoot, "uploads");

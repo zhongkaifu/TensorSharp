@@ -404,5 +404,158 @@ namespace TensorSharp.Models
 
             return result;
         }
+
+        /// <summary>RGBA8 to planar RGB, compositing transparent pixels over white.</summary>
+        internal static byte[] RgbaToPlanarRgb(byte[] rgba, int width, int height)
+        {
+            long plane = (long)width * height;
+            var planar = new byte[3 * plane];
+            Parallel.For(0, height, y =>
+            {
+                for (int x = 0; x < width; x++)
+                {
+                    long i = (long)y * width + x;
+                    int a = rgba[i * 4 + 3];
+                    for (int c = 0; c < 3; c++)
+                    {
+                        int v = rgba[i * 4 + c];
+                        if (a != 255)
+                            v = (v * a + 255 * (255 - a) + 127) / 255;
+                        planar[c * plane + i] = (byte)v;
+                    }
+                }
+            });
+            return planar;
+        }
+
+        // ---- torchvision / ATen uint8 antialiased bicubic ---------------------------------
+
+        /// <summary>One axis of ATen's <c>_compute_index_ranges_int16_weights</c>: per
+        /// output pixel the first source index, the tap count and int16 weights at
+        /// <paramref name="precision"/> fractional bits.</summary>
+        internal static void ComputeInt16Weights(int inSize, int outSize,
+            out int[] starts, out int[] counts, out short[] weights, out int window, out int precision)
+        {
+            double scale = (double)inSize / outSize;
+            double support = scale >= 1.0 ? 2.0 * scale : 2.0;
+            window = (int)Math.Ceiling(support) * 2 + 1;
+            double invScale = scale >= 1.0 ? 1.0 / scale : 1.0;
+
+            starts = new int[outSize];
+            counts = new int[outSize];
+            var wd = new double[(long)outSize * window];
+            double wtMax = 0;
+            for (int i = 0; i < outSize; i++)
+            {
+                double center = scale * (i + 0.5);
+                long xmin = Math.Max((long)(center - support + 0.5), 0L);
+                long xsize = Math.Min((long)(center + support + 0.5), inSize) - xmin;
+                xsize = Math.Clamp(xsize, 0, window);
+                double total = 0;
+                long b = (long)i * window;
+                for (int j = 0; j < xsize; j++)
+                {
+                    double w = BicubicFilter((j + xmin - center + 0.5) * invScale);
+                    wd[b + j] = w;
+                    total += w;
+                }
+                if (total != 0)
+                    for (int j = 0; j < xsize; j++)
+                    {
+                        wd[b + j] /= total;
+                        wtMax = Math.Max(wtMax, wd[b + j]);
+                    }
+                starts[i] = (int)xmin;
+                counts[i] = (int)xsize;
+            }
+
+            // Largest precision whose rounded peak weight still fits int16.
+            for (precision = 0; precision < 22; precision++)
+            {
+                int next = (int)(0.5 + wtMax * (1 << (precision + 1)));
+                if (next >= (1 << 15))
+                    break;
+            }
+
+            weights = new short[wd.Length];
+            double one = 1 << precision;
+            for (long k = 0; k < wd.Length; k++)
+            {
+                double v = wd[k] * one;
+                weights[k] = (short)(v < 0 ? (int)(-0.5 + v) : (int)(0.5 + v));
+            }
+        }
+
+        private static double BicubicFilter(double x)
+        {
+            // ATen HelperInterpCubic::aa_filter, a = -0.5 (Pillow's constant).
+            const double a = -0.5;
+            x = Math.Abs(x);
+            if (x < 1.0)
+                return ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0;
+            if (x < 2.0)
+                return ((a * x - 5.0 * a) * x + 8.0 * a) * x - 4.0 * a;
+            return 0.0;
+        }
+
+        /// <summary>Antialiased bicubic resize of planar uint8 RGB with torchvision's
+        /// CPU uint8 semantics (an axis whose size is unchanged is skipped).</summary>
+        internal static byte[] ResizeBicubicAntialiasU8(byte[] planar, int srcW, int srcH, int dstW, int dstH)
+        {
+            if (srcW == dstW && srcH == dstH)
+                return planar;
+
+            byte[] current = planar;
+            int curW = srcW;
+            if (dstW != srcW)
+            {
+                ComputeInt16Weights(srcW, dstW, out int[] xs, out int[] xc, out short[] xw, out int xWin, out int xp);
+                var horiz = new byte[3L * srcH * dstW];
+                int initial = 1 << (xp - 1);
+                Parallel.For(0, 3 * srcH, row =>
+                {
+                    long srcRow = (long)row * srcW;
+                    long dstRow = (long)row * dstW;
+                    for (int x = 0; x < dstW; x++)
+                    {
+                        int acc = initial;
+                        long wb = (long)x * xWin;
+                        int s = xs[x];
+                        for (int k = 0; k < xc[x]; k++)
+                            acc += current[srcRow + s + k] * xw[wb + k];
+                        horiz[dstRow + x] = ClampByte(acc >> xp);
+                    }
+                });
+                current = horiz;
+                curW = dstW;
+            }
+
+            if (dstH != srcH)
+            {
+                ComputeInt16Weights(srcH, dstH, out int[] ys, out int[] yc, out short[] yw, out int yWin, out int yp);
+                var vert = new byte[3L * dstH * curW];
+                int initial = 1 << (yp - 1);
+                byte[] input = current;
+                Parallel.For(0, 3 * dstH, row =>
+                {
+                    int c = row / dstH, y = row - c * dstH;
+                    long planeBase = (long)c * srcH * curW;
+                    long dstRow = (long)row * curW;
+                    long wb = (long)y * yWin;
+                    int s = ys[y], n = yc[y];
+                    for (int x = 0; x < curW; x++)
+                    {
+                        int acc = initial;
+                        for (int k = 0; k < n; k++)
+                            acc += input[planeBase + (long)(s + k) * curW + x] * yw[wb + k];
+                        vert[dstRow + x] = ClampByte(acc >> yp);
+                    }
+                });
+                current = vert;
+            }
+            return current;
+        }
+
+        private static byte ClampByte(int v) => (byte)(v < 0 ? 0 : v > 255 ? 255 : v);
     }
 }

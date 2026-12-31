@@ -203,7 +203,7 @@ public sealed class SpeechEndpointTests : IDisposable
     [InlineData("{\"input\":\"Hello\",\"seed\":-1}", "seed")]
     [InlineData("{\"input\":\"Hello\",\"temperature\":-0.1}", "temperature")]
     [InlineData("{\"input\":\"Hello\",\"max_frames\":0}", "max_frames")]
-    [InlineData("{\"input\":\"Hello\",\"voice\":3}", "voice must be a string")]
+    [InlineData("{\"input\":\"Hello\",\"voice\":3}", "voice must name one of the model's voices")]
     public async Task Speech_RefusesWhatTheModelCannotDo_With400(string body, string expected)
     {
         var (status, response, _) = await Speech(new SpeakingService(), body);

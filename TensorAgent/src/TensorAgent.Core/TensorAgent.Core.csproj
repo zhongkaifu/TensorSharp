@@ -24,6 +24,8 @@
     <EmbeddedResource Include="..\..\..\TensorSharp.Chat\WebUi\studio.css" LogicalName="TensorAgent.Core.WebUi.studio.css" />
     <EmbeddedResource Include="..\..\..\TensorSharp.Chat\WebUi\mask-editor.js" LogicalName="TensorAgent.Core.WebUi.mask-editor.js" />
     <EmbeddedResource Include="..\..\..\TensorSharp.Chat\WebUi\mask-editor.css" LogicalName="TensorAgent.Core.WebUi.mask-editor.css" />
+    <EmbeddedResource Include="..\..\..\TensorSharp.Chat\WebUi\voice.js" LogicalName="TensorAgent.Core.WebUi.voice.js" />
+    <EmbeddedResource Include="..\..\..\TensorSharp.Chat\WebUi\voice.css" LogicalName="TensorAgent.Core.WebUi.voice.css" />
     <!-- The engine's own LoRA plug-in configs. A speed plug-in whose weights do not carry
          their sampling schedule is handed its config with them (LoraCatalog.RecipeConfig,
          LoraStore.SpecFor); embedding the repository's files keeps the app on the same

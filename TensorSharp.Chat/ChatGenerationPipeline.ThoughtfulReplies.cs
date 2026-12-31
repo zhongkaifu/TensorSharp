@@ -198,7 +198,12 @@ namespace TensorSharp.Server
                 }
                 List<int> BeforeNextTurn(List<ChatMessage> messages, bool thinks, List<ToolFunction> calls)
                 {
-                    List<int> With(string words) => Render(new List<ChatMessage>(messages) { new() { Role = "user", Content = words } }, thinks, calls, generates: false);
+                    List<int> With(string words)
+                    {
+                        var (conversation, next) = (new List<ChatMessage>(messages), new ChatMessage { Role = "user", Content = words });
+                        if (!RealtimeSession.JoinShown(conversation, next)) conversation.Add(next);
+                        return Render(conversation, thinks, calls, generates: false);
+                    }
                     List<int> one = With("A"), other = With("1");
                     int common = 0;
                     while (common < one.Count && common < other.Count && one[common] == other[common]) common++;

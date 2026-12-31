@@ -20,5 +20,9 @@ namespace TensorSharp.Models.Media
         /// <summary>Decode <paramref name="path"/>. Throws <see cref="System.NotSupportedException"/>
         /// for a format the provider does not read, naming what would.</summary>
         DecodedAudio Decode(string path);
+
+        /// <summary>Decode the first <paramref name="mostSeconds"/> of <paramref name="path"/>. A provider that can stop there
+        /// does, so that a long file costs no more than they do.</summary>
+        DecodedAudio Decode(string path, double mostSeconds) => Decode(path).First(mostSeconds);
     }
 }

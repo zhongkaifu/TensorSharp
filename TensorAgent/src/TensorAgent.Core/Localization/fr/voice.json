@@ -1,0 +1,22 @@
+{
+  "voice.title": "Voix tirées d’enregistrements",
+  "voice.name": "Nom",
+  "voice.consent": "C’est ma propre voix, ou la personne qui parle m’a autorisé à l’utiliser.",
+  "voice.record": "● Enregistrer",
+  "voice.stop": "■ Arrêter · {seconds} s",
+  "voice.choose": "Choisir un enregistrement…",
+  "voice.make": "Créer la voix",
+  "voice.making": "Création de la voix…",
+  "voice.made": "« {name} » est prête.",
+  "voice.delete": "Supprimer",
+  "voice.deleteForGood": "Supprimer définitivement ?",
+  "voice.deleteNamed": "Supprimer la voix « {name} »",
+  "voice.close": "Fermer",
+  "voice.how": "Les réponses peuvent être lues avec la voix d’un enregistrement : {least} à {most} secondes d’une seule personne qui parle clairement, dans un endroit calme.",
+  "voice.example": "Vous pouvez lire ceci : « Après le déjeuner, le soleil est sorti, alors nous avons marché le long de la rivière, acheté deux cafés et parlé de l’été prochain. »",
+  "voice.noMicrophone": "Le navigateur n’autorise le microphone que pour les pages de localhost ou en HTTPS.",
+  "voice.noRecording": "Cette app ne peut pas enregistrer ici. Choisissez plutôt un enregistrement.",
+  "voice.microphoneRefused": "Le microphone n’est pas autorisé. Autorisez-le pour cette page et réessayez.",
+  "voice.microphoneMissing": "Aucun microphone n’a été trouvé.",
+  "voice.microphoneFailed": "Impossible d’utiliser le microphone : {error}"
+}

@@ -72,7 +72,7 @@ import re, sys
 served = open(sys.argv[1], 'rb').read()
 source = open(sys.argv[2], 'rb').read()
 head = rb'\n<style id="tensoragent-language-loading">body\{visibility:hidden\}</style>\n<script src="/i18n\.js\?lang=[A-Za-z-]+" onerror="document\.getElementById\(\x27tensoragent-language-loading\x27\)\.remove\(\)"></script>\n'
-tag = b'\n<link rel="stylesheet" href="/mask-editor.css">\n<script src="/mask-editor.js"></script>\n<script src="/tensoragent.js"></script>\n'
+tag = b'\n<link rel="stylesheet" href="/mask-editor.css">\n<script src="/mask-editor.js"></script>\n<script src="/tensoragent.js"></script>\n<link rel="stylesheet" href="/studio.css"><script src="/studio.js"></script>\n<link rel="stylesheet" href="/voice.css"><script src="/voice.js"></script>\n'
 if tag not in served or len(re.findall(head, served)) != 1:
     print('the companion script tag is missing', file=sys.stderr)
     sys.exit(1)

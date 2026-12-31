@@ -89,8 +89,11 @@ namespace TensorSharp.Models.Sophon
                 if (text.Width != talker.Config.HiddenSize)
                     throw new InvalidDataException($"Sophon-Realtime's talker is {talker.Config.HiddenSize} wide, its text rows {text.Width}");
                 foreach ((string key, int code) in Release.Voices) predictor.AddFirst(code, _voiceVectors[key] = new float[width]);
-                _speaker = new SophonSpeaker(talker, text, predictor, codec, tokenizer, _model.GpuComputeLock, () => _model.ComputeGate, Release.Segments);
+                var made = new SophonSpeaker(talker, text, predictor, codec, tokenizer, _model.GpuComputeLock, () => _model.ComputeGate, Release.Segments);
+                _voiceNames = _voiceVectors.Keys.Select(VoiceName).Distinct(StringComparer.OrdinalIgnoreCase)
+                    .OrderBy(v => !v.Equals(DefaultVoice, StringComparison.OrdinalIgnoreCase)).ThenBy(v => v, StringComparer.OrdinalIgnoreCase).ToArray();
                 _talkerFile = file;
+                _speaker = made;   // last: who asks while the model loads has all of it or nothing
             }
             catch
             {
@@ -99,8 +102,6 @@ namespace TensorSharp.Models.Sophon
                 throw;
             }
             _speechUnavailable = null;
-            _voiceNames = _voiceVectors.Keys.Select(VoiceName).Distinct(StringComparer.OrdinalIgnoreCase)
-                .OrderBy(v => !v.Equals(DefaultVoice, StringComparison.OrdinalIgnoreCase)).ThenBy(v => v, StringComparer.OrdinalIgnoreCase).ToArray();
             SophonSpeaker speaker = _speaker;
             _addWarmUp(() => { if (ReferenceEquals(_speaker, speaker)) speaker.WarmUp(language => VoiceVector(_voiceNames[0], language)); });
             Console.WriteLine($"{Architecture}: Sophon-Realtime's talker and codec, voices {string.Join("/", _voiceNames)}, " +
@@ -125,6 +126,7 @@ namespace TensorSharp.Models.Sophon
             _talkerFile = null;
             _voiceVectors.Clear();
             _voiceNames = Array.Empty<string>();
+            _clonedVoices = new Dictionary<string, float[]>();
         }
 
         /// <summary>The speaker (tests, a benchmark).</summary>
@@ -156,10 +158,13 @@ namespace TensorSharp.Models.Sophon
             : $"{Architecture}: this model has no speech output" + (_speechUnavailable != null ? $" ({_speechUnavailable})"
                 : $"; Sophon-Realtime speaks with its ear loaded (--mmproj ear/ear.safetensors) and {Release.BesideTheEar} beside it") + ".";
 
-        public IReadOnlyList<string> SpeechVoices => _voiceNames;
+        /// <summary>The model's own voices, the default first, and those made from recordings.</summary>
+        public IReadOnlyList<string> SpeechVoices
+            => _clonedVoices is { Count: > 0 } cloned ? _voiceNames.Concat(cloned.Keys.OrderBy(v => v, StringComparer.OrdinalIgnoreCase)).ToArray() : _voiceNames;
 
-        public bool IsSpeechVoice(string voice) => !string.IsNullOrWhiteSpace(voice)
-            && (_voiceVectors.ContainsKey(voice.Trim()) || _voiceNames.Contains(voice.Trim(), StringComparer.OrdinalIgnoreCase));
+        public bool IsSpeechVoice(string voice) => !string.IsNullOrWhiteSpace(voice) && (IsOwnVoice(voice.Trim()) || _clonedVoices.ContainsKey(voice.Trim()));
+
+        private bool IsOwnVoice(string voice) => _voiceVectors.ContainsKey(voice) || _voiceNames.Contains(voice, StringComparer.OrdinalIgnoreCase);
 
         /// <summary>Speak a text while it is written. A language it is not in is taken as the text's own. A text that is to be spoken in
         /// a language the talker has not is refused; a conversation's reply in one is read as English.</summary>
@@ -170,14 +175,16 @@ namespace TensorSharp.Models.Sophon
             if (options.Synthesis && SophonCodes.LanguageCode(options.Language) is { } language && !SophonCodes.Languages.ContainsKey(language))
                 throw new ArgumentException($"language '{options.Language}' is not one this model speaks ({string.Join(", ", SophonCodes.Languages.Keys)}).");
             string voice = string.IsNullOrWhiteSpace(options.Voice) ? _voiceNames[0] : options.Voice.Trim();
-            if (!IsSpeechVoice(voice))
-                throw new ArgumentException($"voice '{voice}' is not one of this model's voices ({string.Join(", ", _voiceNames)}; case does not matter).");
+            // (A voice that is taken away meanwhile speaks to the end of what it began.)
+            float[] cloned = _clonedVoices.GetValueOrDefault(voice);
+            if (cloned == null && !IsOwnVoice(voice))
+                throw new ArgumentException($"voice '{voice}' is not one of this model's voices ({string.Join(", ", SpeechVoices)}; case does not matter).");
             float temperature = options.Temperature ?? SophonCodes.DefaultTemperature;
             if (!(temperature >= 0f) || float.IsInfinity(temperature))
                 throw new ArgumentOutOfRangeException(nameof(options), $"speech temperature {temperature}: it is 0 (the best code each time) or more.");
             return speaker.Speak(new SophonSpeaker.Style
             {
-                Voice = language => VoiceVector(voice, language),
+                Voice = language => cloned ?? VoiceVector(voice, language),
                 Language = options.Language,
                 Temperature = temperature,
                 Seed = options.Seed is uint seed ? (int)(seed & int.MaxValue) : RandomNumberGenerator.GetInt32(int.MaxValue),

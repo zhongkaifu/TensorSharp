@@ -186,6 +186,39 @@ public sealed class WebUiAdapter
         return true;
     }
 
+    // ---- Voices made from recordings -------------------------------------
+
+    public async Task<IResult> AddVoiceAsync(HttpRequest req)
+    {
+        if (!req.HasFormContentType)
+            return Results.Json(new { error = "Expected multipart form data" }, statusCode: 400);
+        var (form, status, refusal) = await VoiceRequests.ReadFormAsync(req).ConfigureAwait(false);
+        if (form == null) return Results.Json(new { error = refusal }, statusCode: status);
+        var file = form.Files.GetFile("recording");
+        try
+        {
+            return Results.Json(await _service.AddVoiceAsync(form["name"], form["consent"],
+                file == null ? null : new WebUiUploadFile(file.FileName, file.Length, file.OpenReadStream), req.HttpContext.RequestAborted).ConfigureAwait(false));
+        }
+        catch (WebUiRequestRejectedException ex)
+        {
+            return Rejected(ex);
+        }
+    }
+
+    public IResult RemoveVoice(HttpRequest req, string name)
+    {
+        if (VoiceRequests.RefusalOf(req) is { } refusal) return Results.Json(new { error = refusal }, statusCode: 403);
+        try
+        {
+            return Results.Json(_service.RemoveVoice(name));
+        }
+        catch (WebUiRequestRejectedException ex)
+        {
+            return Rejected(ex);
+        }
+    }
+
     // ---- Image editing (Qwen-Image-2.1) ----------------------------------
 
     /// <summary>

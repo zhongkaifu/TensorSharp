@@ -23,10 +23,10 @@
     <thead><tr><th>风格</th><th>端点</th></tr></thead>
     <tbody>
       <tr><td><strong>兼容 Ollama</strong></td><td><code>/api/embed</code>、<code>/api/generate</code>、<code>/api/chat/ollama</code>、<code>/api/tags</code>、<code>/api/show</code></td></tr>
-      <tr><td><strong>兼容 OpenAI</strong></td><td><code>/v1/embeddings</code>、<code>/v1/chat/completions</code>、<code>/v1/responses</code>、<code>/v1/models</code>、<code>/v1/models/{id}</code>、<code>/v1/videos/generations</code>、<code>/v1/skills</code></td></tr>
+      <tr><td><strong>兼容 OpenAI</strong></td><td><code>/v1/embeddings</code>、<code>/v1/chat/completions</code>、<code>/v1/responses</code>、<code>/v1/models</code>、<code>/v1/models/{id}</code>、<code>/v1/realtime</code>（<a href="#realtime">WebSocket</a>）、<code>/v1/audio/speech</code>、<code>/v1/audio/voices</code>、<code>/v1/audio/transcriptions</code>、<code>/v1/audio/translations</code>、<code>/v1/audio/music</code>、<code>/v1/videos/generations</code>、<code>/v1/skills</code></td></tr>
       <tr><td><strong>兼容 Anthropic</strong></td><td><code>/v1/messages</code>、<code>/v1/messages/count_tokens</code>、<code>/v1/models</code>（请求带 <code>anthropic-version</code> 时为 Anthropic 形状）——见<a href="#anthropic">下文</a></td></tr>
       <tr><td><strong>兼容 Jev</strong></td><td><code>/v1/systemone</code>（在托管的 DiffusionGemma 模型上做类型化决策——见<a href="#jev">下文</a>）</td></tr>
-      <tr><td><strong>Web UI (SSE)</strong></td><td><code>/api/chat</code>、<code>/api/sessions</code>、<code>/api/models</code>、<code>/api/models/load</code>、<code>/api/upload</code>、<code>/api/image-generate</code>、<code>/api/image-generate/stream</code>、<code>/api/image-edit</code>、<code>/api/image-edit/stream</code>、<code>/api/video-generate</code>、<code>/api/video-generate/stream</code>、<code>/api/skills</code>、<code>/api/code/artifacts</code></td></tr>
+      <tr><td><strong>Web UI (SSE)</strong></td><td><code>/api/chat</code>、<code>/api/sessions</code>、<code>/api/models</code>、<code>/api/models/load</code>、<code>/api/upload</code>、<code>/api/image-generate</code>、<code>/api/image-generate/stream</code>、<code>/api/image-edit</code>、<code>/api/image-edit/stream</code>、<code>/api/video-generate</code>、<code>/api/video-generate/stream</code>、<code>/api/voices</code>、<code>/api/skills</code>、<code>/api/code/artifacts</code></td></tr>
       <tr><td><strong>工具端点</strong></td><td><code>/health</code>、<code>/api/version</code>、<code>/api/queue/status</code>、<code>/uploads/*</code>（已存储的上传文件与生成文件）</td></tr>
     </tbody>
   </table>
@@ -200,7 +200,7 @@ curl -X POST http://localhost:5000/v1/chat/completions \
   <p><code>input</code> 可以是字符串，也可以是消息项数组，其内容片段为 <code>input_text</code>、<code>input_image</code>（<code>image_url</code>：data URI）、<code>input_audio</code>（<code>{data, format}</code>），以及对接受 Chat Completions <code>video_url</code> 的模型族使用的 <code>input_video</code>（<code>{url, fps?, max_frames?}</code>，即 embeddings API 的片段）；<code>reasoning</code> 项是其后助手轮次的推理内容，<code>function_call</code> 项是该轮的工具调用，每条 <code>function_call_output</code>（<code>call_id</code>、<code>output</code>）回答其中一个调用；因此客户端把响应的输出项连同调用结果一起发回即可运行工具循环。其他类型（<code>item_reference</code>、内置工具调用）会被跳过并记入日志。<code>instructions</code> 成为系统消息，<code>max_output_tokens</code> 省略时回落到 <code>--max-tokens</code>，<code>reasoning</code> 对象开启思考（<code>{"effort": "none"}</code> 除外；<code>reasoning.effort</code> 是 <code>reasoning_effort</code> 在 Responses 中的写法），推理内容作为消息之前的 <code>reasoning</code> 输出项返回（其 <code>summary</code> 以一个 <code>summary_text</code> 片段承载，流式时为 <code>response.reasoning_summary_text.delta</code> 事件），<code>text.format</code> 请求结构化输出。该路由上 <code>text.format</code> 不能与 <code>reasoning</code> 或 <code>tools</code> 同时使用（任何家族都返回 <code>400</code>）；<a href="#structured">§5</a> 中语法延后生效的例外只适用于 Chat Completions 的 <code>response_format</code>。采样字段、<code>tools</code>、<code>skills</code>、<code>skills_discovery</code> 与 <code>multi_agent</code> 的用法与 Chat Completions 相同。<code>"stream": true</code> 时以具名 SSE 事件推送（<code>response.created</code>、<code>response.output_text.delta</code>……<code>response.completed</code>）。服务端按请求无状态：<code>previous_response_id</code> 会以 <code>400</code> 拒绝，因此请把完整对话放进 <code>input</code>。<code>store</code>（默认 <code>true</code>）只是保留已完成的响应，供 <code>GET /v1/responses/{id}</code> 再次取回——存在内存中，设置了 <code>TS_RESPONSES_STORE_REDIS_URL</code>（或 <code>--redis-url</code>）时存在 Redis 中。</p>
 
   <h3 id="realtime">实时语音对话（<code>/v1/realtime</code>）</h3>
-  <p>一个使用 OpenAI Realtime 协议的 WebSocket。客户端持续发送用户麦克风的声音；服务端找出用户每一轮话的起止，用语音回答，并在被打断时停下。OpenAI 的 SDK 与 Microsoft.Extensions.AI 的 <code>IRealtimeClient</code> 只需改用本服务的地址。模型必须能听语音：<a href="models-text_zh-cn.html#sophon-realtime">Sophon-Realtime-4B-Flash</a>（中文与英文；从声音判断用户是否说完）、更大的后继型号 <a href="models-text_zh-cn.html#sophon-realtime-v2">v2 29B</a>（还能边想边说并调用函数）或 <a href="models-text_zh-cn.html#lfm3">LFM3-Omni</a>（还能写下用户说的话并调用函数）。</p>
+  <p>一个使用 OpenAI Realtime 协议的 WebSocket。客户端持续发送用户麦克风的声音；服务端找出用户每一轮话的起止，用语音回答，并在被打断时停下。OpenAI 的 SDK 与 Microsoft.Extensions.AI 的 <code>IRealtimeClient</code> 只需改用本服务的地址。模型必须能听语音：<a href="models-text_zh-cn.html#sophon-realtime">Sophon-Realtime-4B-Flash</a>（中文与英文；从声音判断用户是否说完）、更大的后继型号 <a href="models-text_zh-cn.html#sophon-realtime-v2">v2 29B</a>（还能边想边说、看图片、调用函数，并写下用户说的话）或 <a href="models-text_zh-cn.html#lfm3">LFM3-Omni</a>（还能写下用户说的话并调用函数）。</p>
   <pre data-lang="python"><code># pip install "openai[realtime]"
 import asyncio, base64
 from openai import AsyncOpenAI
@@ -225,7 +225,18 @@ async def main():
         talking.cancel()
 
 asyncio.run(main())</code></pre>
+  <p>使用 v2 时，消息里可以有图片：<code>input_image</code> 项，图片以 <code>data:</code> URL 发送。不带文字的图片属于用户接下来说的话。会话带有 <code>audio.input.transcription</code> 时，用户说的话会以文字返回，在回复的第一声之后到达。4B 没有这两项功能。</p>
   <p>C# 程序、会话的各个字段、轮次检测以及与 OpenAI 服务的不同之处：<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md#实时语音对话v1realtime">API 示例 →</a></p>
+
+  <h3 id="voices">用录音制作音色（<code>/v1/audio/voices</code>）</h3>
+  <p>两个 <a href="models-text_zh-cn.html#sophon-realtime">Sophon-Realtime</a> 模型还能用由 3 到 12 秒录音制作的音色说话。<strong>只能使用你自己的声音，或者声音的主人已经同意你使用的声音</strong>：<code>consent=true</code> 就是你对此的声明。</p>
+  <pre data-lang="bash"><code># 制作一个音色，再用它说话
+curl http://localhost:5000/v1/audio/voices \
+  -F name=Anna -F consent=true -F audio_sample=@anna.wav
+curl http://localhost:5000/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -d '{"model": "DuplexJev-27B-Q4_K_M", "input": "Good morning!", "voice": "Anna"}' -o morning.wav</code></pre>
+  <p>凡是选择音色的地方都可以使用这个名称：这里、聊天的语音回复和实时语音对话。<code>GET /v1/audio/voices</code> 列出音色，<code>DELETE /v1/audio/voices/{id}</code> 删除一个制作的音色。在 Web UI 与 TensorAgent 中，打开 <strong>Speak replies</strong>（TensorAgent 的中文界面中为<strong>朗读回复</strong>），再点击音色列表旁边的 <strong>＋</strong>。录音不会保留。各个字段、限制与错误：<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md#用录音制作音色v1audiovoices">API 示例 →</a></p>
 
   <h3 id="jev">Jev 类型化决策（<code>/v1/systemone</code>）</h3>
   <p>托管模型为 DiffusionGemma 时，<code>POST /v1/systemone</code> 针对一个 <code>state</code>（字符串、对象或数组）回答 Jev 风格的类型化问题，每个样本只做一次带种子的去噪读取，而不是生成文本：<code>noul</code>（为“是”的概率）、<code>choice</code>（2–26 个具名选项）与 <code>score</code>（有序等级，以从 0 起算的期望下标作答）。每个问题形如 <code>{"type", "instructions", "criteria"}</code>：<code>choice</code> 的 <code>criteria</code> 是选项名到描述的映射，<code>score</code> 的 <code>criteria</code> 是按顺序排列的等级数组，<code>noul</code> 的 <code>criteria</code> 可省略，也可以是 <code>{"true": …, "false": …}</code> 对象；问题中的其他字段返回 <code>422</code>。<code>model</code> 可以写已加载的文件名、<code>jev-latest</code> 或 <code>jev-preview</code>——后两者只是已加载模型的别名，不是另外的检查点。</p>

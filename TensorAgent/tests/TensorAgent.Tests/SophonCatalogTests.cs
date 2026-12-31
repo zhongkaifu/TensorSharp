@@ -5,7 +5,7 @@ using TensorSharp.Models.Sophon;
 namespace TensorAgent.Tests;
 
 /// <summary>The Sophon-Realtime entries: a thinker and, in files of their own, the ear, the talker, its codec and, by release, the voices or the
-/// talker's vocabulary.</summary>
+/// picture encoder and the talker's vocabulary.</summary>
 public sealed class SophonCatalogTests
 {
     private const string Release = "https://huggingface.co/adventists-ai/Sophon-Realtime-4B-Flash/resolve/052cb79374c1e91450a223f43f33da030a06f9e4/";
@@ -37,22 +37,27 @@ public sealed class SophonCatalogTests
     }
 
     [Fact]
-    public void V2IsAThinkerWithItsEarTalkerCodecAndVocabulary()
+    public void V2IsAThinkerWithItsEarPictureEncoderTalkerCodecAndVocabulary()
     {
-        const string release = "https://huggingface.co/adventists-ai/Sophon-Realtime-v2-29B/resolve/15ec51a36e4dc9292c9c81df40198e2ed92f8e7c/talker/";
+        const string repository = "https://huggingface.co/adventists-ai/Sophon-Realtime-v2-29B/resolve/15ec51a36e4dc9292c9c81df40198e2ed92f8e7c/";
+        const string release = repository + "talker/";
         CatalogModel model = ModelCatalog.Find("sophon-realtime-v2-29b-q4km")!;
         Assert.Equal(CatalogFamily.SophonRealtime, model.Family);
         Assert.Equal(("https://huggingface.co/adventists-ai/Sophon-Realtime-v2-29B-GGUF/resolve/50c2990c9c7342ebeff340d50aa7dc8647f5d6f2/DuplexJev-27B-Q4_K_M.gguf",
                 16_742_037_536, "f1baaeed171fcb7a1b1d9333254e48c92c7cfc993958e73e554780db78d2e3fc"),
             (model.Weights.Url, model.Weights.Bytes, model.Weights.Sha256));
         Assert.Equal("https://huggingface.co/adventists-ai/Sophon-Realtime-v2-29B-MLX/resolve/95dd319b7e2b77eb73decc7ffb736babdf5fdbe0/ear/ear.safetensors", model.Projector!.Url);
+        CatalogFile pictures = model.Files.Single(f => f.Role == CatalogFileRole.VisionProjector);
+        Assert.Equal((repository + "vision/visual.safetensors", 921_497_224, "d7defc90994f7bbc58a8feb8d3c4144895babb434a9be9f47e88ae3646e1df33"),
+            (pictures.Url, pictures.Bytes, pictures.Sha256));
         Assert.Equal(new[] { release + "model.safetensors", release + "speech_tokenizer/model.safetensors", release + "vocab.json", release + "merges.txt" },
             model.Files.Where(f => f.Role == CatalogFileRole.SpeechDecoder).Select(f => f.Url));
         // The codec is the 4B's, byte for byte.
         Assert.Equal(ModelCatalog.Find("sophon-realtime-4b-flash-q8-0")!.Files.Single(f => f.FileName == "speech_tokenizer.safetensors").Sha256,
             model.Files.Single(f => f.FileName == "speech_tokenizer.safetensors").Sha256);
         Assert.DoesNotContain(model.Files, f => f.Optional || f.Role == CatalogFileRole.Voice);
-        Assert.Equal(CatalogModalities.Audio, model.Modalities);
+        Assert.Equal(22_987_408_578, model.TotalBytes);
+        Assert.Equal(CatalogModalities.Image | CatalogModalities.Audio, model.Modalities);
         Assert.True(model.SupportsThinking);
         Assert.Equal(262_144, EngineMemoryPolicy.DefaultContextLength(model, DeviceClass.Desktop));
     }
@@ -71,6 +76,8 @@ public sealed class SophonCatalogTests
             SophonCompanion found = SophonCompanion.Locate(Path.Combine(folder, model.Projector!.FileName));
             Assert.Null(found.MissingForSpeech(voices.Length > 0 ? SophonRelease.Flash : SophonRelease.V2));
             Assert.Equal(voices, string.Join(' ', found.Voices.Keys.Order(StringComparer.Ordinal)));
+            // The 4B has no picture encoder.
+            Assert.Equal(model.Files.SingleOrDefault(f => f.Role == CatalogFileRole.VisionProjector)?.FileName, Path.GetFileName(found.PicturesPath));
         }
         finally
         {

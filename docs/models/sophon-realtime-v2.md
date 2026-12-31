@@ -4,27 +4,31 @@
 
 Sophon-Realtime v2 29B by Adventists AI holds spoken conversations. It hears the user's voice itself (nothing is
 transcribed first), judges from what it hears whether the user has finished, and answers at once: it thinks about the
-question while it already speaks. The user can talk over it at any time. Its small sibling,
+question while it already speaks. The user can talk over it at any time. It also sees [pictures](#pictures), writes down
+[what the user said](#transcripts), and speaks in its own voice or in
+[one made from a recording](#voices-from-recordings). Its small sibling,
 [Sophon-Realtime-4B-Flash](sophon-realtime.md), answers without thinking.
 
-It has three parts, which run together on one device:
+It has four parts, which run together on one device:
 
 - the **thinker**, DuplexJev-27B, a fine-tuned Qwen3.8-27B, writes the replies and the thoughts behind them. It is the
   GGUF you load as the model;
 - the **ear**, the Qwen3-ASR audio encoder and a projector, turns speech into input rows for the thinker. It is what
   `--mmproj` names;
+- the **picture encoder**, Qwen 3.5's vision tower, turns pictures into input rows. TensorSharp finds it beside the ear;
 - the **talker**, Sophon-TTS-Flash, a fine-tuned Qwen3-TTS decoder with its code predictor and codec, speaks the text.
-  TensorSharp finds it beside the ear.
+  TensorSharp finds it beside the ear too. Its file also has the encoder that takes the voice from a recording.
 
 | Property | Value |
 |---|---|
 | GGUF architecture | `qwen35` (the thinker) |
 | Model class | [`Qwen35RuntimeModel`](../../TensorSharp.Models/Models/Qwen35/Runtime/Qwen35RuntimeModel.Sophon.cs) on the shared decoder runtime; ear, talker, predictor and codec in [`TensorSharp.Models/Models/Sophon/`](../../TensorSharp.Models/Models/Sophon/), as for the 4B |
-| Input | text; speech, as a live stream on `/v1/realtime` or a WAV, MP3 or Ogg Vorbis clip on the other routes |
+| Input | text; [pictures](#pictures); speech, as a live stream on `/v1/realtime` or a WAV, MP3 or Ogg Vorbis clip on the other routes |
 | Output | text; 24 kHz speech |
 | Languages | it answers in the language it is spoken to; tested in Chinese and English ([Limits](#limits)) |
-| Voice | `chelsie` |
+| Voice | `chelsie`, and [voices from recordings](#voices-from-recordings) |
 | Live conversations | [`/v1/realtime`](../../TensorSharp.Server.Host/API_EXAMPLES.md#live-conversations-v1realtime), OpenAI's Realtime protocol over WebSocket |
+| Transcripts | on `/v1/realtime`, [of what the user said](#transcripts), when the client asks for them |
 | Thinking | in a live conversation, while it speaks; elsewhere `<think>`, off unless asked for |
 | Tool calling | yes, in live conversations too |
 | Speculative decoding | n-gram drafts. The file's metadata counts an MTP block, but it holds none |
@@ -34,7 +38,7 @@ It has three parts, which run together on one device:
 
 ## Run it
 
-A config downloads its pinned files on the first run and checks their SHA-256: 33.9 GB with the Q8_0 thinker, 22.1 GB
+A config downloads its pinned files on the first run and checks their SHA-256: 34.8 GB with the Q8_0 thinker, 23.0 GB
 with Q4_K_M.
 
 ```bash
@@ -67,24 +71,27 @@ The configs name no backend: a Mac runs `ggml_metal`, a machine with an NVIDIA G
 | Thinker, Q8_0 | `DuplexJev-27B-Q8_0.gguf` | 28.60 GB | [adventists-ai/Sophon-Realtime-v2-29B-GGUF](https://huggingface.co/adventists-ai/Sophon-Realtime-v2-29B-GGUF) |
 | Thinker, Q4_K_M | `DuplexJev-27B-Q4_K_M.gguf` | 16.74 GB | the same |
 | Ear | `ear/ear.safetensors` | 0.78 GB | [adventists-ai/Sophon-Realtime-v2-29B-MLX](https://huggingface.co/adventists-ai/Sophon-Realtime-v2-29B-MLX) |
-| Talker | `talker/model.safetensors` | 3.86 GB | [adventists-ai/Sophon-Realtime-v2-29B](https://huggingface.co/adventists-ai/Sophon-Realtime-v2-29B) |
+| Picture encoder | `vision/visual.safetensors` | 0.92 GB | [adventists-ai/Sophon-Realtime-v2-29B](https://huggingface.co/adventists-ai/Sophon-Realtime-v2-29B) |
+| Talker | `talker/model.safetensors` | 3.86 GB | the same |
 | Codec | `talker/speech_tokenizer/model.safetensors` | 0.68 GB | the same |
 | The talker's vocabulary | `talker/vocab.json`, `talker/merges.txt` | 4.4 MB | the same |
 
 The files are read as published; nothing is converted. Keep the folders above, or put everything in one folder as
-`ear.safetensors`, `talker.safetensors`, `speech_tokenizer.safetensors`, `talker_vocab.json` and `talker_merges.txt` (as
-the configs do). With the ear alone the model listens and writes, and the log says which file its speech lacks. The
-vision tower and the voice-cloning encoder of the main repository are not used.
+`ear.safetensors`, `visual.safetensors`, `talker.safetensors`, `speech_tokenizer.safetensors`, `talker_vocab.json` and
+`talker_merges.txt` (as the configs do). With the ear alone the model listens and writes, and the log says which file its
+speech lacks. Without the picture encoder it refuses pictures; the rest works.
 
 **Which thinker.** Q4_K_M is the one to begin with. It answers as many questions correctly as Q8_0
 ([below](#questions-with-one-right-answer)) and thinks over 40% faster, so its replies wait less for their
 conclusions. Q8_0 is closer to the original weights: in 66 spoken conversations
 its likeliest next word was that of the BF16 weights in 98.9% of 10,685 places, Q4_K_M's in 95.7%.
 
-**Memory.** Everything runs on one device. On an A40 the Q4_K_M preset takes 18.9 GiB of GPU memory once it is loaded and
-at most 28.2 GiB with four conversations at once; the Q8_0 preset takes 30.7 GiB and 36.7 GiB. What the prefix cache keeps
-is given up when the memory is needed: with 23.5 GiB free, what a card with 24 GB has, Q4_K_M answered as fast. On a Mac
-the Q4_K_M preset used up to 23.8 GiB. It was tested on 48 GB; smaller Macs were not.
+**Memory.** Everything runs on one device. On an A40 the Q4_K_M preset takes 23.8 GiB of GPU memory once it is loaded and
+at most 30.0 GiB with four conversations at once; the Q8_0 preset takes 36.1 GiB and 42.0 GiB. What the prefix cache keeps
+is given up when the memory is needed. With 23.0 GiB free, what a card with 24 GB has, Q4_K_M fills them once it is loaded:
+one conversation is answered as fast, and of four at once each hears the answer to a puzzle begin after 1.5 s instead of 1.1 s
+(median). On a Mac the Q4_K_M preset used up to 25.4 GiB, with four conversations at once. It was tested on 48 GB; smaller
+Macs were not.
 
 ## A live conversation
 
@@ -123,6 +130,76 @@ rules are those of the project's own server unless this section says otherwise.
 
 Live replies are not sampled: the model takes the likeliest next word unless the client sets a `temperature`. Typed chats
 use the config's sampling, which is what the thinker's own card asks for.
+
+## Pictures
+
+With the picture encoder beside the ear the model sees. It takes pictures in every chat API, in the Web UI and
+TensorAgent, and with `--image` in the CLI, as
+[other models that see](../../TensorSharp.Server.Host/API_EXAMPLES.md#chat-completions-with-image-multimodal-openai-format)
+do. A conversation can hold pictures and speech together. On `/v1/realtime` a picture is part of a message of the user, as
+a data URL:
+
+```json
+{"type": "conversation.item.create", "item": {"type": "message", "role": "user", "content": [
+  {"type": "input_image", "image_url": "data:image/jpeg;base64,/9j/4AAQSkZJRg..."}]}}
+```
+
+The model reads the picture as soon as it comes. A picture without words belongs to what the user says next, so a client
+can send it and leave the question to the user's voice. The
+[API examples](../../TensorSharp.Server.Host/API_EXAMPLES.md#live-conversations-v1realtime) say which pictures are refused.
+
+On an NVIDIA A40 the model answered 12 of 12 questions about pictures correctly, and 3 of 3 later questions about the same
+pictures. In a live conversation with pictures all its answers were right. The first sound came after 1.96 s for the first
+picture after the start, when the encoder is used for the first time, and after 0.19 to 0.39 s for the later ones. The
+encoder's rows differ little from those of Hugging Face's implementation, the resizing of the picture included: the signal is
+53 to 61 dB over the difference there, and on an M5 Pro 58 to 64 dB on `ggml_metal` and 54 to 60 dB on `mlx`. (A photograph in a
+JPEG file is less alike, 36 dB: the two read such files a little differently.)
+
+## Transcripts
+
+A client that shows what the user said asks for it in the session:
+
+```json
+{"type": "session.update", "session": {"type": "realtime", "audio": {"input": {"transcription": {}}}}}
+```
+
+The model then writes down each spoken turn, in `conversation.item.input_audio_transcription.delta` and `.completed`. The
+reply does not wait for this: the text comes after the reply's first sound.
+
+Measured with 115 clips that macOS voices spoke, without noise, on a Mac (`ggml_metal`, Q4_K_M): 0.5% to 0.6% of the
+Chinese characters were wrong and 2.7% of the English words, most of them "twelve" written as "12". A clip took about
+0.7 s. Real microphones, rooms with noise and other languages were not measured. Replies began as soon with transcripts as
+without, after about 0.6 s (median of the [short questions](#speed)). While the text is being written the voice can stand
+still for 0.1 to 0.2 s.
+
+## Voices from recordings
+
+The model speaks as `chelsie`, or in a voice made from 3 to 12 seconds of a recording in which one person speaks clearly,
+in a quiet room. **Use only your own voice, or one whose owner agreed.**
+
+In the Web UI and in TensorAgent, turn on **Speak replies** and press **＋** beside the list of voices. The dialog records
+you (not in TensorAgent for the Mac) or takes a file. Over HTTP:
+
+```bash
+curl http://localhost:5000/v1/audio/voices -F name=Anna -F consent=true -F audio_sample=@anna.wav
+curl http://localhost:5000/v1/audio/speech -H "content-type: application/json" \
+  -d '{"model":"DuplexJev-27B-Q4_K_M","input":"Good morning!","voice":"Anna"}' -o morning.wav
+```
+
+`consent=true` is your statement that the voice is your own or that its owner agreed. The name then works wherever a voice
+is chosen: in `/v1/audio/speech`, in spoken replies over HTTP and in the pages, and as `audio.output.voice` on
+`/v1/realtime`. The recording is not kept. What is kept is a list of numbers that the talker speaks with, in
+`~/.tensorsharp/voices.json`; TensorAgent has a file of its own in its data folder. The
+[4B](sophon-realtime.md) speaks with the same voices, and the CLI with none. The
+[API examples](../../TensorSharp.Server.Host/API_EXAMPLES.md#voices-from-recordings-v1audiovoices) have the routes and
+their rules.
+
+Measured on an A40, only with recordings of synthetic voices: a voice was made in 0.12 to 0.16 s, and the first byte of
+`/v1/audio/speech` in it came after 0.7 to 0.9 s. The speech is like the recorded voice, not the same: its cosine likeness
+was 0.58 to the recorded speaker and 0.44 to the others, and in 83% of the clips the right speaker was the nearest one.
+Whisper large-v3-turbo read 20 of 790 words (2.5%) otherwise than the text. 3 s of recording were as good as 12 s. Compared
+with the project's own code, the encoder's signal is 125 to 133 dB over the difference on `cuda`, `cpu` and `ggml_cpu`, 70 to
+79 dB on `ggml_cuda`, `ggml_vulkan` and `ggml_metal`, and 56 to 59 dB on `mlx`.
 
 ## Quality
 
@@ -239,8 +316,9 @@ the next start.
 The model has no engine of its own:
 
 - The thinker is the same `Qwen35RuntimeModel` that runs the Qwen 3.5, 3.6 and 3.8 models: the graph IR, continuous
-  batching, prefix cache and tensor executors that every decoder shares. The ear, the code predictor and the codec are
-  `NetworkGraph` programs on the same executors, the 4B's with other sizes.
+  batching, prefix cache and tensor executors that every decoder shares. The ear, the code predictor, the codec and the
+  encoder of voices are `NetworkGraph` programs on the same executors, the 4B's, some with other sizes. The picture
+  encoder is the `QwenVLVisionTower` of the other Qwen 3.5-family models.
 - A reply is a set of ordinary requests that begin with the same conversation: the question about the end of the turn, the
   thought, and one request for each clause, whose prompt holds the thought so far as its reasoning. Prompts with clips
   share a step with each other and with the replies that are being written. The states of the delta-net layers after the
@@ -252,22 +330,24 @@ The model has no engine of its own:
   kernel for whole prompts.
 - `SophonSpeaker` speaks the clauses as they come, as for the [4B](sophon-realtime.md#how-it-runs).
 
-Sources: `Qwen35RuntimeModel.Sophon.cs`; `SophonRealtime*.cs`, `SophonThoughts.cs` and `SophonTurns.cs` in
-`TensorSharp.Models/Models/Sophon/`; `ThoughtfulReply.cs`, `ChatGenerationPipeline.ThoughtfulReplies.cs` and `Realtime/` in
-`TensorSharp.Chat/`. Tests: `SophonV2ReplyTests`, `ThoughtfulReplyTests`, `SophonThoughtTests`, `MediaPromptsTogetherTests`
-and the 4B's. The probes behind the tables above are in `eng/sophon/`.
+Sources: `Qwen35RuntimeModel.Sophon.cs`; `SophonRealtime*.cs`, `SophonThoughts.cs`, `SophonTurns.cs` and
+`SophonVoiceEncoder.cs` in `TensorSharp.Models/Models/Sophon/`; `ThoughtfulReply.cs`,
+`ChatGenerationPipeline.ThoughtfulReplies.cs`, `VoiceLibrary.cs` and `Realtime/` in `TensorSharp.Chat/`. Tests:
+`SophonV2ReplyTests`, `ThoughtfulReplyTests`, `SophonThoughtTests`, `MediaPromptsTogetherTests`, `VoiceLibraryTests` and the
+4B's. The probes behind the tables above are in `eng/sophon/`.
 
 ## Limits
 
-- **No transcript of the user**, as with the 4B: a request for input transcription is answered with
-  `transcription_not_supported`.
+- **Transcripts** may have numbers as digits, "12" for "twelve". Only clear clips of synthetic voices
+  [were measured](#transcripts).
 - **Waits for the thought.** A question that takes long to think about makes the reply stand still after its first
   sentence or two ([Speed](#speed)): on a slower device longer, for the thought is written at the speed of the thinker.
 - **Long replies.** A spoken reply stops at the end of the sentence in which it passes 2,500 characters, about three minutes
   of English. Its status is then `incomplete`.
 - **Functions or thoughts.** A session with functions answers everything without a thought, hard questions too.
-- **Images.** The project publishes a vision tower for the thinker. TensorSharp does not load it beside the ear.
-- **Voices.** `chelsie` only. The talker can clone a voice from a recording; TensorSharp does not offer that.
+- **No video.** A live conversation takes pictures only, and video in chats was not tested.
+- **Voices from recordings** were tested only with quiet recordings of synthetic voices. A reply in such a voice needs
+  Sophon-Realtime, v2 or the 4B, as the loaded model: no other model speaks with it.
 - **Other languages.** The model answers in German, Spanish, French, Italian, Japanese, Korean, Portuguese and Russian
   too, and the talker has codes for them. They were not tested.
 - **One device.** With `--tp` or `--layer-split` the thinker loads, but it does not speak.

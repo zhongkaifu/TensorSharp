@@ -378,7 +378,7 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --model <model.gguf> --backend cu
 | `--prompt-attention <path>` | `--backend cuda`（CUDA 执行器）上 prompt 分块注意力的算术。默认：能运行处为 `int8`，其他情况为 `f16`。`int8` 的 Q K^T 用 INT8 张量核心、P V 用 E4M3 张量核心，适用于 256 宽的注意力头、F16 缓存与至少 1,024 个键的窗口，需 `sm_120a` / `sm_121a` 构建；其他情况（其他 GPU、`q8_0` 缓存、其他头宽）默认静默改用 `f16`，只有显式的 `--prompt-attention int8` 会警告一次。`f16` 运行 16 位分段累加的 prompt 内核，与 issue #383 之前的默认逐位一致：需要保持之前的数值时选它。`f32acc` 让张量核心的每个乘积都以 F32 累加（在工作站与数据中心 GPU 上比 `f16` 快，在 GeForce 卡上更慢，首次使用时会报告）。`int8` 与 `f32acc` 未通过 issue #376 在少数长代码窗口上的长上下文质量门槛（散文与检索不受影响）；`int8` 由维护者决定设为默认。decode 行、验证窗口与草稿始终使用 16 位内核。环境变量：`TS_PROMPT_ATTENTION`（命令行参数优先）。 |
 | `--diffusion-products <p>` | `--backend ggml_cuda` 与 `ggml_metal`（需 M5 级 GPU）上扩散模型（MiniMax-H3-Image、MiniMax-H3 视频、Qwen-Image 2.1）宽权重矩阵乘的算术：`bf16`（默认：按原样，BF16 与 Q4_K 走 cuBLAS BF16）、`int8`（DiT 的投影以旋转 INT8 乘积运行，即 ComfyUI `*_int8_convrot` 文件与 stable-diffusion.cpp `--linear-type i8` 的 ConvRot 形式：每个权重先经分块 Hadamard 矩阵旋转（每块 256 个输入），再按行舍入为 8 位，只在模型加载时做一次，并取代原存储权重驻留在设备上；每个 token 在相乘时以同样方式旋转并舍入，在 int8 Tensor Core 上运行，Metal 上则走 GPU 的张量 API：更快，但会改变图像）或 `int8-all`（`int8` 再加上 VAE 解码器的 F16 投影，仅 `ggml_cuda`）。其他后端按原样运行（会给出警告）。配置键 `diffusion-products`；设置 `TS_DIFFUSION_PRODUCTS`。取代 `TS_H3_INT8_MATMUL`（`1` 即 `int8`，`all` 即 `int8-all`），两个主机现在都会拒绝该旧变量。 |
 | `--nvfp4-prompt-activations <a>` | NVFP4 模型的权重矩阵乘如何量化 prompt 行的激活（行数多于 8 位 matvec 所接；decode 行默认使用 8 位激活）：`fp4`（默认，与 llama.cpp 相同：激活舍入为 NVFP4，矩阵乘在块缩放 FP4 Tensor Core 上以 W4A4 运行）或 `q8`（W4A8：激活按每 32 个值舍入为 8 位，与默认 decode 精度相同）。只在具备 FP4 Tensor Core 的 GPU（CC 12.x：`sm_120` / `sm_121`）上生效。在 `--backend ggml_cuda` 上，它作用于共享解码运行时上的模型族（包括 LFM3、Qwen 3.5-3.8 与 Mistral 3）：其每个 NVFP4 矩阵乘向 ggml-cuda 请求 q8 路径，每个 MXFP4 矩阵乘（gpt-oss）亦然（否则 ggml-cuda 在那里同样以 MXFP4 激活按 W4A4 运行）；若设置了 ggml 自己的 `GGML_CUDA_MMQ_PREC`，它仍会对整个进程覆盖这一选择。在 `--backend cuda` 上，它作用于每个模型族：prompt 行走 TensorSharp 的 int8 Tensor Core W4A8 GEMM。其他情况（其他 GPU、其他后端、`ggml_cuda` 上的其他模型族）下，`q8` 会在加载时打印一行说明它不起作用：那里的 prompt 行已使用 8 位激活，或使用 ggml 的默认。在 RTX PRO 4500 Blackwell 上实测（wikitext-2 test，32 段 1024 token）：`q8` 把 LFM3-1.7B NVFP4 的困惑度从 21.7 降到 20.7，把 Qwen3.8-27B NVFP4 的从 6.56 降到 6.44，与 llama.cpp 自己的 q8 路径一致；代价是 `--backend cuda` 上 512 token 的 prompt 分别慢 24% 与 63%（每秒 23.4k 与 2.2k token），[Qwen4 批量解码选项](docs/models/qwen4_zh-cn.md#hugging-face-safetensors)也读取此设置。每个模型在加载时读取该选择。没有环境变量。 |
-| `--prompt-products <f16\|int8>` | `--backend ggml_metal` 上 prompt 分块与量化权重相乘时的算术。`int8` 把参与相乘的行舍入为 8 位，每 32 个输入一个缩放系数：M5 级 GPU 的神经加速器计算 INT8 乘积的速度是半精度的两倍。`f16` 则保持浮点。默认：由模型族决定，Mistral 5、Qwen 4 与 Sophon-Realtime v2 的 thinker（架构 `qwen4exp`）为 `int8`，实测其 prompt 的质量没有下降（[Mistral 5](docs/models/mistral5_zh-cn.md#速度)、[Qwen 4](docs/models/qwen4_zh-cn.md#m5-级-mac-上的速度ggml_metal)）；其他模型族为 `f16`。它作用于超过 16 行的 prompt 分块，适用的权重为 Q4_K、Q5_K 与 IQ4_XS、不少于 400 万个权重的 Q8_0 矩阵（分块不少于 512 行时），以及 1 至 3 位、使用平方 ReLU 的路由专家（Mistral 5）。回复、验证窗口与草稿从不舍入；没有神经加速器的 GPU 上也不舍入。在其他后端上不起作用，给出该参数时加载过程会打印一行说明（`ggml_cuda` 与 `ggml_cpu` 本来就把量化乘积的行舍入为 8 位）。未知值会在启动时被拒绝。配置键 `prompt-products`；没有环境变量。 |
+| `--prompt-products <f16\|int8>` | `--backend ggml_metal` 上 prompt 分块与量化权重相乘时的算术。`int8` 把参与相乘的行舍入为 8 位，每 32 个输入一个缩放系数：M5 级 GPU 的神经加速器计算 INT8 乘积的速度是半精度的两倍。`f16` 则保持浮点。默认：由模型族决定，Mistral 5、Qwen 4（架构 `qwen4exp`）与 Sophon-Realtime v2 的 thinker 为 `int8`，实测其 prompt 的质量没有下降（[Mistral 5](docs/models/mistral5_zh-cn.md#速度)、[Qwen 4](docs/models/qwen4_zh-cn.md#m5-级-mac-上的速度ggml_metal)）；其他模型族为 `f16`。它作用于超过 16 行的 prompt 分块，适用的权重为 Q4_K、Q5_K 与 IQ4_XS、不少于 400 万个权重的 Q8_0 矩阵（分块不少于 512 行时），以及 1 至 3 位、使用平方 ReLU 的路由专家（Mistral 5）。回复、验证窗口与草稿从不舍入；没有神经加速器的 GPU 上也不舍入。在其他后端上不起作用，给出该参数时加载过程会打印一行说明（`ggml_cuda` 与 `ggml_cpu` 本来就把量化乘积的行舍入为 8 位）。未知值会在启动时被拒绝。配置键 `prompt-products`；没有环境变量。 |
 | `--tp <N>` | 张量并行度，仅切分层内权重；默认 `1`。需要架构与 GPU 后端支持。与 `--layer-split P` 一起使用时，在声明支持的架构上选择混合放置（P 个整层阶段，每个阶段 N 张 GPU，仅限单进程）；不支持的请求在启动时失败。环境变量：`TENSORSHARP_TP_DEGREE`。 |
 | `--layer-split <N>` | 按层切分使用的本地 GPU 数；完整层放在不同设备。支持的架构可配合 `--tp-node-id`、`--tp-peers` 跨节点运行；与大于 1 的 `--tp T` 一起使用时选择混合放置（仅限单进程）。详见[多节点推理](docs/multi-node-inference.md)。环境变量：`TENSORSHARP_LAYER_SPLIT_DEGREE`。 |
 | `--tp-node-id <N>` | 多节点分布式张量并行中本节点的 0 起始编号。必须与 `--tp-peers` 一起使用。 |
@@ -2861,8 +2861,9 @@ LiquidCodec 解码器）后即可说话。语音回复与文本运行在同一�
 | CLI `--voice female\|male`、`--language CODE`、`--seed N` | 写入系统提示的音色与语言（语言默认为文本所用的语言，见下文）；语音采样器的种子。 |
 | `POST /v1/audio/speech` | `input`、`voice`（`female`/`male`；其他值，包括 OpenAI 默认的 `alloy`，返回 400 并列出可用音色）、`language`（默认为 `input` 所用的语言）、`response_format` `wav`/`pcm`/`pcm16`、`stream: true`（分块；WAV 流以未知长度头开头）或 `stream_format: "audio"`/`"sse"`、`seed`、`temperature`、`max_frames`。`speed` 不为 1 时返回 400。 |
 | `POST /v1/chat/completions`、`POST /v1/responses` | `"modalities": ["text","audio"]`（交错：文本即转写；对话模式）或 `["audio"]`（纯语音，以 `<|audio_start|>` 开始：LFM3-Omni 会朗读用户的消息而不是回答，与 llama.cpp 相同），配合 `"audio": {"voice": "female", "format": "wav"\|"pcm16"}`（TensorSharp 还读取其中的 `language`、`seed`、`temperature`）。非流式：`message.audio = {id, expires_at, data, transcript}`；流式（仅 pcm16）：`delta.audio` 先发 `id`，再按顺序发 `transcript` 与 `data` 片段，最后是 `expires_at`。一小时内把回复以 `{"role":"assistant","audio":{"id":...}}` 发回，会按其转写渲染。在 chat completions 上，语音请求可以带 `tools`、推理（`think`）、技能和知识库：它就是该请求的文本补全，并把其内容说出来（见下文“语音轮次就是文本轮次”）；带 `tool_calls` 的回复照常返回工具调用，有内容时再附上内容的 `message.audio`。音频与 `response_format` 同用会返回 400。Responses 的音频请求仍拒绝 `tools`、推理、技能与知识库（400）。 |
+| `GET`、`POST /v1/audio/voices`，`DELETE /v1/audio/voices/{id}` | 列出已加载模型的音色，用录音制作一个（`name`、`audio_sample`、`consent=true`；只有加载 Sophon-Realtime 时可以），或删除一个制作的音色：见[下文](#sophon-realtime)。 |
 | `GET /v1/models` | 会说话的模型在 `capabilities` 中列出 `"audio_output"`，并列出其音色；能进行实时对话的模型还列出 `"realtime"` 与 `audio.realtime_route`。 |
-| `POST /api/chat`（Web UI、TensorAgent） | `"speech": true` 或 `{"voice": ..., "language": ...}`：该请求不带语音时的轮次照常运行（推理、技能、工具、代码执行、知识库、子代理以及每一轮，帧也相同），其回答边写边说，语音在夹于其他帧之间的 `audio` 帧中（base64 PCM16，采样率为 `sampleRate`），`done` 帧带有 `audioId`、`audioUrl`（整个轮次的 WAV，位于 `/uploads/`）和 `audioSeconds`。`GET /api/models` 报告 `speechOutput: {available, voices, reason}`；页面只在其可用时显示 **Speak replies** 开关，边生成边播放，并保留播放器与下载链接。见 [API_EXAMPLES_zh-cn.md → 语音回复](TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md#语音回复speech)。 |
+| `POST /api/chat`（Web UI、TensorAgent） | `"speech": true` 或 `{"voice": ..., "language": ...}`：该请求不带语音时的轮次照常运行（推理、技能、工具、代码执行、知识库、子代理以及每一轮，帧也相同），其回答边写边说，语音在夹于其他帧之间的 `audio` 帧中（base64 PCM16，采样率为 `sampleRate`），`done` 帧带有 `audioId`、`audioUrl`（整个轮次的 WAV，位于 `/uploads/`）和 `audioSeconds`。`GET /api/models` 报告 `speechOutput: {available, voices, reason, cloning}`；页面只在其可用时显示 **Speak replies** 开关，边生成边播放，并保留播放器与下载链接。见 [API_EXAMPLES_zh-cn.md → 语音回复](TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md#语音回复speech)。 |
 
 **语言。** LFM3-Omni 的交错模式与纯语音模式只会说英语；它的 TTS 能说 ar、da、de、el、en（en-us、en-gb）、es、fi、fr、
 he、it、ja、ko、nl、pl、pt、sv、tr 与 zh。语音回复的语言取请求中的 `language`（`speech.language`、`audio.language`、
@@ -2902,16 +2903,20 @@ curl http://localhost:5000/v1/chat/completions -H "content-type: application/jso
 ### Sophon-Realtime
 
 Sophon-Realtime-4B-Flash 与 v2 29B 在文本模型旁边另有一个语音解码器（*talker*），模型一边写，它一边读出回复的文本。把编码器作为投影器加载
-（`--mmproj ear.safetensors`）；talker、它的编解码器与音色会在旁边自动找到。配置（[4B-Flash](config/sophon-realtime-4b-flash.json)、
+（`--mmproj ear.safetensors`）；talker、它的编解码器、音色以及 v2 的图片编码器会在旁边自动找到。配置（[4B-Flash](config/sophon-realtime-4b-flash.json)、
 [v2 29B](config/sophon-realtime-v2-29b.json)）会下载全部文件。上面的路由与选项同样适用，区别在于：
 
-- 4B 的音色为 `chelsie`（默认）与 `brand`，v2 只有 `chelsie`；两者都面向中文与英文。语音的温度为 0.7，除非用 `--speech-temperature` 或
+- 4B 的音色为 `chelsie`（默认）与 `brand`，v2 的音色为 `chelsie`；两者都面向中文与英文。语音的温度为 0.7，除非用 `--speech-temperature` 或
   `temperature` 指定。
+- 在服务与 TensorAgent 中，两者还能用[由录音制作的音色](docs/models/sophon-realtime-v2_zh-cn.md#用录音制作音色)说话：`POST /v1/audio/voices`，
+  或页面中音色列表旁边的 **＋**，可把 3 到 12 秒的语音做成一个有名称的音色。只能使用你自己的声音，或者声音的主人已经同意你使用的声音。
 - 每个语音回复都是边写边说的文本回复，因此 `modalities` 为 `["audio"]` 时同样有转写，`--speech-mode` 不起作用。
 - 不带文字的录音就是用户说的话，由模型直接回答：在 CLI 中是不带 `--input`（`--audio question.wav`），在 Web UI 与 TensorAgent 中也是如此。
 - 在 Web UI、TensorAgent 与 CLI 的聊天中，4B 使用原项目的系统提示，代替技能与工具，除非对话要求使用它们
   （[原因](docs/models/sophon-realtime_zh-cn.md#运行)）；v2 与其他模型一样使用技能与工具。
 - 在实时对话中，v2 边想边说。在其他地方，只有请求要求思考时它才思考，并且想完再说。
+- v2 还能看图片，用法与其他带视觉编码器的模型相同；`--image photo.jpg --audio question.wav` 用语音就一张图片提问。在实时对话中，
+  客户端要求时，它会写下用户说的话。
 
 文件、质量与速度见 [Sophon-Realtime-4B-Flash](docs/models/sophon-realtime_zh-cn.md) 与 [Sophon-Realtime v2 29B](docs/models/sophon-realtime-v2_zh-cn.md)。
 
@@ -2923,7 +2928,7 @@ Sophon-Realtime-4B-Flash 与 v2 29B 在文本模型旁边另有一个语音解�
 
 ```bash
 dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/sophon-realtime-4b-flash.json   # 中文、英文
-dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/sophon-realtime-v2-29b-q4.json  # 同样是中文、英文，并且边想边说
+dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/sophon-realtime-v2-29b-q4.json  # 同样是中文、英文；边想边说，能看图片
 dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/lfm3-omni-2b.json --backend ggml_cuda
 ```
 

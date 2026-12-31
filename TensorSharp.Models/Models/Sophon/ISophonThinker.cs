@@ -19,7 +19,7 @@ namespace TensorSharp.Models.Sophon
     /// speaks) is its <see cref="Sophon"/>'s; without one it is the text model it is, and says so where it is asked.
     /// </summary>
     public interface ISophonThinker : IAudioCapableModel, IAudioEncoderLoader, ISpeechOutputLoader, ISpeechOutputModel, ISpeechSynthesisModel,
-        ISpokenTurnModel, ISpokenThoughtModel
+        ISpokenTurnModel, ISpokenThoughtModel, ISpeechTranscribingModel, IVoiceCloningModel
     {
         SophonRealtime Sophon { get; }
 
@@ -86,6 +86,20 @@ namespace TensorSharp.Models.Sophon
         DecodedAudio ISpeechSynthesisModel.SynthesizeStream(string text, SpeechSynthesisOptions options, Action<float[]> onSamples,
             CancellationToken cancellationToken) => Sophon.Synthesize(text, options, onSamples, cancellationToken);
 
+        // ---- voices from recordings
+
+        bool IVoiceCloningModel.ClonesVoices => Sophon.ClonesVoices;
+
+        string IVoiceCloningModel.VoiceCloningUnavailableReason => Sophon.VoiceCloningUnavailableReason;
+
+        string IVoiceCloningModel.VoiceFormat => SophonRealtime.VoiceFormat;
+
+        (double Least, double Most) IVoiceCloningModel.VoiceSampleSeconds => (SophonRealtime.LeastSampleSeconds, SophonRealtime.MostSampleSeconds);
+
+        float[] IVoiceCloningModel.VoiceOf(DecodedAudio speech) => Sophon.VoiceOf(speech);
+
+        void IVoiceCloningModel.SetClonedVoices(IReadOnlyDictionary<string, float[]> voices) => Sophon.SetClonedVoices(voices);
+
         // ---- a live conversation
 
         bool ISpokenTurnModel.JudgesSpokenTurns => Sophon.Ear != null;
@@ -101,5 +115,9 @@ namespace TensorSharp.Models.Sophon
         string ISpokenTurnModel.InterruptedReplyMark => SophonTurns.Interrupted;
 
         SpokenThoughtPolicy ISpokenThoughtModel.SpokenThought => Sophon.Ear == null ? null : Sophon.Release.Thought;
+
+        bool ISpeechTranscribingModel.WritesDownSpeech => Sophon.Ear != null && Sophon.Release.WriteDown != null;
+
+        (string System, string Text) ISpeechTranscribingModel.TranscriptionPrompt(string language) => (Sophon.Release.WriteDown, "");
     }
 }

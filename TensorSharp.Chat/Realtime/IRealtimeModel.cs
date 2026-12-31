@@ -33,6 +33,9 @@ namespace TensorSharp.Server.Realtime
         /// <summary>The model can write down what it hears (<see cref="TranscribeAsync"/>).</summary>
         bool Transcribes { get; }
 
+        /// <summary>The model sees the pictures that the user shows it.</summary>
+        bool Sees => false;
+
         /// <summary>In a later turn the model hears its own replies again, as audio, rather than reading them.</summary>
         bool HearsItsReplies { get; }
 

@@ -244,12 +244,13 @@ public sealed class Lfm3AudioFrontEndTests
             byte[] copy = (byte[])wav.Clone();
             BitConverter.GetBytes(unknown).CopyTo(copy, 4);
             BitConverter.GetBytes(unknown).CopyTo(copy, copy.Length - 3 * 8 - 4);
-            DecodedAudio audio = DesktopMediaProvider.ParseStreamedWav(copy, "test");
+            DecodedAudio audio = DesktopMediaProvider.ParseStreamedWav(new MemoryStream(copy), "test");
             Assert.Equal(22050, audio.SampleRate);
             Assert.Equal(new[] { 0.5f, -0.25f, 1f }, audio.Channels[0]);
             Assert.Equal(new[] { 0.125f, 0f, -1f }, audio.Channels[1]);
         }
-        Assert.Throws<InvalidDataException>(() => DesktopMediaProvider.ParseStreamedWav(new byte[] { 1, 2, 3 }, "test"));
+        Assert.Throws<InvalidDataException>(() => DesktopMediaProvider.ParseStreamedWav(new MemoryStream(new byte[] { 1, 2, 3 }), "test"));
+        Assert.Throws<MediaInputException>(() => DesktopMediaProvider.ParseStreamedWav(new MemoryStream(wav[..^24]), "test"));
     }
 
     /// <summary>
@@ -295,6 +296,93 @@ public sealed class Lfm3AudioFrontEndTests
             MediaCodecs.Audio = original;
             Directory.Delete(dir, recursive: true);
         }
+    }
+
+    /// <summary>The first seconds of a compressed file are what all of it begins with, whether ffmpeg or a managed decoder reads it.</summary>
+    [FfmpegFact]
+    public void TheFirstSecondsOfACompressedFile()
+    {
+        string ffmpeg = MediaExecutableLocator.Find("ffmpeg", "TS_FFMPEG");
+        string dir = Path.Combine(Path.GetTempPath(), "ts-lfm3-audio-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        IAudioDecoder original = MediaCodecs.Audio;
+        try
+        {
+            MediaCodecs.Audio = DesktopMediaProvider.Instance;
+            string ticket = Path.Combine(RepoRoot(), "InferenceWeb.Tests", "Fixtures", "JevAttachments", "ticket.wav");
+            foreach ((string name, string codec) in new[] { ("a.flac", "flac"), ("a.m4a", "aac"), ("a.mp3", "libmp3lame"), ("a.ogg", "vorbis") })
+            {
+                string file = Path.Combine(dir, name);
+                Run(ffmpeg, "-i", ticket, "-ar", "44100", "-ac", "2", "-c:a", codec, "-strict", "-2", file);
+                DecodedAudio all = AudioIO.Decode(file), first = AudioIO.Decode(file, 1.5);
+                Assert.True(all.DurationSeconds > 5, $"{name}: {all.DurationSeconds} s");
+                Assert.Equal(44100, first.SampleRate);
+                Assert.Equal(all.Channels.Select(plane => plane[..66150]), first.Channels);
+            }
+        }
+        finally
+        {
+            MediaCodecs.Audio = original;
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    /// <summary>Speech is often stored in MP3s of 16 to 24 kHz, which the managed decoder makes noise of.</summary>
+    [FfmpegFact]
+    public void AnMp3SaysTheSameAtEveryRate()
+    {
+        string ffmpeg = MediaExecutableLocator.Find("ffmpeg", "TS_FFMPEG");
+        string dir = Directory.CreateTempSubdirectory("ts-mp3-").FullName;
+        IAudioDecoder original = MediaCodecs.Audio;
+        try
+        {
+            MediaCodecs.Audio = DesktopMediaProvider.Instance;
+            string ticket = Path.Combine(RepoRoot(), "InferenceWeb.Tests", "Fixtures", "JevAttachments", "ticket.wav");
+            float[] speech = Lfm3AudioSignals.Speech(RepoRoot());
+            foreach (int rate in new[] { 11025, 16000, 22050, 24000, 32000, 44100, 48000 })
+            {
+                string mp3 = Path.Combine(dir, $"{rate}.mp3");
+                Run(ffmpeg, "-i", ticket, "-ar", $"{rate}", "-c:a", "libmp3lame", "-b:a", "64k", mp3);
+                Assert.Equal(rate, AudioIO.Decode(mp3).SampleRate);
+                foreach (Func<string, float[]> read in new Func<string, float[]>[]
+                         { Lfm3AudioPreprocessor.LoadAudio, Gemma4AudioPreprocessor.DecodeAudioFile, NemotronAudioPreprocessor.DecodeAudioFile })
+                {
+                    (int lag, double same) = BestLag(speech, read(mp3), 4096);
+                    Assert.True(same > 0.95, $"{read.Method.DeclaringType!.Name} at {rate} Hz: {same:F3} at {lag}");
+                }
+            }
+        }
+        finally
+        {
+            MediaCodecs.Audio = original;
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void AnMp3BelowWhatTheManagedDecoderReadsIsRefusedByIt()
+    {
+        // A tone of 24 kHz (MPEG-2) and one of 32 kHz (MPEG-1).
+        byte[] low = Convert.FromBase64String("//MUxAACeDrAAUMAAXd3dziAYGBgbh6H//MUxAECgDrYAYsAAH+QQMKhJIGTzgAA//MUxAICyELagcoAAJj+mCEWBuHxMtUA//MUxAEB+DrF4ACeIA4h"
+            + "+QG28S4AiiDg//MUxAQByDbV4ABeI3N4dNXXWPRVhJDT//MUxAcCgDaMAAB2AcE3KhgP/QMKOBSJ//MUxAgDKDrN4U0AAQTguIx6eRcRvy5k//MUxAYD"
+            + "4ELAAY8QAG22D+cGotoYfopM//MUxAEAAANIAcAAAEFNRTQuMKqqqqqq"),
+            high = Convert.FromBase64String("//sYxAAABpQzOnWBAAD9DGfDOKAABkkAARXQll3y8aKbB4kgIMyDzc7xNZS1663ff+Ny8AAAAAAAAQCAPg+D4fyBz3/9Pu6fd0gkEGCQs9AjB8RIQIal"
+            + "ARkcnGUIyaGBJlqSGaxSW+QDKcW1JToSQKPgURWEV+IohHo9/zh8PjQV/EQVBURf55YAAAAACYFl//sYxAOCBuQlLf3RACDnhSIBr/CItAAlUfYaX9Rk"
+            + "MEQmMYy8M68IO5i5Mcy0MRQqMMwWT6i7u2cKY7VoX63f3/K1/s6lwhS8HBDIhTUFjrtzA0AJYw/khUNP2BdjBHhDY3vABCRSqFCAArabDBErp7z9Nt/G"
+            + "/39v/Vu0d/937gAAKQaQH5c5jiLZQwLpGDwB//sYxAiCBzglFyz7ZEDXhKW+uhAEeZS7Up6oAMmEUVkbNWGPFZgIQglXM7MqugV+S9O7+/6f+q6r915D"
+            + "/7wAKgSayAB/6aIImL5BIKmLpcmcObnTwVGI4jGFAWGGwOA4CHla/D9/BlHu6v9/w1vub/d//0WqgDzC8Xi8bi8QAAAACAOccAY5flWfriCigfja//sY"
+            + "xA4ACeyVc7j2ghDbiRyDsMABcwqx1mUicC/D4O0ePC+CWEUdxkbeMse5OJQxWiZfjgJEc5Jl4lFJLWir/OIm4mCDh/9NyIRnUazF6milsS4rBY4ylUq6"
+            + "YwpkiswZ4VAQqQxJJq3mly7mly576srWwUVCGQgp4L4KK4d//1VMQU1FNC4wVVVVVVVVVVVV");
+        string dir = Directory.CreateTempSubdirectory("ts-mp3-").FullName;
+        try
+        {
+            string speech = Path.Combine(dir, "speech.mp3"), music = Path.Combine(dir, "music.MP3");
+            File.WriteAllBytes(speech, low);
+            File.WriteAllBytes(music, high);
+            Assert.Contains("from 32 kHz up, .mp3", Assert.Throws<NotSupportedException>(() => ManagedMediaProvider.Instance.Decode(speech, 1)).Message, StringComparison.Ordinal);
+            Assert.Equal(32000, ManagedMediaProvider.Instance.Decode(music, 1).SampleRate);
+        }
+        finally { Directory.Delete(dir, recursive: true); }
     }
 
     private static (int Lag, double Correlation) BestLag(float[] reference, float[] actual, int maxLag)

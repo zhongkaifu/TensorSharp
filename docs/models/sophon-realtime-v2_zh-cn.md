@@ -3,24 +3,27 @@
 [← 返回模型索引](README_zh-cn.md) | [English](sophon-realtime-v2.md)
 
 Adventists AI 的 Sophon-Realtime v2 29B 用语音进行对话。它直接听用户的声音，不先转写成文字；从听到的内容判断用户是否已经说完，并且立刻
-开口：一边说，一边思考问题。用户随时可以打断它。它的小型号 [Sophon-Realtime-4B-Flash](sophon-realtime_zh-cn.md) 不经思考直接回答。
+开口：一边说，一边思考问题。用户随时可以打断它。它还能看[图片](#图片)，写下[用户说的话](#转写)，并用自己的音色或
+[由录音制作的音色](#用录音制作音色)说话。它的小型号 [Sophon-Realtime-4B-Flash](sophon-realtime_zh-cn.md) 不经思考直接回答。
 
-它由三部分组成，在同一块设备上一起运行：
+它由四部分组成，在同一块设备上一起运行：
 
 - **thinker**：DuplexJev-27B，微调过的 Qwen3.8-27B，负责写回复，也负责回复背后的思考。作为模型加载的 GGUF 就是它；
 - **ear**：Qwen3-ASR 的音频编码器加一个投影器，把语音变成 thinker 的输入行。`--mmproj` 指定的就是它；
+- **图片编码器**：Qwen 3.5 的视觉编码器，把图片变成输入行。TensorSharp 会在 ear 旁边找到它；
 - **talker**：Sophon-TTS-Flash，微调过的 Qwen3-TTS 解码器，带编码预测器（code predictor）与编解码器（codec），把文本说出来。
-  TensorSharp 会在 ear 旁边找到它。
+  TensorSharp 也会在 ear 旁边找到它。从录音中提取音色的编码器也在它的文件里。
 
 | 属性 | 值 |
 |---|---|
 | GGUF 架构 | `qwen35`（thinker） |
 | 模型类 | 共享解码运行时上的 [`Qwen35RuntimeModel`](../../TensorSharp.Models/Models/Qwen35/Runtime/Qwen35RuntimeModel.Sophon.cs)；ear、talker、编码预测器与编解码器和 4B 一样，位于 [`TensorSharp.Models/Models/Sophon/`](../../TensorSharp.Models/Models/Sophon/) |
-| 输入 | 文本；语音：在 `/v1/realtime` 上为实时流，在其他路由上为 WAV、MP3 或 Ogg Vorbis 片段 |
+| 输入 | 文本；[图片](#图片)；语音：在 `/v1/realtime` 上为实时流，在其他路由上为 WAV、MP3 或 Ogg Vorbis 片段 |
 | 输出 | 文本；24 kHz 语音 |
 | 语言 | 用听到的语言回答；已测试中文与英文（见[限制](#限制)） |
-| 音色 | `chelsie` |
+| 音色 | `chelsie`，以及[由录音制作的音色](#用录音制作音色) |
 | 实时对话 | [`/v1/realtime`](../../TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md#实时语音对话v1realtime)，即 WebSocket 上的 OpenAI Realtime 协议 |
+| 转写 | 在 `/v1/realtime` 上，客户端要求时提供[用户说的话](#转写) |
 | 思考 | 实时对话中边说边想；其他情况为 `<think>`，不请求则关闭 |
 | 工具调用 | 支持，实时对话中也可用 |
 | 推测解码 | n-gram 草稿。文件的元数据声明了一个 MTP 块，但文件里并没有它 |
@@ -30,7 +33,7 @@ Adventists AI 的 Sophon-Realtime v2 29B 用语音进行对话。它直接听用
 
 ## 运行
 
-配置在首次运行时下载固定版本的文件，并核对 SHA-256：thinker 为 Q8_0 时 33.9 GB，为 Q4_K_M 时 22.1 GB。
+配置在首次运行时下载固定版本的文件，并核对 SHA-256：thinker 为 Q8_0 时 34.8 GB，为 Q4_K_M 时 23.0 GB。
 
 ```bash
 dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/sophon-realtime-v2-29b-q4.json
@@ -59,21 +62,23 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --config config/sophon-realtime-v
 | Thinker，Q8_0 | `DuplexJev-27B-Q8_0.gguf` | 28.60 GB | [adventists-ai/Sophon-Realtime-v2-29B-GGUF](https://huggingface.co/adventists-ai/Sophon-Realtime-v2-29B-GGUF) |
 | Thinker，Q4_K_M | `DuplexJev-27B-Q4_K_M.gguf` | 16.74 GB | 同上 |
 | Ear | `ear/ear.safetensors` | 0.78 GB | [adventists-ai/Sophon-Realtime-v2-29B-MLX](https://huggingface.co/adventists-ai/Sophon-Realtime-v2-29B-MLX) |
-| Talker | `talker/model.safetensors` | 3.86 GB | [adventists-ai/Sophon-Realtime-v2-29B](https://huggingface.co/adventists-ai/Sophon-Realtime-v2-29B) |
+| 图片编码器 | `vision/visual.safetensors` | 0.92 GB | [adventists-ai/Sophon-Realtime-v2-29B](https://huggingface.co/adventists-ai/Sophon-Realtime-v2-29B) |
+| Talker | `talker/model.safetensors` | 3.86 GB | 同上 |
 | 编解码器 | `talker/speech_tokenizer/model.safetensors` | 0.68 GB | 同上 |
 | Talker 的词表 | `talker/vocab.json`、`talker/merges.txt` | 4.4 MB | 同上 |
 
 这些文件按发布时的原样读取，不做任何转换。可以保留上面的文件夹，也可以把所有文件放在同一个文件夹里，命名为 `ear.safetensors`、
-`talker.safetensors`、`speech_tokenizer.safetensors`、`talker_vocab.json` 与 `talker_merges.txt`（配置就是这样做的）。只有 ear 时，
-模型能听、能写，日志会说明语音缺了哪个文件。主仓库里的视觉编码器和声音克隆编码器没有使用。
+`visual.safetensors`、`talker.safetensors`、`speech_tokenizer.safetensors`、`talker_vocab.json` 与 `talker_merges.txt`（配置就是
+这样做的）。只有 ear 时，模型能听、能写，日志会说明语音缺了哪个文件。没有图片编码器时，它会拒绝图片，其他功能照常。
 
 **选哪个 thinker。** 先用 Q4_K_M。它答对的问题与 Q8_0 一样多（见[下文](#有唯一答案的问题)），思考速度快四成以上，因此回复等待结论的时间更短。Q8_0 更接近
 原始权重：在 66 段语音对话的 10,685 个位置上，它最可能的
 下一个词有 98.9% 与 BF16 权重相同，Q4_K_M 为 95.7%。
 
-**内存。** 所有部分都在一块设备上运行。在 A40 上，Q4_K_M 的配置加载后占 18.9 GiB 显存，四个对话同时进行时最多 28.2 GiB；Q8_0 的配置分别为
-30.7 GiB 与 36.7 GiB。前缀缓存保留的内容在需要内存时会让出来：只剩 23.5 GiB 可用时（相当于一块 24 GB 的显卡），Q4_K_M 回答得一样快。在 Mac 上，
-Q4_K_M 的配置最多用了 23.8 GiB。测试用的是 48 GB 的 Mac，更小的没有测试。
+**内存。** 所有部分都在一块设备上运行。在 A40 上，Q4_K_M 的配置加载后占 23.8 GiB 显存，四个对话同时进行时最多 30.0 GiB；Q8_0 的配置分别为
+36.1 GiB 与 42.0 GiB。前缀缓存保留的内容在需要内存时会让出来。只有 23.0 GiB 可用时（相当于一块 24 GB 的显卡），Q4_K_M 加载后会占满它：
+单个对话回答得一样快；四个对话同时进行时，逻辑题回答的第一声从 1.1 秒变为 1.5 秒（中位数）。在 Mac 上，
+Q4_K_M 的配置在四个对话同时进行时最多用了 25.4 GiB。测试用的是 48 GB 的 Mac，更小的没有测试。
 
 ## 一次实时对话
 
@@ -100,6 +105,63 @@ Q4_K_M 的配置最多用了 23.8 GiB。测试用的是 48 GB 的 Mac，更小�
 
 实时回复不做采样：除非客户端设置了 `temperature`，模型总是取最可能的下一个词。文字聊天使用配置中的采样参数，即 thinker 自己的模型卡所要求的
 参数。
+
+## 图片
+
+ear 旁边有图片编码器时，模型就能看图。所有聊天 API、Web UI、TensorAgent 以及 CLI 的 `--image` 都可以给它图片，方法与
+[其他能看图的模型](../../TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md#chat-completions--图片多模态openai-格式)相同。同一段对话里可以既有
+图片又有语音。在 `/v1/realtime` 上，图片是用户消息的一部分，以 data URL 发送：
+
+```json
+{"type": "conversation.item.create", "item": {"type": "message", "role": "user", "content": [
+  {"type": "input_image", "image_url": "data:image/jpeg;base64,/9j/4AAQSkZJRg..."}]}}
+```
+
+图片一到，模型就开始读。不带文字的图片属于用户接下来说的话，因此客户端可以先发送图片，再让用户用语音提问。哪些图片会被拒绝，见
+[API 示例](../../TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md#实时语音对话v1realtime)。
+
+在一块 NVIDIA A40 上，关于图片的 12 个问题和之后关于同样图片的 3 个问题，模型全部答对。在带图片的实时对话中，所有回答都正确。启动后的第一张
+图片要等编码器第一次运行，第一声在 1.96 秒后出现；之后的图片为 0.19 到 0.39 秒。编码器输出的行（包括图片的缩放）与 Hugging Face 的实现相差很小：信号与差异之比
+在 A40 上为 53 到 61 dB，在 M5 Pro 上，`ggml_metal` 为 58 到 64 dB，`mlx` 为 54 到 60 dB。（JPEG 照片为 36 dB：两者读取这种文件的方式略有不同。）
+
+## 转写
+
+客户端要显示用户说的话时，在会话中提出要求：
+
+```json
+{"type": "session.update", "session": {"type": "realtime", "audio": {"input": {"transcription": {}}}}}
+```
+
+模型随后写下用户说的每一轮话，以 `conversation.item.input_audio_transcription.delta` 和 `.completed` 发送。回复不等待转写：文字在回复的
+第一声之后才到。
+
+用 macOS 的语音朗读的 115 段录音测量，没有噪声，设备为 Mac（`ggml_metal`，Q4_K_M）：中文有 0.5% 到 0.6% 的字写错，英文有 2.7% 的词写错，
+其中大多是把 “twelve” 写成 “12”。每段约需 0.7 秒。真实的麦克风、有噪声的房间和其他语言没有测量过。要不要转写，回复都一样快
+开始，第一声约 0.6 秒（[短问题](#速度)的中位数）。写文字的时候，声音可能会停顿 0.1 到 0.2 秒。
+
+## 用录音制作音色
+
+模型用 `chelsie` 的音色说话，也可以用由录音制作的音色。录音需要 3 到 12 秒，只有一个人说话，吐字清楚，环境安静。**只能使用你自己的声音，
+或者声音的主人已经同意你使用的声音。**
+
+在 Web UI 与 TensorAgent 中，打开 **Speak replies**，再点击音色列表旁边的 **＋**。在对话框里可以录音（Mac 上的 TensorAgent 除外），也可以选择文件。
+通过 HTTP：
+
+```bash
+curl http://localhost:5000/v1/audio/voices -F name=Anna -F consent=true -F audio_sample=@anna.wav
+curl http://localhost:5000/v1/audio/speech -H "content-type: application/json" \
+  -d '{"model":"DuplexJev-27B-Q4_K_M","input":"Good morning!","voice":"Anna"}' -o morning.wav
+```
+
+`consent=true` 是你的声明：这是你自己的声音，或者声音的主人已经同意。之后，凡是选择音色的地方都可以使用这个名称：`/v1/audio/speech`、HTTP 与
+页面中的语音回复，以及 `/v1/realtime` 的 `audio.output.voice`。录音不会保留。保留的只是 talker 说话时使用的一组数值，位于
+`~/.tensorsharp/voices.json`；TensorAgent 在自己的数据文件夹里另有一个文件。[4B](sophon-realtime_zh-cn.md) 使用同样的音色，CLI 则没有这些音色。
+各个路由及其规则见 [API 示例](../../TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md#用录音制作音色v1audiovoices)。
+
+在 A40 上测量，只用了合成语音的录音：制作一个音色需要 0.12 到 0.16 秒；用这个音色请求 `/v1/audio/speech`，第一个字节在 0.7 到 0.9 秒后到达。
+说出的声音与录音相似，但不相同：与录音说话人的余弦相似度为 0.58，与其他说话人为 0.44；在 83% 的片段中，最接近的就是正确的说话人。Whisper
+large-v3-turbo 听写的 790 个词中有 20 个与文本不同（2.5%）。3 秒的录音与 12 秒的一样好。与原项目自己的代码相比，编码器输出的信号与差异之比在
+`cuda`、`cpu` 与 `ggml_cpu` 上为 125 到 133 dB，在 `ggml_cuda`、`ggml_vulkan` 与 `ggml_metal` 上为 70 到 79 dB，在 `mlx` 上为 56 到 59 dB。
 
 ## 质量
 
@@ -200,7 +262,8 @@ talker 以 Q8_0 运行，加载时转换；使用它自己的精度时，每个�
 这个模型没有自己的引擎：
 
 - thinker 就是运行 Qwen 3.5、3.6 与 3.8 模型的 `Qwen35RuntimeModel`，使用所有解码器共用的图 IR、连续批处理、前缀缓存与张量执行器。ear、
-  编码预测器与编解码器是同一批执行器上的 `NetworkGraph` 程序，与 4B 的相同，只是尺寸不同。
+  编码预测器、编解码器与音色编码器是同一批执行器上的 `NetworkGraph` 程序，与 4B 的相同，有些尺寸不同。图片编码器就是其他 Qwen 3.5 家族
+  模型所用的 `QwenVLVisionTower`。
 - 一次回复是一组普通的请求，它们都以同一段对话开头：询问一轮是否结束、思考，以及每个分句各一个请求，后者的提示把到那时为止的思考作为自己的
   推理内容。带有录音的提示彼此共用一步，也与正在写的回复共用一步。用户的话之后与目前的思考之后的 delta-net 层状态会保留下来，因此每个分句
   只需读取新增的部分。
@@ -209,19 +272,19 @@ talker 以 Q8_0 运行，加载时转换；使用它自己的精度时，每个�
   delta-net 层都使用处理整段提示的 kernel。
 - `SophonSpeaker` 在分句写出的同时把它们说出来，与 [4B](sophon-realtime_zh-cn.md#如何运行) 相同。
 
-源码：`Qwen35RuntimeModel.Sophon.cs`；`TensorSharp.Models/Models/Sophon/` 中的 `SophonRealtime*.cs`、`SophonThoughts.cs` 与
-`SophonTurns.cs`；`TensorSharp.Chat/` 中的 `ThoughtfulReply.cs`、`ChatGenerationPipeline.ThoughtfulReplies.cs` 与 `Realtime/`。测试：
-`SophonV2ReplyTests`、`ThoughtfulReplyTests`、`SophonThoughtTests`、`MediaPromptsTogetherTests` 以及 4B 的测试。得出上面各表的探针在
-`eng/sophon/`。
+源码：`Qwen35RuntimeModel.Sophon.cs`；`TensorSharp.Models/Models/Sophon/` 中的 `SophonRealtime*.cs`、`SophonThoughts.cs`、`SophonTurns.cs`
+与 `SophonVoiceEncoder.cs`；`TensorSharp.Chat/` 中的 `ThoughtfulReply.cs`、`ChatGenerationPipeline.ThoughtfulReplies.cs`、`VoiceLibrary.cs`
+与 `Realtime/`。测试：`SophonV2ReplyTests`、`ThoughtfulReplyTests`、`SophonThoughtTests`、`MediaPromptsTogetherTests`、`VoiceLibraryTests`
+以及 4B 的测试。得出上面各表的探针在 `eng/sophon/`。
 
 ## 限制
 
-- **不提供用户的转写**，与 4B 相同：请求输入转写会得到 `transcription_not_supported`。
+- **转写**里的数字可能写成阿拉伯数字，例如把 “twelve” 写成 “12”。只[测量过](#转写)清晰的合成语音。
 - **等待思考。** 需要想很久的问题，会让回复在开头一两句之后停下来（见[速度](#速度)）；设备越慢，停得越久，因为思考的速度就是 thinker 的
   速度。
 - **很长的回复。** 语音回复超过 2,500 个字符后，会在当前这句话结束时停下（英语大约三分钟）。这时它的状态是 `incomplete`。
 - **函数与思考不能兼得。** 会话中有函数时，所有回答都不经思考，难题也一样。
-- **图像。** 原项目为 thinker 发布了视觉编码器。TensorSharp 不会在 ear 之外同时加载它。
-- **音色。** 只有 `chelsie`。talker 能够从录音克隆声音，TensorSharp 没有提供这个功能。
+- **没有视频。** 实时对话只接受图片，聊天中的视频没有测试过。
+- **由录音制作的音色**只用合成语音的安静录音测试过。用这样的音色回复时，加载的模型必须是 Sophon-Realtime（v2 或 4B）：其他模型不能用它说话。
 - **其他语言。** 模型也能用德语、西班牙语、法语、意大利语、日语、韩语、葡萄牙语和俄语回答，talker 有它们的语言代码，但没有测试过。
 - **单设备。** 使用 `--tp` 或 `--layer-split` 时 thinker 可以加载，但不能说话。

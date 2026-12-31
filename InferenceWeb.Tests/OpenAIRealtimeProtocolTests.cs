@@ -480,6 +480,32 @@ public sealed class OpenAIRealtimeProtocolTests
         Assert.DoesNotContain("four", content.GetProperty("transcript").GetString());
     }
 
+    [Fact]
+    public async Task APictureIsShownInADataUrl()
+    {
+        static string Show(string url, string id = "seen")
+            => $$$"""{"type":"conversation.item.create","item":{"id":"{{{id}}}","type":"message","role":"user","content":[{"type":"input_image","image_url":"{{{url}}}","detail":"high"},{"type":"input_text","text":"What is it?"}]}}""";
+        string picture = "data:image/png;base64," + Convert.ToBase64String(RealtimeTalk.Picture(64, 48));
+        await using (var blind = new Client())
+        {
+            JsonElement refused = Assert.Single(await blind.Ask(Show(picture))).GetProperty("error");
+            Assert.Equal(("unsupported_parameter", "item.content[0].type"), (refused.GetProperty("code").GetString(), refused.GetProperty("param").GetString()));
+        }
+
+        await using var client = new Client(new ScriptedRealtimeModel { Sees = true });
+        await client.Update("""{"audio":{"input":{"turn_detection":null}}}""");
+        foreach (string wrong in new[] { "https://example.com/cat.png", "data:text/plain;base64,YQ==", "data:image/png,YQ==", "data:image/png;base64", "data:image/png;base64,Y" })
+        {
+            JsonElement refused = Assert.Single(await client.Ask(Show(wrong))).GetProperty("error");
+            Assert.Equal(("invalid_value", "item.content[0].image_url"), (refused.GetProperty("code").GetString(), refused.GetProperty("param").GetString()));
+        }
+        Same("""[{"type":"input_image"},{"type":"input_text","text":"What is it?"}]""", (await client.Ask(Show(picture)))[0].GetProperty("item").GetProperty("content"));
+        Same($$"""[{"type":"input_image","image_url":"{{picture}}"},{"type":"input_text","text":"What is it?"}]""",
+            Assert.Single(await client.Ask("""{"type":"conversation.item.retrieve","item_id":"seen"}""")).GetProperty("item").GetProperty("content"));
+        client.Send("""{"type":"response.create"}""");
+        Assert.Equal(new[] { "user [64x48]: What is it?" }, (await client.Model.NextReply()).Heard);
+    }
+
     // ================================================================ over the socket
 
     private static async Task<(WebSocket Here, WebSocket There)> Connect()

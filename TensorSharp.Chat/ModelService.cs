@@ -542,7 +542,12 @@ namespace TensorSharp.Server
                 // (RunDeferredMediaWarmUps); every other load runs them inside the load, as before.
                 _lifecycle.DeferMediaWarmUps = startupLoad && DeferStartupMediaWarmUps;
                 try { _lifecycle.LoadModel(modelPath, mmProjPath, backendStr); }
-                finally { _lifecycle.DeferMediaWarmUps = false; }
+                finally
+                {
+                    _lifecycle.DeferMediaWarmUps = false;
+                    // After a failure too: the model before it has been loaded again then.
+                    GiveVoices();
+                }
                 telemetry.Loaded(_lifecycle.Architecture, _lifecycle.LoadedBackend,
                     _lifecycle.LoadedTensorParallelDegree, _lifecycle.LoadedLayerSplitDegree);
                 telemetry.DraftHead(_lifecycle.LoadedDraftHeadKind, _lifecycle.LoadedDraftHeadFile);
@@ -985,7 +990,13 @@ namespace TensorSharp.Server
         /// <summary>The loaded model when it is a language model that can speak (its speech decoder may still be missing:
         /// <see cref="TensorSharp.Models.Audio.ISpeechOutputModel.HasSpeechOutput"/>), else null.</summary>
         public virtual TensorSharp.Models.Audio.ISpeechOutputModel SpeechOutputModel
-            => _lifecycle.Model as TensorSharp.Models.Audio.ISpeechOutputModel;
+        {
+            get
+            {
+                FollowVoices();
+                return _lifecycle.Model as TensorSharp.Models.Audio.ISpeechOutputModel;
+            }
+        }
 
         /// <summary>The loaded model speaks through the engine now (an LLM with its speech decoder loaded).</summary>
         public bool HasSpeechOutput => SpeechOutputModel is { HasSpeechOutput: true };

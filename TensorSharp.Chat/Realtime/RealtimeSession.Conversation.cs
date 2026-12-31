@@ -11,6 +11,7 @@ using System.Linq;
 using System.Text.Json;
 using TensorSharp.Models.Audio;
 using TensorSharp.Models.Lfm3;
+using TensorSharp.Models.Media;
 
 namespace TensorSharp.Server.Realtime
 {
@@ -24,6 +25,10 @@ namespace TensorSharp.Server.Realtime
         /// <summary>A conversation that has taken this much of the model's window loses its older half. The rest is for the turns and
         /// replies to come: once the window were full, every prompt would be another one, read from its beginning.</summary>
         private const double MostOfWindow = 0.6;
+
+        /// <summary>Of the pictures that are shown one after another without a word, this many are part of the turn after them. Each before those
+        /// counts as a turn: a client that shows one every second would else fill the model's window.</summary>
+        private const int PicturesOfTurn = 4;
 
         // The language of what the model said last.
         private string _spokenLanguage;
@@ -50,6 +55,9 @@ namespace TensorSharp.Server.Realtime
 
             /// <summary>How long the user speaks in it.</summary>
             public double Seconds;
+
+            /// <summary>The pictures a message shows (files), or null.</summary>
+            public List<string> Pictures;
 
             /// <summary>The response it came from, or null.</summary>
             public Response By;
@@ -86,6 +94,8 @@ namespace TensorSharp.Server.Realtime
             _entries.Insert(at, entry);
             Emit(new RealtimeItemAdded(Before(entry), entry.Item));
             Emit(new RealtimeItemDone(Before(entry), entry.Item));
+            // A picture takes the model a second or two to read: what the user says about it comes after that.
+            if (entry.Pictures != null) ReadAhead();
         }
 
         /// <summary>A client's item as an entry (one of the conversation's, where it only names one).</summary>
@@ -105,7 +115,8 @@ namespace TensorSharp.Server.Realtime
                 entry.Clip = entry.Sound = WriteClip(heard, Rate);
                 entry.Seconds = heard.Length / (double)Rate;
             }
-            entry.Item = item with { Id = item.Id ?? NewId("item"), Content = item.Content.Select(part => part with { Audio = null }).ToArray() };
+            foreach (RealtimeContent part in item.Content.Where(part => part.Image != null)) (entry.Pictures ??= new()).Add(WritePicture(part.Image));
+            entry.Item = item with { Id = item.Id ?? NewId("item"), Content = item.Content.Select(part => part with { Audio = null, Image = null }).ToArray() };
             return entry;
         }
 
@@ -132,7 +143,19 @@ namespace TensorSharp.Server.Realtime
             string sound = entry.Sound;
             double? heard = entry.By?.HeardUpTo;
             RealtimeAudioEncoding encoding = entry.By?.Encoding ?? _options.InputEncoding;
-            Emit(new RealtimeItemRetrieved(() => WithSound(item, sound, heard, encoding)));
+            List<string> pictures = entry.Pictures;
+            Emit(new RealtimeItemRetrieved(() => WithSound(WithPictures(item, pictures), sound, heard, encoding)));
+        }
+
+        private static RealtimeItem WithPictures(RealtimeItem item, List<string> pictures)
+        {
+            if (pictures == null) return item;
+            int next = 0;
+            try
+            {
+                return item with { Content = item.Content.Select(part => part.Kind == RealtimeContentKind.InputImage ? part with { Image = File.ReadAllBytes(pictures[next++]) } : part).ToArray() };
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return item; }
         }
 
         /// <summary>An item with its sound, the first <paramref name="heard"/> seconds of it where that is known. Without, once the
@@ -260,10 +283,21 @@ namespace TensorSharp.Server.Realtime
                 if (item.Role == "assistant" && clip == null && string.IsNullOrWhiteSpace(entry.Text)) continue;
                 var message = new ChatMessage { Role = item.Role, Content = item.Role == "assistant" && clip != null ? "" : entry.Text ?? "" };
                 if (clip != null) message.AudioPaths = new List<string> { clip };
+                if (entry.Pictures != null) message.ImagePaths = new List<string>(entry.Pictures);
                 if (!calls) entry.Record?.ApplyTo(message);
-                messages.Add(message);
+                if (item.Role != "user" || !JoinShown(messages, message)) messages.Add(message);
             }
             return messages;
+        }
+
+        /// <summary>A picture that the user shows without a word belongs to what the user says next: when that is what <paramref name="messages"/> ends
+        /// with, <paramref name="next"/> takes its place, with the picture.</summary>
+        internal static bool JoinShown(List<ChatMessage> messages, ChatMessage next)
+        {
+            if (messages is not [.., { Role: "user", ImagePaths: { Count: > 0 } shown, AudioPaths: not { Count: > 0 } } last] || !string.IsNullOrWhiteSpace(last.Content)) return false;
+            next.ImagePaths = shown.Concat(next.ImagePaths ?? Enumerable.Empty<string>()).ToList();
+            messages[^1] = next;
+            return true;
         }
 
         /// <summary>A function call's arguments as its item carries them.</summary>
@@ -276,21 +310,45 @@ namespace TensorSharp.Server.Realtime
         private void ForgetOldTurns(Entry question)
         {
             if (!_options.ForgetsOldTurns) return;
-            Entry[] turns = _entries.Where(entry => !entry.Hidden && entry != question && entry.Item.Role == "user").ToArray();
+            List<(int First, double Seconds)> turns = TurnsBut(question);
             int forgotten = 0;
             if (_model.TurnPolicy is { } policy)
             {
                 double seconds = turns.Sum(turn => turn.Seconds);
                 bool TooLong(int count, double share)
                     => policy.HistoryTurns > 0 && count > share * policy.HistoryTurns || policy.HistorySpeechSeconds > 0 && seconds > share * policy.HistorySpeechSeconds;
-                if (TooLong(turns.Length, 1))
-                    while (forgotten < turns.Length - 1 && TooLong(turns.Length - forgotten, 0.75)) seconds -= turns[forgotten++].Seconds;
+                if (TooLong(turns.Count, 1))
+                    while (forgotten < turns.Count - 1 && TooLong(turns.Count - forgotten, 0.75)) seconds -= turns[forgotten++].Seconds;
             }
-            if (_tokens > MostOfWindow * _model.Window && _model.Window > 0) forgotten = Math.Max(forgotten, turns.Length / 2);
+            if (_tokens > MostOfWindow * _model.Window && _model.Window > 0) forgotten = Math.Max(forgotten, turns.Count / 2);
             if (forgotten == 0) return;
             _tokens = 0;
-            foreach (Entry entry in _entries.Take(_entries.IndexOf(turns[forgotten])))
+            foreach (Entry entry in _entries.Take(turns[forgotten].First))
                 if (entry.Item.Role != "system") entry.Hidden = true;
+        }
+
+        /// <summary>The user's turns in the model's view but <paramref name="question"/>: where each begins, which is with the pictures shown without
+        /// a word before it (<see cref="JoinShown"/>), and how long the user speaks in it.</summary>
+        private List<(int First, double Seconds)> TurnsBut(Entry question)
+        {
+            var turns = new List<(int First, double Seconds)>();
+            var shown = new Queue<int>();
+            for (int i = 0; i < _entries.Count; i++)
+            {
+                Entry entry = _entries[i];
+                if (entry.Hidden || entry == question) continue;
+                bool said = entry.Item.Role == "user";
+                if (said && entry.Pictures != null && entry.Clip == null && string.IsNullOrWhiteSpace(entry.Text))
+                {
+                    shown.Enqueue(i);
+                    if (shown.Count > PicturesOfTurn) turns.Add((shown.Dequeue(), 0));
+                    continue;
+                }
+                // (Pictures that were answered as they are were a turn.)
+                if (said || shown.Count > 0) turns.Add((shown.TryPeek(out int first) ? first : i, entry.Seconds));
+                shown.Clear();
+            }
+            return turns;
         }
 
         /// <summary>The language the client named for the conversation, or null.</summary>
@@ -305,6 +363,21 @@ namespace TensorSharp.Server.Realtime
         {
             string path = Path.Combine(_directory, $"{++_clips}.wav");
             File.WriteAllBytes(path, Lfm3SpeechAudio.Wav(samples.ToArray(), rate));
+            return path;
+        }
+
+        /// <summary>A picture the model can read: with one that it cannot, every later reply would fail.</summary>
+        private string WritePicture(byte[] picture)
+        {
+            const int smallest = 32;
+            if (!_model.Sees) throw new RealtimeRequestException("invalid_value", "item.content", $"{_model.Name} does not see: it takes speech and text, no pictures.");
+            int width, height;
+            try { MediaCodecs.Image.DecodeRgba(picture, out width, out height); }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { throw new RealtimeRequestException("invalid_value", "item.content", $"The picture cannot be read: {ex.Message}"); }
+            if (width < smallest || height < smallest)
+                throw new RealtimeRequestException("invalid_value", "item.content", $"The picture has {width} x {height} pixels; it needs at least {smallest} on each side.");
+            string path = Path.Combine(_directory, $"{++_clips}.img");
+            File.WriteAllBytes(path, picture);
             return path;
         }
 

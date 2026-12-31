@@ -55,7 +55,7 @@ namespace TensorSharp.Server.Realtime
             _converser = service.SpeechOutputModel;
             _speaker = service.HasSpeechOutput ? _converser : null;
             _judge = service.SpokenTurnModel;
-            _writer = _model as ISpeechTranscribingModel;
+            _writer = _model is ISpeechTranscribingModel { WritesDownSpeech: true } writer ? writer : null;
         }
 
         public string Name => _service.LoadedModelName;
@@ -69,6 +69,8 @@ namespace TensorSharp.Server.Realtime
         public SpokenTurnPolicy? TurnPolicy => _judge?.SpokenTurnPolicy;
 
         public bool Transcribes => _writer != null;
+
+        public bool Sees => _model.HasVisionEncoder();
 
         public bool HearsItsReplies => _judge?.HearsItsOwnReplies ?? false;
 

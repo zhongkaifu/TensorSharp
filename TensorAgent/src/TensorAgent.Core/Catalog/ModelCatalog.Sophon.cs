@@ -73,8 +73,9 @@ public static partial class ModelCatalog
 
     // Sophon-Realtime v2 29B: DuplexJev-27B, a Qwen3.8-27B thinker (qwen35 GGUF) that reasons while it speaks, with an ear and a
     // talker of its own. The files are config/sophon-realtime-v2-29b-q4.json's, all of the project's own repositories, read on
-    // 2026-12-29: the thinker's GGUF, the ear of its MLX build, and the talker, codec and vocabulary of the original release (the
-    // talker reads another vocabulary than the thinker writes). Sizes and SHA-256 are checked against the downloaded bytes.
+    // 2026-12-29: the thinker's GGUF, the ear of its MLX build, and the picture encoder, talker, codec and vocabulary of the
+    // original release (the talker reads another vocabulary than the thinker writes). Sizes and SHA-256 are checked against the
+    // downloaded bytes.
     private const string SophonV2GgufCommit = "50c2990c9c7342ebeff340d50aa7dc8647f5d6f2";
     private const string SophonV2MlxCommit = "95dd319b7e2b77eb73decc7ffb736babdf5fdbe0";
     private const string SophonV2Commit = "15ec51a36e4dc9292c9c81df40198e2ed92f8e7c";
@@ -95,6 +96,11 @@ public static partial class ModelCatalog
             new CatalogFile(CatalogFileRole.Projector, "ear.safetensors",
                 Hf("adventists-ai/Sophon-Realtime-v2-29B-MLX", SophonV2MlxCommit, "ear/ear.safetensors"),
                 779_718_278, "b5453170ac7a5251174af9e139d6f44a4c3133ac0ed56d18f132fe86df2bf24c"),
+            // The engine is given the ear and finds this one beside it. Required, though the model talks without it: the app's
+            // button that fetches a missing vision encoder looks for an optional Projector.
+            new CatalogFile(CatalogFileRole.VisionProjector, "visual.safetensors",
+                Hf("adventists-ai/Sophon-Realtime-v2-29B", SophonV2Commit, "vision/visual.safetensors"),
+                921_497_224, "d7defc90994f7bbc58a8feb8d3c4144895babb434a9be9f47e88ae3646e1df33"),
             // Required, as the ear is: a spoken conversation is what the entry is for.
             new CatalogFile(CatalogFileRole.SpeechDecoder, "talker.safetensors",
                 Hf("adventists-ai/Sophon-Realtime-v2-29B", SophonV2Commit, "talker/model.safetensors"),
@@ -110,7 +116,7 @@ public static partial class ModelCatalog
                 1_671_839, "599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3"),
         },
         // Input only, as for the 4B.
-        Modalities = CatalogModalities.Audio,
+        Modalities = CatalogModalities.Image | CatalogModalities.Audio,
         MinDeviceMemoryGB = 48,
         ContextLength = 16384,
         DeclaredContextLength = 262_144,

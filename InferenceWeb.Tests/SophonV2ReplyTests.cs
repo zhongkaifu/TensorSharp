@@ -12,6 +12,7 @@ using TensorSharp;
 using TensorSharp.Models;
 using TensorSharp.Models.Audio;
 using TensorSharp.Models.Sophon;
+using TensorSharp.Models.Media;
 using TensorSharp.Models.Video;
 using TensorSharp.Runtime;
 using TensorSharp.Runtime.Scheduling;
@@ -154,6 +155,53 @@ public sealed partial class SophonV2ReplyTests(SophonV2SyntheticCompanion files,
             await Hear(model, new RealtimeReplyRequest { History = history, Speaks = true });
             foreach (string kind in new[] { "speaks", "speaks on", "thinks" })
                 Assert.All(_log.Requests(kind), read => Assert.Contains(conversation, earlier => read.Reused >= earlier.Prompt - 1 && read.Prompt > earlier.Prompt));
+        }
+    }
+
+    /// <summary>A picture the user shows is there for the thought and for every clause of the reply, and it is read once: by what is read ahead of
+    /// the question about it, and not again for the turns that follow.</summary>
+    [Fact]
+    public async Task AReplyIsAboutAPictureToo()
+    {
+        const int Side = 256, Rows = (Side / 32) * (Side / 32);
+        ChatMessage Shown(int seed)
+        {
+            string path = Path.Combine(_clips, $"{seed}.png");
+            byte[] picture = Enumerable.Range(0, 3 * Side * Side).Select(i => (byte)(i / 3 % Side * seed + i / 3 / Side * (i % 3))).ToArray();
+            File.WriteAllBytes(path, MediaCodecs.Image.EncodePng(picture, Side, Side, 3));
+            return new ChatMessage { Role = "user", Content = "", ImagePaths = new List<string> { path } };
+        }
+        (ModelService service, HostedRealtimeModel model) = Host();
+        using (service)
+        await using (model)
+        {
+            Assert.True(model.Sees);
+            await model.ReadAheadAsync(new RealtimeReplyRequest { History = new List<ChatMessage>(), Speaks = true }, CancellationToken.None);
+            var said = new List<string>();
+            foreach (int seed in new[] { 1, 5 })
+            {
+                var history = new List<ChatMessage> { Shown(seed) };
+                await model.ReadAheadAsync(new RealtimeReplyRequest { History = history, Speaks = true }, CancellationToken.None);
+                (int Prompt, int Reused)[] ahead = _log.Requests("reads ahead").TakeLast(2).ToArray();
+                Assert.All(ahead, read => Assert.InRange(read.Prompt - read.Reused, Rows, Rows + 40));
+                int least = ahead.Min(read => read.Prompt) - 1;
+                for (int turn = 0; turn < 2; turn++)
+                {
+                    _log.Clear();
+                    ChatMessage spoken = Spoken(1.6, 10 + turn);
+                    if (!RealtimeSession.JoinShown(history, spoken)) history.Add(spoken);
+                    var request = new RealtimeReplyRequest { History = history, Speaks = true };
+                    await model.JudgeTurnAsync(spoken.AudioPaths[0], null, null, request, CancellationToken.None);
+                    (string words, int samples, _) = await Hear(model, request);
+                    Assert.True(samples > 0);
+                    foreach (string kind in new[] { "turn", "thinks", "speaks", "speaks on" })
+                        Assert.All(_log.Requests(kind), read => Assert.True(read.Reused >= least, $"{kind}: {read}, {least} read ahead"));
+                    history.Add(new ChatMessage { Role = "assistant", Content = words });
+                    said.Add(words);
+                }
+            }
+            // (The toy's words depend on what it was shown.)
+            Assert.NotEqual(said[0], said[2]);
         }
     }
 

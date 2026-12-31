@@ -24,6 +24,12 @@
         Sophon-Realtime v2: the first N questions of each set as its project's own server answered them (spoken-questions.py --reference),
         as conversations for `context`: SET.ID.thinks (the question and the thought that followed) and SET.ID.speaks (the question
         and that thought, and the reply that followed). OUT_DIR/contexts.json names the clips the replies name
+    reference.py voice OUT_DIR WAV...
+        whose voice each recording has, as the talker takes it: NAME.voicemel.npy and NAME.voice.npy, the features and the speaker
+        encoder's vector (F32, CPU; the same encoder in both releases, by v2's code), of at most the first 12 seconds at 24 kHz
+    reference.py picture OUT_DIR IMAGE...
+        Sophon-Realtime v2: what the thinker sees in each picture: NAME.pixels.npy [channels][height][width], the picture as its processor
+        prepares it, and NAME.seen.npy, the encoder's rows (F32, CPU)
     reference.py turns URL OUT.json WAV...
         the project's question whether the user has finished speaking, asked of its running server over clips cut at several
         points: [{"name", "lang", "samples", "said", "p": [finished, unfinished, back-channel, hesitating]}]
@@ -512,6 +518,72 @@ def turns(a):
         json.dump(rows, f, ensure_ascii=False)
 
 
+# ---- A voice from a recording --------------------------------------------------------------------------------------------
+
+def voice(a):
+    import torch
+    from safetensors import safe_open
+
+    # The package imports what its own tokenizers of recordings need, which a voice does without.
+    for name in ("qwen_tts", "qwen_tts.core", "qwen_tts.core.models", "qwen_tts.inference"):
+        package = types.ModuleType(name)
+        package.__path__ = [f"{MODEL}/minimal/{name.replace('.', '/')}"]
+        sys.modules[name] = package
+    sys.modules["qwen_tts.inference.qwen3_tts_tokenizer"] = types.SimpleNamespace(Qwen3TTSTokenizer=None)
+    from qwen_tts.core.models.configuration_qwen3_tts import Qwen3TTSSpeakerEncoderConfig
+    from qwen_tts.core.models.modeling_qwen3_tts import Qwen3TTSSpeakerEncoder, mel_spectrogram
+
+    with open(f"{MODEL}/talker/config.json", encoding="utf-8") as f:
+        encoder = Qwen3TTSSpeakerEncoder(Qwen3TTSSpeakerEncoderConfig(**json.load(f)["speaker_encoder_config"])).float().eval()
+    prefix = "speaker_encoder."
+    with safe_open(f"{MODEL}/talker/model.safetensors", "pt") as f:
+        encoder.load_state_dict({k[len(prefix):]: f.get_tensor(k).float() for k in f.keys() if k.startswith(prefix)})
+    os.makedirs(a.out, exist_ok=True)
+    for path in a.wavs:
+        samples, rate = soundfile.read(path, dtype="float32", always_2d=True)
+        samples = np.ascontiguousarray(samples.mean(1)[:12 * rate])
+        if rate != 24000:
+            import soxr
+            samples = soxr.resample(samples, rate, 24000)
+        with torch.no_grad():
+            mel = mel_spectrogram(torch.from_numpy(samples)[None], n_fft=1024, num_mels=128, sampling_rate=24000, hop_size=256, win_size=1024,
+                                  fmin=0, fmax=12000).transpose(1, 2).contiguous()
+            vector = encoder(mel)[0]
+        np.save(f"{a.out}/{name_of(path)}.voicemel.npy", mel[0].numpy())
+        np.save(f"{a.out}/{name_of(path)}.voice.npy", vector.numpy())
+        print(name_of(path), tuple(mel.shape), f"|v| {float(vector.norm()):.4f}", flush=True)
+
+
+def picture(a):
+    import torch
+    from PIL import Image
+    from safetensors.torch import load_file
+    from transformers import AutoImageProcessor
+    from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5VisionConfig
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5VisionModel
+
+    with open(f"{MODEL}/vision/config.json", encoding="utf-8") as f:
+        config = Qwen3_5VisionConfig(**json.load(f)["vision_config"])
+    config._attn_implementation = "eager"
+    encoder = Qwen3_5VisionModel(config).float().eval()
+    prefix = "model.visual."
+    encoder.load_state_dict({k[len(prefix):]: v.float() for k, v in load_file(f"{MODEL}/vision/visual.safetensors").items()})
+    processor = AutoImageProcessor.from_pretrained(f"{MODEL}/vision")
+    os.makedirs(a.out, exist_ok=True)
+    for path in a.wavs:
+        made = processor(images=[Image.open(path).convert("RGB")], return_tensors="pt")
+        (_, high, wide), size, merge = made["image_grid_thw"][0].tolist(), config.patch_size, config.spatial_merge_size
+        with torch.no_grad():
+            seen = encoder(made["pixel_values"], grid_thw=made["image_grid_thw"])
+        seen = getattr(seen, "pooler_output", seen)
+        seen = torch.cat(list(seen)) if isinstance(seen, (list, tuple)) else seen
+        # The patches lie merged block by merged block, each with the picture twice (two frames).
+        pixels = made["pixel_values"].reshape(high // merge, wide // merge, merge, merge, 3, config.temporal_patch_size, size, size)[:, :, :, :, :, 0]
+        np.save(f"{a.out}/{name_of(path)}.pixels.npy", pixels.permute(4, 0, 2, 5, 1, 3, 6).reshape(3, high * size, wide * size).contiguous().numpy())
+        np.save(f"{a.out}/{name_of(path)}.seen.npy", seen.contiguous().numpy())
+        print(name_of(path), f"{wide * size}x{high * size}", tuple(seen.shape), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -536,6 +608,8 @@ def main():
     sub.add_argument("--layers", type=int, default=44, help="v2: so many of its 64 layers stay on the GPU")
     sub = command(thoughts, "out", "sets", needs=("SOPHON_MODEL",))
     sub.add_argument("--n", type=int, default=1000)
+    command(voice, "out", "wavs", needs=("SOPHON_MODEL",))
+    command(picture, "out", "wavs", needs=("SOPHON_MODEL",))
     command(turns, "url", "out", "wavs")
     a = parser.parse_args()
     missing = [name for name in a.needs if not os.environ.get(name) and not (V2 and name == "SOPHON_SOURCE")]

@@ -31,8 +31,10 @@ namespace TensorSharp.Models.Sophon
     /// talker/speech_tokenizer/model.safetensors        speech_tokenizer.safetensors
     /// voices/chelsie_zh.pt (or .npy), ...              chelsie_zh.pt (or .npy), ...
     /// talker/vocab.json, talker/merges.txt             talker_vocab.json, talker_merges.txt
+    /// vision/visual.safetensors                        visual.safetensors
     /// </code>
-    /// <para>The ear alone is enough to listen; speaking needs the others (<see cref="MissingForSpeech"/> says what is missing).</para>
+    /// <para>The ear alone is enough to listen; speaking needs the others (<see cref="MissingForSpeech"/> says what is missing), seeing the
+    /// last one (v2's).</para>
     /// </summary>
     public sealed partial class SophonCompanion
     {
@@ -68,6 +70,9 @@ namespace TensorSharp.Models.Sophon
         public string VocabularyPath { get; private set; }
 
         public string MergesPath { get; private set; }
+
+        /// <summary>The encoder of the thinker's pictures, or null.</summary>
+        public string PicturesPath { get; private set; }
 
         /// <summary>What speech output lacks of the parts <paramref name="release"/> has, or null when every one is here.</summary>
         public string MissingForSpeech(SophonRelease release)
@@ -117,6 +122,7 @@ namespace TensorSharp.Models.Sophon
                 CodecPath = First(root, "talker/speech_tokenizer/model.safetensors", "speech_tokenizer/model.safetensors", "speech_tokenizer.safetensors"),
                 VocabularyPath = First(root, "talker/vocab.json", "talker_vocab.json"),
                 MergesPath = First(root, "talker/merges.txt", "talker_merges.txt"),
+                PicturesPath = First(root, "vision/visual.safetensors", "visual.safetensors"),
             };
             foreach (string folder in new[] { Path.Combine(root, "voices"), root })
             {
@@ -150,6 +156,32 @@ namespace TensorSharp.Models.Sophon
 
         /// <summary>The codec's tensors under their own names.</summary>
         internal GgufFile OpenCodec() => Map(CodecPath, name => name, new Dictionary<string, object> { ["general.architecture"] = "sophon-codec" });
+
+        /// <summary>The picture encoder: a Qwen-VL tower (<see cref="QwenVLVisionTower"/>) under the names of its projector files, its sizes read off
+        /// its tensors. What those do not tell is the tower's own default.</summary>
+        internal GgufFile OpenPictures()
+        {
+            GgufFile file = Map(PicturesPath, PictureName, new Dictionary<string, object> { ["general.architecture"] = "clip" });
+            try
+            {
+                uint Extent(string tensor, int at) => file.Tensors.TryGetValue(tensor, out GgufTensorInfo info) && info.Shape.Length > at ? checked((uint)info.Shape[at])
+                    : throw new InvalidDataException($"'{PicturesPath}' is not Sophon-Realtime's picture encoder: it has no '{tensor}'");
+                uint blocks = 0, patch = Extent("v.patch_embd.weight", 0);
+                while (file.Tensors.ContainsKey($"v.blk.{blocks}.ln1.weight")) blocks++;
+                file.Metadata["clip.vision.patch_size"] = patch;
+                file.Metadata["clip.vision.image_size"] = patch * (uint)Math.Round(Math.Sqrt(Extent("v.position_embd.weight", 1)));
+                file.Metadata["clip.vision.embedding_length"] = Extent("v.position_embd.weight", 0);
+                file.Metadata["clip.vision.feed_forward_length"] = Extent("v.blk.0.ffn_up.weight", 1);
+                file.Metadata["clip.vision.block_count"] = blocks;
+                file.Metadata["clip.vision.projection_dim"] = Extent("mm.2.weight", 1);
+                return file;
+            }
+            catch
+            {
+                file.Dispose();
+                throw;
+            }
+        }
 
         /// <summary>Tensor <paramref name="name"/> of a mapped part as F32 values, whatever float format it is stored in.</summary>
         internal static float[] ReadValues(GgufFile file, string name, out long[] ne)
@@ -256,6 +288,32 @@ namespace TensorSharp.Models.Sophon
                 }
             }
             return GgufFile.OpenMappedView(metadata, views);
+        }
+
+        [GeneratedRegex(@"^(?:model\.)?visual\.(?:blocks\.(\d+)\.)?(.+)\.(weight|bias)$", RegexOptions.CultureInvariant)]
+        private static partial Regex PictureTensor();
+
+        /// <summary>The name a tensor of the picture encoder has in a Qwen-VL projector file, or null: it is none of its.</summary>
+        private static string PictureName(string name)
+        {
+            Match tensor = PictureTensor().Match(name);
+            if (!tensor.Success) return null;
+            string part = (tensor.Groups[1].Success, tensor.Groups[2].Value) switch
+            {
+                (true, "norm1") => "ln1",
+                (true, "norm2") => "ln2",
+                (true, "attn.qkv") => "attn_qkv",
+                (true, "attn.proj") => "attn_out",
+                (true, "mlp.linear_fc1") => "ffn_up",
+                (true, "mlp.linear_fc2") => "ffn_down",
+                (false, "patch_embed.proj") => "v.patch_embd",
+                (false, "pos_embed") => "v.position_embd",
+                (false, "merger.norm") => "v.post_ln",
+                (false, "merger.linear_fc1") => "mm.0",
+                (false, "merger.linear_fc2") => "mm.2",
+                _ => throw new InvalidDataException($"unexpected tensor '{name}' in Sophon-Realtime's picture encoder"),
+            };
+            return (tensor.Groups[1].Success ? $"v.blk.{tensor.Groups[1].Value}.{part}" : part) + "." + tensor.Groups[3].Value;
         }
 
         [GeneratedRegex(@"^talker\.model\.layers\.(\d+)\.(.+)$", RegexOptions.CultureInvariant)]

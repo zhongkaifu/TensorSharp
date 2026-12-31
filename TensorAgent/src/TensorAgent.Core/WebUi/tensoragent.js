@@ -638,6 +638,7 @@
     });
     picker.value = state.speechVoice || '';
     picker.style.display = speaksReplies() && voices.length > 1 ? '' : 'none';
+    $('speech-voices').style.display = speaksReplies() && state.speechOutput.cloning ? '' : 'none';
   }
 
   /**
@@ -656,10 +657,20 @@
    */
   function speechSession(type) {
     var session = navigator.audioSession;
-    if (!session) return;
+    if (!session || (recording && type !== 'auto')) return;
     try { if (session.type !== type) session.type = type; }
     catch (e) { note('speech-session-failed', (e && e.message) || e); }
   }
+
+  /**
+   * A voice is being recorded (voice.js). No reply is spoken meanwhile: it would be heard
+   * in the recording, and WebKit gives a page that has asked for playback no microphone.
+   */
+  var recording = false;
+  document.addEventListener('ts-recording', function (e) {
+    recording = e.detail;
+    if (recording) { stopLiveSpeech(); speechSession('auto'); }
+  });
 
   var speechContext = null;
   /**
@@ -2866,6 +2877,7 @@
               releaseSpeech('drained');
             });
             view.liveSpeech = liveSpeech = player;
+            if (recording) player.stop();
           }
           var startsIn = null;
           if (view.liveSpeech) {
@@ -4155,6 +4167,14 @@
   });
   $('speech-voice').addEventListener('change', function () {
     state.speechVoice = $('speech-voice').value || null;
+  });
+  // The dialog that makes voices from recordings and forgets them (voice.js); a new one is picked at once.
+  $('speech-voices').addEventListener('click', function () {
+    window.TensorSharpVoice.voices(state.speechOutput.cloning, function (speechOutput, made) {
+      if (speechOutput && speechOutput.available === true) state.speechOutput = speechOutput;
+      if (made) state.speechVoice = made;
+      paintSpeech();
+    });
   });
   $('lora-search').addEventListener('input', function () { if (state.loras) paintLoras(state.loras); });
   $('lora-close').addEventListener('click', closeSheets);

@@ -29,9 +29,12 @@ namespace TensorSharp.Models.Audio
         TranscriptionResult Transcribe(DecodedAudio audio, TranscriptionOptions options = null);
     }
 
-    /// <summary>A language model that writes down the speech it hears when its prompt asks for that (LFM3-Omni).</summary>
+    /// <summary>A language model that writes down the speech it hears when its prompt asks for that (LFM3-Omni, Sophon-Realtime v2).</summary>
     public interface ISpeechTranscribingModel
     {
+        /// <summary>The checkpoint does so. A class may serve others that do not hear, or whose words are too often not the speaker's.</summary>
+        bool WritesDownSpeech => true;
+
         /// <summary>What to ask with a clip of speech in <paramref name="language"/> (a code; null: not known): the system
         /// prompt, and the text of the user's message beside the clip ("" for none).</summary>
         (string System, string Text) TranscriptionPrompt(string language);

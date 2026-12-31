@@ -90,9 +90,19 @@ namespace TensorSharp.Models
             byte[] rgba = ImageProcessorUtils.DecodeImageToRGBA(fileBytes, out int origWidth, out int origHeight);
 
             var (resizedH, resizedW) = SmartResize(origHeight, origWidth);
-            float[] pixels = ImageProcessorUtils.ResizeRgbaToChannelFirstNormalized(
-                rgba, origWidth, origHeight, resizedW, resizedH);
-            return (pixels, resizedH, resizedW);
+            return (Prepare(rgba, origWidth, origHeight, resizedW, resizedH), resizedH, resizedW);
+        }
+
+        /// <summary>The picture as the model's own processor has it (transformers' Qwen2VLImageProcessorFast): resized with torchvision's antialiased
+        /// bicubic in 8 bits, and in [-1, 1]. What a bilinear one makes of small letters is blurred: the encoder's rows of a sheet of text had an SNR of 20 dB
+        /// against those of the original pixels.</summary>
+        private static float[] Prepare(byte[] rgba, int width, int height, int resizedW, int resizedH)
+        {
+            if (width == resizedW && height == resizedH) return ImageProcessorUtils.ResizeRgbaToChannelFirstNormalized(rgba, width, height, width, height);
+            byte[] resized = ImageProcessorUtils.ResizeBicubicAntialiasU8(ImageProcessorUtils.RgbaToPlanarRgb(rgba, width, height), width, height, resizedW, resizedH);
+            var pixels = new float[resized.Length];
+            for (int i = 0; i < pixels.Length; i++) pixels[i] = resized[i] / 127.5f - 1f;
+            return pixels;
         }
 
         /// <summary>
@@ -107,8 +117,7 @@ namespace TensorSharp.Models
                 throw new ArgumentException($"Video frame size {resizedH}x{resizedW} is not a multiple of {Factor}.");
             byte[] fileBytes = File.ReadAllBytes(imagePath);
             byte[] rgba = ImageProcessorUtils.DecodeImageToRGBA(fileBytes, out int origWidth, out int origHeight);
-            return ImageProcessorUtils.ResizeRgbaToChannelFirstNormalized(
-                rgba, origWidth, origHeight, resizedW, resizedH);
+            return Prepare(rgba, origWidth, origHeight, resizedW, resizedH);
         }
 
         /// <summary>TensorSharp's video pixel floor over the whole padded clip.</summary>

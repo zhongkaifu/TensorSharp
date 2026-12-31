@@ -334,7 +334,7 @@ internal sealed partial class OpenAIRealtimeProtocol
         }
     }
 
-    private static RealtimeContent Content(Field part, string role)
+    private RealtimeContent Content(Field part, string role)
     {
         Field type = part.Object().Required("type");
         if (role == "assistant")
@@ -346,10 +346,27 @@ internal sealed partial class OpenAIRealtimeProtocol
                 : new RealtimeContent(RealtimeContentKind.OutputText) { Text = part.Required("text").Text() };
         }
         if (role == "system") type.OneOf("input_text");
-        else if (type.Text() == "input_image") throw type.NotHere("The session takes speech and text, no pictures.");
-        return type.OneOf("input_text", "input_audio") == "input_text"
+        else if (type.Text() == "input_image") return Picture(part, type);
+        return type.OneOf("input_text", "input_audio", "input_image") == "input_text"
             ? new RealtimeContent(RealtimeContentKind.InputText) { Text = part.Required("text").Text() }
             : new RealtimeContent(RealtimeContentKind.InputAudio) { Audio = part.Required("audio").Bytes(), Text = part.Has("transcript", out Field transcript) ? transcript.TextOrNull() : null };
+    }
+
+    /// <summary>A picture the user shows, in a data URL.</summary>
+    private RealtimeContent Picture(Field part, Field type)
+    {
+        if (!_model.Sees) throw type.NotHere($"{_model.Name} does not see: the session takes speech and text, no pictures.");
+        Ignore(part, "detail");
+        Field given = part.Required("image_url");
+        string url = given.Text();
+        int comma = url.IndexOf(',');
+        if (!url.StartsWith("data:image/", StringComparison.OrdinalIgnoreCase) || comma < 0 || !url.AsSpan(0, comma).EndsWith(";base64", StringComparison.OrdinalIgnoreCase))
+            throw given.Wrong("a data URL (data:image/png;base64,...): pictures are not fetched");
+        try
+        {
+            return new RealtimeContent(RealtimeContentKind.InputImage) { Image = Convert.FromBase64String(url[(comma + 1)..]), ImageType = url["data:".Length..url.IndexOf(';')].ToLowerInvariant() };
+        }
+        catch (FormatException) { throw given.Wrong("base64 after the comma"); }
     }
 
     private RealtimeResponseOptions Response(Field response)

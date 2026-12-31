@@ -274,6 +274,27 @@ public class Qwen35MRopeReferencePositionTests
         }
     }
 
+    /// <summary>A request whose prompt goes on from one that another prepared has the positions that the whole prompt would have had, and keeps them.</summary>
+    [Theory]
+    [MemberData(nameof(ScenarioNames))]
+    public void ASharedPromptGoesOnWithItsPositions(string name)
+    {
+        Scenario s = Get(name);
+        var (_, table) = Layout(s.PromptTokens, s.Spans);
+        int rows = table.Length / 3, shared = s.Spans.Length == 0 ? rows / 2 : s.PromptTokens.ToList().FindLastIndex(PadIds().Contains) + 2;
+        Assert.InRange(shared, 1, rows);
+        using var injector = new ModelMultimodalInjector(NewModel());
+        InjectorSetPositions(injector, "prepared", table[..(3 * shared)]);
+        injector.SharePreparedPrompt("prepared", "branch");
+        injector.ClearPreparedPromptState("prepared");
+        Assert.Equal(table, injector.TryGetMRoPEPositionsForSlice("branch", 0, rows));
+        foreach (int at in new[] { shared - 1, shared, rows - 1 })
+            if (at < rows) Assert.Equal(table[(3 * at)..], injector.TryGetMRoPEPositionsForSlice("branch", at, rows - at));
+        Assert.True(InjectorTryGetDelta(injector, "branch", out int delta));
+        Assert.Equal(s.Delta, delta);
+        Assert.Null(injector.TryGetMRoPEPositionsForSlice("prepared", 0, rows));
+    }
+
     [Fact]
     public void Fixture_RecordsItsReferenceSource()
     {

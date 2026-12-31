@@ -1,0 +1,22 @@
+{
+  "voice.title": "녹음으로 만든 목소리",
+  "voice.name": "이름",
+  "voice.consent": "내 목소리이거나, 말한 사람이 사용을 허락했습니다.",
+  "voice.record": "● 녹음",
+  "voice.stop": "■ 중지 · {seconds}초",
+  "voice.choose": "녹음 파일 선택…",
+  "voice.make": "목소리 만들기",
+  "voice.making": "목소리를 만드는 중…",
+  "voice.made": "“{name}” 목소리를 쓸 수 있습니다.",
+  "voice.delete": "삭제",
+  "voice.deleteForGood": "완전히 삭제할까요?",
+  "voice.deleteNamed": "“{name}” 목소리 삭제",
+  "voice.close": "닫기",
+  "voice.how": "녹음한 목소리로 답변을 읽을 수 있습니다. 조용한 곳에서 한 사람이 또렷하게 말한 {least}~{most}초 분량의 녹음이 필요합니다.",
+  "voice.example": "이렇게 읽어 보세요: “점심을 먹고 나니 해가 나서 강가를 걸으며 커피 두 잔을 사고, 내년 여름에 어디로 갈지 이야기했어요.”",
+  "voice.noMicrophone": "브라우저는 localhost 또는 HTTPS 페이지에서만 마이크 사용을 허용합니다.",
+  "voice.noRecording": "이 앱은 여기에서 녹음할 수 없습니다. 대신 녹음 파일을 선택하세요.",
+  "voice.microphoneRefused": "마이크가 허용되지 않았습니다. 이 페이지에 허용한 뒤 다시 시도하세요.",
+  "voice.microphoneMissing": "마이크를 찾을 수 없습니다.",
+  "voice.microphoneFailed": "마이크를 사용할 수 없습니다: {error}"
+}

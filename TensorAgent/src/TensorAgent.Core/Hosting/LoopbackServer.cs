@@ -1034,11 +1034,11 @@ public sealed class LoopbackServer : IDisposable
         // tables the native screens read (PageStrings).
         if (relative == Localization.PageStrings.ScriptName)
             return LoopbackResponse.Text(Localization.PageStrings.Script(), contentType: "text/javascript; charset=utf-8");
-        if (relative is "mask-editor.js" or "mask-editor.css" or "studio.js" or "studio.css")
+        if (relative is "mask-editor.js" or "mask-editor.css" or "studio.js" or "studio.css" or "voice.js" or "voice.css")
         {
             using Stream stream = typeof(LoopbackServer).Assembly
                 .GetManifestResourceStream("TensorAgent.Core.WebUi." + relative)
-                ?? throw new InvalidOperationException("Missing shared selection editor asset: " + relative);
+                ?? throw new InvalidOperationException("Missing shared page asset: " + relative);
             using var reader = new StreamReader(stream);
             return LoopbackResponse.Text(reader.ReadToEnd(), contentType: relative.EndsWith(".css", StringComparison.Ordinal)
                 ? "text/css; charset=utf-8" : "text/javascript; charset=utf-8");
@@ -1096,7 +1096,8 @@ public sealed class LoopbackServer : IDisposable
         html = InsertBefore(html, head, "</head>"u8, prependWhenMissing: true);
         byte[] tag = Encoding.UTF8.GetBytes("\n<link rel=\"stylesheet\" href=\"/mask-editor.css\">\n"
             + "<script src=\"/mask-editor.js\"></script>\n<script src=\"/" + CompanionScriptName + "\"></script>\n"
-            + "<link rel=\"stylesheet\" href=\"/studio.css\"><script src=\"/studio.js\"></script>\n");
+            + "<link rel=\"stylesheet\" href=\"/studio.css\"><script src=\"/studio.js\"></script>\n"
+            + "<link rel=\"stylesheet\" href=\"/voice.css\"><script src=\"/voice.js\"></script>\n");
         return InsertBefore(html, tag, "</body>"u8);
     }
 

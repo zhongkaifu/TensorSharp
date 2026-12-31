@@ -5,10 +5,10 @@
 TensorSharp.Server.Host 提供四种 API 风格、一个兼容 Jev 的判定端点以及若干工具型接口：
 
 - **兼容 Ollama**（`/api/generate`、`/api/chat/ollama`、`/api/tags`、`/api/show`、`/api/embed`）
-- **兼容 OpenAI**（`/v1/chat/completions`、`/v1/responses`、`GET /v1/responses/{id}`、`/v1/models`、`GET /v1/models/{id}`、`/v1/embeddings`、`/v1/audio/speech`、`/v1/realtime`、`/v1/images/generations`、`/v1/images/edits`、`/v1/videos/generations`、`/v1/skills`）
+- **兼容 OpenAI**（`/v1/chat/completions`、`/v1/responses`、`GET /v1/responses/{id}`、`/v1/models`、`GET /v1/models/{id}`、`/v1/embeddings`、`/v1/audio/speech`、`/v1/audio/voices`、`/v1/realtime`、`/v1/images/generations`、`/v1/images/edits`、`/v1/videos/generations`、`/v1/skills`）
 - **兼容 Anthropic**（`/v1/messages`、`/v1/messages/count_tokens`，以及带 `anthropic-version` 头的请求得到 Anthropic 形状的 `/v1/models`）
 - **兼容 Jev** 的类型化判定（`/v1/systemone`，仅限 DiffusionGemma）
-- **Web UI**（`/api/chat`、`/api/sessions`、`/api/models`、`/api/models/load`、`/api/upload`、`/api/skills`、`/api/image-edit`、`/api/image-edit/stream`、`/api/image-generate`、`/api/image-generate/stream`、`/api/video-generate`、`/api/video-generate/stream`）
+- **Web UI**（`/api/chat`、`/api/sessions`、`/api/models`、`/api/models/load`、`/api/upload`、`/api/voices`、`/api/skills`、`/api/image-edit`、`/api/image-edit/stream`、`/api/image-generate`、`/api/image-generate/stream`、`/api/video-generate`、`/api/video-generate/stream`）
 - **工具型接口**（`/api/version`、`/api/queue/status`、`/health`）
 - **个人知识库**（`/api/knowledge`，通过 `TS_KNOWLEDGE_DIRECTORY` 启用）
 
@@ -1213,7 +1213,9 @@ AIAgent agent = new ChatClientAgent(chat, agentOptions);
 | 适合 | 中文与英文的实时对话 | 同上，以及需要思考的问题：边想边说 | 还要看图、调用函数的小模型场景 |
 | 一轮何时结束 | 由模型根据用户的声音判断 | 同左 | 静音 0.5 秒 |
 | 能说 | 中文、英文 | 中文、英文 | 18 种语言 |
-| 转写用户的话 | 否 | 否 | 是 |
+| 转写用户的话 | 否 | 是 | 是 |
+| 看图片 | 否 | 是（ear 旁边要有 `visual.safetensors`） | 是，但没有在实时对话中测试过 |
+| 用[由录音制作的音色](#用录音制作音色v1audiovoices)说话 | 是 | 是 | 否 |
 | 函数 | 较弱 | 支持 | 支持（指令用英文，或不给指令） |
 
 `GET /v1/models` 会在这类模型的 `capabilities` 中列出 `"realtime"`。能听但不会说的模型，例如加载了 mmproj 的
@@ -1350,8 +1352,8 @@ asyncio.run(main())
 | `output_modalities` | `["audio"]`（语音及其转写；会说话的模型的默认值）或 `["text"]` |
 | `audio.input.format`、`audio.output.format` | `{"type": "audio/pcm", "rate": 24000}`（16 位小端单声道，默认）、`audio/pcmu`、`audio/pcma` |
 | `audio.input.turn_detection` | 见下文 |
-| `audio.input.transcription` | `{"language": ...}`：由已加载的模型把用户的话写下来，与 `model` 写什么无关；`null` 表示不转写 |
-| `audio.output.voice` | 模型的某个音色（见 `GET /v1/models`） |
+| `audio.input.transcription` | `{}` 或 `{"language": ...}`：由已加载的模型把用户的话写下来，与 `model` 写什么无关；`null` 表示不转写 |
+| `audio.output.voice` | 模型的某个音色（见 `GET /v1/models`），也可以是[由录音制作的音色](#用录音制作音色v1audiovoices)：写名称，或 `{"id": ...}` |
 | `audio.output.language`、`.temperature`、`.seed` | TensorSharp 自己的字段：对话的语言，以及语音的采样 |
 | `tools`、`tool_choice`、`parallel_tool_calls` | 客户端的函数；`auto`、`none`、`required` 或 `{"type": "function", "name": ...}` |
 | `max_output_tokens` | 一个数字，或 `"inf"` |
@@ -1380,19 +1382,96 @@ asyncio.run(main())
 被用户打断的回复以状态为 `cancelled`、原因为 `turn_detected` 的 `response.done` 结束。对话中保留的是服务端估计用户已经听到的部分，前提是
 客户端收到就立即播放，并且一个回复播完再播下一个。知道得更准确的客户端可以用 `conversation.item.truncate` 说明。
 
+**图片。** 能看图的模型接受用户消息中的图片，以 data URL 发送：
+
+```json
+{"type": "conversation.item.create", "item": {"type": "message", "role": "user", "content": [
+  {"type": "input_image", "image_url": "data:image/jpeg;base64,/9j/4AAQSkZJRg..."}]}}
+```
+
+图片一到，模型就开始读。不带文字的图片属于用户接下来说的话：发送之后，用户就可以直接用语音提问。也可以在同一条消息中用 `input_text`
+附上文字，这时与任何文字消息一样，用 `response.create` 请求回答。以下图片会以 `error` 事件拒绝：不是 `data:image/...;base64,` 形式的 URL
+（服务不会去下载图片）、无法读取、某一边不足 32 像素，或模型不能看图。`conversation.item.retrieve` 会返回图片；其他事件只显示
+`{"type": "input_image"}`。较早的轮次离开模型的视野时（`truncation`），其中的图片也一起离开。不带文字的图片算作其后一轮的一部分，但连续的图片
+只有最后四张如此：在它们之前的每一张都算作一轮。
+
+**转写。** 会话中带有 `audio.input.transcription` 时，用户说的话通过
+`conversation.item.input_audio_transcription.delta` 和 `.completed` 到达。回复不等待转写：转写在回复的第一声之后才开始，没有回复时则立即开始。
+Sophon-Realtime-4B-Flash 以 `.failed` 回应，代码为 `transcription_not_supported`。
+
 与 OpenAI 服务的不同之处：
 
 - 只有已加载的模型会回答；使用其他名称得到 HTTP 404 `model_not_found`。不检查密钥。
 - 测试版协议（`OpenAI-Beta: realtime=v1`、`modalities`、`input_audio_format` 等）会被拒绝，并给出字段的新名称。不提供 WebRTC、SIP 与
   `/v1/realtime/client_secrets`。
-- 以 `error` 事件拒绝的内容：已存储的 `prompt`、不为 1 的 `speed`、`idle_timeout_ms`、图片，以及函数以外的工具。接受但不起作用、并在
-  服务日志中给出警告的内容：`noise_reduction`、`tracing`、`include`、`reasoning`，以及转写的 `prompt`、
+- 以 `error` 事件拒绝的内容：已存储的 `prompt`、不为 1 的 `speed`、`idle_timeout_ms`、不是 data URL 的图片，以及函数以外的工具。接受但
+  不起作用、并在服务日志中给出警告的内容：`noise_reduction`、`tracing`、`include`、`reasoning`、图片的 `detail`，以及转写的 `prompt`、
   `keywords`、`languages`、`delay`。
 - 网页可以从服务自己的源或同一台机器连接；其他来源得到 HTTP 403。
 - 与其他路由一样，配置文件中的采样优先于请求中的采样，除非服务以 `--sampling-precedence request` 启动。
 
 [`eng/validation/MeaiRealtimeProbe`](../eng/validation/MeaiRealtimeProbe/Program.cs) 用 Microsoft.Extensions.AI 的客户端对服务
 进行对话、打断、函数、转写与手动轮次的测试，并报告每个回答用了多长时间。
+
+### 用录音制作音色（`/v1/audio/voices`）
+
+[Sophon-Realtime](../docs/models/sophon-realtime-v2_zh-cn.md#用录音制作音色)（v2 与 4B）可以用由 3 到 12 秒录音制作的音色说话。**只能使用你自己的
+声音，或者声音的主人已经同意你使用的声音。**
+
+```bash
+# 制作一个音色
+curl http://localhost:5000/v1/audio/voices \
+  -F name=Anna -F consent=true -F audio_sample=@anna.wav
+
+# 用它说话
+curl http://localhost:5000/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -d '{"model": "DuplexJev-27B-Q4_K_M", "input": "Good morning!", "voice": "Anna"}' -o morning.wav
+
+# 列出已加载模型的音色：模型自己的，以及由录音制作的（带有 created_at）
+curl http://localhost:5000/v1/audio/voices
+
+# 删除这个音色
+curl -X DELETE http://localhost:5000/v1/audio/voices/Anna
+```
+
+第一条、第三条与最后一条命令的回答：
+
+```json
+{"id": "Anna", "object": "audio.voice", "name": "Anna", "created_at": 1798660800}
+```
+
+```json
+{"object": "list", "data": [
+  {"id": "chelsie", "object": "audio.voice", "name": "chelsie"},
+  {"id": "Anna", "object": "audio.voice", "name": "Anna", "created_at": 1798660800}]}
+```
+
+```json
+{"id": "Anna", "object": "audio.voice.deleted", "deleted": true}
+```
+
+| 表单字段 | 取值 |
+|---|---|
+| `name` | 音色的名称，也是它的 `id`：1 到 40 个字符，可以是任何文字的字母、数字、空格、连字符、点、撇号和下划线，以字母或数字开头。不区分大小写。已被其他音色使用的名称会被拒绝 |
+| `consent` | `true`：你声明这是你自己的声音，或者声音的主人已经同意。OpenAI 的服务在这里要求的是一段同意录音的 id |
+| `audio_sample` | 录音，最大 64 MB：WAV、MP3 或 Ogg Vorbis，以及平台能解码的其他格式。只有一个人说话，吐字清楚，环境安静。至少 3 秒；更长的录音只使用前 12 秒 |
+
+不能制作音色时返回 HTTP 400 和原因：录音太短、太安静、已损坏或无法读取，名称已被使用，没有 `consent`，已经有 100 个音色，或已加载的模型不能制作
+音色。`DELETE` 对不是由录音制作的音色返回 HTTP 404。其他来源的网页既不能制作也不能删除音色：HTTP 403。
+
+凡是选择音色的地方都可以使用这个名称：`/v1/audio/speech` 的 `voice`，`/v1/chat/completions` 与 `/v1/responses` 的 `audio.voice`，
+`/v1/realtime` 的 `audio.output.voice`，以及 [`/api/chat`](#语音回复speech) 的 `speech.voice`。各个 `/v1` 路由也接受 OpenAI 的
+`{"id": "Anna"}`。删除音色时，正在用它说的回复会说完。
+
+录音不会保留。音色是一组数值，保存在 `~/.tensorsharp/voices.json` 中，只有运行服务的用户能够读取；TensorAgent 在自己的数据文件夹里另有一个
+文件。多个服务可以同时使用这个文件（它们借助旁边的 `voices.json.lock` 轮流修改），其中一个服务或你自己所做的修改无需重启即可生效。服务无法理解这个
+文件时，会记录 `voices.unreadable`，并保持文件原样：在你修复或删除它之前，不能制作或删除音色。两个音色同名时使用第一个，并记录
+`voices.repeated`。用 v2 制作的音色也能用于 4B，反过来也一样。
+
+页面使用自己的两个路由。`POST /api/voices` 接受 `name`、`consent` 和名为 `recording` 的文件，返回
+`{"name": "Anna", "speechOutput": {...}}`；`DELETE /api/voices/{name}` 返回 `{"speechOutput": {...}}`。其中的 `speechOutput` 与
+[`/api/models`](#语音回复speech) 中的相同。
 
 ### 子智能体（`multi_agent`）
 
@@ -1607,7 +1686,7 @@ curl http://localhost:5000/api/version
 curl http://localhost:5000/api/models
 ```
 
-`/api/models` 返回唯一承载的 GGUF（如有投影器一并返回），加载后的后端名、可用后端列表、解析出的架构、实际生效的上下文窗口（`contextTokens`，模型文件自身的窗口见 `modelContextTokens`）、是否已加载视觉编码器（`visionReady`）、配置好的默认 `max_tokens`、[技能](#技能apiskills)一节介绍的 `skills` 块、`speechOutput`（`available`、`voices`、`reason`：`/api/chat` 能否给出语音回复，见[语音回复](#语音回复speech)），以及 `spokenTurns`（不带文字发送的录音是否就是用户说的话，由模型直接回答；否则它是一个文件，由客户端用文字提问）。当承载模型会生成视频时，它还会返回一个 `video` 对象 —— `family`（`"ltx-2.5"`、`"minimax-h3"`、`"wan"`）、`supportsAudio`、`supportsImageConditioning`、`supportsEndImageConditioning`、`supportsKeyframeConditioning`、`defaultPreviewFrames`、`supportsReferenceConditioning`、`maxReferenceImages` —— 其他模型下该字段为 `null`。客户端正是靠这一块判断该不该提供首帧、尾帧或最多 N 个参考，而不必去匹配架构字符串：同样三张图片，在 MiniMax-H3 的 Ref2VA 检查点上是三个参考，在 FL2VA 上则是一个非法请求。同样，当承载模型生成图片时还会返回一个 `image` 对象 —— `family`（`"qwen_image"`、`"minimax-h3-image"`）、`supportsEdit`、`supportsMask`，以及 `minimumArea`（模型按训练方式出图的最小面积，没有则为 0；MiniMax-H3-Image 为 4,194,304）—— 其他模型下为 `null`；Web UI 与 TensorAgent 的页面据此识别图像模型。`/api/tags`、`/v1/models`、`/api/show` 中的模型条目始终汇报通过 `--model` 实际启动的文件。如果某个 CUDA 后端没有出现在 `supportedBackends` 中，说明服务启动时未检测到可用的 NVIDIA 驱动/设备或 GGML CUDA 初始化路径；Direct `cuda` 后端在实际推理时仍需要能找到 cuBLAS。如果 `ggml_vulkan` 缺失，说明原生 GGML 桥接库未启用 Vulkan 构建，或未找到支持 Vulkan 1.3 的设备/驱动。如果 `mlx` 缺失，说明主机未检测到可用的 Apple Silicon MLX 运行时。
+`/api/models` 返回唯一承载的 GGUF（如有投影器一并返回），加载后的后端名、可用后端列表、解析出的架构、实际生效的上下文窗口（`contextTokens`，模型文件自身的窗口见 `modelContextTokens`）、是否已加载视觉编码器（`visionReady`）、配置好的默认 `max_tokens`、[技能](#技能apiskills)一节介绍的 `skills` 块、`speechOutput`（`available`、`voices`、`reason`、`cloning`：`/api/chat` 能否给出语音回复，以及模型能否用录音制作音色，见[语音回复](#语音回复speech)），以及 `spokenTurns`（不带文字发送的录音是否就是用户说的话，由模型直接回答；否则它是一个文件，由客户端用文字提问）。当承载模型会生成视频时，它还会返回一个 `video` 对象 —— `family`（`"ltx-2.5"`、`"minimax-h3"`、`"wan"`）、`supportsAudio`、`supportsImageConditioning`、`supportsEndImageConditioning`、`supportsKeyframeConditioning`、`defaultPreviewFrames`、`supportsReferenceConditioning`、`maxReferenceImages` —— 其他模型下该字段为 `null`。客户端正是靠这一块判断该不该提供首帧、尾帧或最多 N 个参考，而不必去匹配架构字符串：同样三张图片，在 MiniMax-H3 的 Ref2VA 检查点上是三个参考，在 FL2VA 上则是一个非法请求。同样，当承载模型生成图片时还会返回一个 `image` 对象 —— `family`（`"qwen_image"`、`"minimax-h3-image"`）、`supportsEdit`、`supportsMask`，以及 `minimumArea`（模型按训练方式出图的最小面积，没有则为 0；MiniMax-H3-Image 为 4,194,304）—— 其他模型下为 `null`；Web UI 与 TensorAgent 的页面据此识别图像模型。`/api/tags`、`/v1/models`、`/api/show` 中的模型条目始终汇报通过 `--model` 实际启动的文件。如果某个 CUDA 后端没有出现在 `supportedBackends` 中，说明服务启动时未检测到可用的 NVIDIA 驱动/设备或 GGML CUDA 初始化路径；Direct `cuda` 后端在实际推理时仍需要能找到 cuBLAS。如果 `ggml_vulkan` 缺失，说明原生 GGML 桥接库未启用 Vulkan 构建，或未找到支持 Vulkan 1.3 的设备/驱动。如果 `mlx` 缺失，说明主机未检测到可用的 Apple Silicon MLX 运行时。
 
 ---
 
@@ -1890,11 +1969,21 @@ system/工具前缀）。
 `/api/models` 会报告当前加载的模型是否支持：
 
 ```json
-"speechOutput": { "available": true, "voices": ["female", "male"], "reason": null }
+"speechOutput": { "available": true, "voices": ["female", "male"], "reason": null, "cloning": null }
 ```
 
 `voices` 中第一个是默认声音（Sophon-Realtime-4B-Flash 为 `chelsie`、`brand`，v2 为 `chelsie`）；`available` 为 false 时 `reason` 说明原因（模型没有语音输出，
-或未加载其语音解码器）。用 `speech` 请求语音回复：`true`（默认声音），或 `{"voice": "...", "language": "..."}`
+或未加载其语音解码器）。模型不能[用录音制作音色](#用录音制作音色v1audiovoices)时，`cloning` 为 `null`。Sophon-Realtime v2 可以；下面是已有一个
+这样的音色时的内容，`voices` 把它列在模型自己的声音之后：
+
+```json
+"speechOutput": { "available": true, "voices": ["chelsie", "Anna"], "reason": null,
+                  "cloning": { "leastSeconds": 3, "mostSeconds": 12, "voices": ["Anna"] } }
+```
+
+`leastSeconds` 与 `mostSeconds` 是制作音色所用录音的长度。
+
+用 `speech` 请求语音回复：`true`（默认声音），或 `{"voice": "...", "language": "..."}`
 （两者均可省略；`language` 是语音的语言代码，如 `en`、`zh`、`fr`；省略时取用户最后一条消息按文字判断出的语言，拉丁字母
 即英语；在 Sophon-Realtime 上它也决定模型自带提示的语言，而且给出它之后，不再像不给时那样告诉模型用户换了语言）。语音轮次就是该请求的文本轮次：不带 `speech` 时同一请求运行的一切（`think` 推理、`skills` 与技能目录、主机的
 代码工具、`tools`、知识库、子代理以及工具循环的每一轮），它都照常运行，帧也相同；模型的 TTS 逐句（Sophon-Realtime 为逐词）说出每一轮边写边出的回答
@@ -1938,6 +2027,11 @@ data: {"done":true,"tokenCount":41,"elapsed":2.9,"tokPerSec":19.3,"aborted":fals
 内置 Web UI 只在 `speechOutput.available` 时显示 **Speak replies** 开关（以及声音选择）；它会在 `audio` 帧到达时
 立即播放，回复完成后在气泡中留下 `<audio>` 播放器和 **Download audio** 链接。TensorAgent 的聊天界面同样如此，
 其 **保存音频** 通过应用的保存对话框完成。
+
+`cloning` 不为 `null` 且 **Speak replies** 打开时，两个页面的声音选择旁边都有一个 **＋**。它打开对话框 **Voices from recordings**
+（TensorAgent 的中文界面为 **从录音制作声音**）：在那里录音（最长 12 秒）或选择文件，起一个名称，并确认这是你自己的声音，或者说话人
+允许你使用它。也可以在这个对话框里删除音色。录音时，正在朗读的回复会停止，以免被录进去。浏览器只允许 `localhost` 或 HTTPS 上的页面使用
+麦克风，而 TensorAgent 在 Mac 上的页面没有麦克风；选择文件则没有这些限制。
 
 ### 文件上传（`/api/upload`）—— 图像、视频、音频、文本、PDF
 

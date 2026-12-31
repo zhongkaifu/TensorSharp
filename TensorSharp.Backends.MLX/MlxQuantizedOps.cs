@@ -1855,8 +1855,15 @@ namespace TensorSharp.MLX
             }
         }
 
-        /// <summary>A BF16 matrix wrapped in place over its mapped bytes, for the direct F32 path.</summary>
-        /// <summary>An F16 or F32 weight kept as its GGUF bytes (no copy), for <see cref="TryAddmmFloatWeight"/>.</summary>
+        /// <summary>An unquantized weight's bytes as an MLX array, wrapped in place. A safetensors file may begin its tensors at any byte, and Metal reads
+        /// nothing sensible from an address that is no multiple of the value's size: such a weight is copied.</summary>
+        private static MlxNative.MlxArray WrapFloats(IntPtr hostData, long bytes, int elementBytes)
+        {
+            int[] shape = { (int)bytes };
+            return hostData % elementBytes == 0 ? MlxNative.NewArrayFromHostNoCopy(hostData, shape, DType.UInt8) : MlxNative.NewArrayFromHost(hostData, shape, DType.UInt8);
+        }
+
+        /// <summary>An F16 or F32 weight kept as its GGUF bytes, for <see cref="TryAddmmFloatWeight"/>.</summary>
         private static DeviceWeight CreateRawFloatWeight(int deviceId, int ggmlType, IntPtr hostData, long ne0, long ne1, long rawBytes)
         {
             string label = ((GgmlTensorType)ggmlType).ToString();
@@ -1871,7 +1878,7 @@ namespace TensorSharp.MLX
             MlxNative.MlxArray rawWeight = default;
             try
             {
-                rawWeight = MlxNative.NewArrayFromHostNoCopy(hostData, new[] { (int)expectedBytes }, DType.UInt8);
+                rawWeight = WrapFloats(hostData, expectedBytes, elementBytes);
                 var entry = new DeviceWeight
                 {
                     Weight = rawWeight, Scales = default, Biases = default, DeviceId = deviceId,
@@ -1884,6 +1891,7 @@ namespace TensorSharp.MLX
             finally { MlxNative.FreeArray(rawWeight); }
         }
 
+        /// <summary>A BF16 matrix kept as its GGUF bytes, for the direct F32 path.</summary>
         private static DeviceWeight CreateRawBf16Weight(int deviceId, IntPtr hostData, long ne0, long ne1, long rawBytes)
         {
             if (ne0 <= 0 || ne1 <= 0 || ne0 > int.MaxValue || ne1 > int.MaxValue)
@@ -1896,7 +1904,7 @@ namespace TensorSharp.MLX
             MlxNative.MlxArray rawWeight = default;
             try
             {
-                rawWeight = MlxNative.NewArrayFromHostNoCopy(hostData, new[] { (int)expectedBytes }, DType.UInt8);
+                rawWeight = WrapFloats(hostData, expectedBytes, sizeof(ushort));
                 var entry = new DeviceWeight
                 {
                     Weight = rawWeight, Scales = default, Biases = default, DeviceId = deviceId,
