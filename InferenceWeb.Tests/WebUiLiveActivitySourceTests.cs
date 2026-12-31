@@ -85,7 +85,7 @@ public class WebUiLiveActivitySourceTests
             RegexOptions.CultureInvariant), progress);
 
         string request = Between(
-            html, "async function requestAssistantResponse()", "function revertFrom(");
+            html, "async function requestAssistantResponse(", "function revertFrom(");
         string done = WindowAfter(request, "if (data.done)", 320);
         Assert.Contains("clearCurrentActivity(assistDiv)", done, StringComparison.Ordinal);
 
@@ -101,7 +101,7 @@ public class WebUiLiveActivitySourceTests
     {
         string html = ReadWebUi();
         string request = Between(
-            html, "async function requestAssistantResponse()", "function revertFrom(");
+            html, "async function requestAssistantResponse(", "function revertFrom(");
         string skillStep = Between(request, "if (data.skill_step)", "if (data.tool_progress)");
 
         Assert.Contains("appendArtifactFiles(assistDiv, data.files)", skillStep, StringComparison.Ordinal);

@@ -1,0 +1,22 @@
+{
+  "call.start": "Hablar con el agente como por teléfono",
+  "call.title": "Llamada de voz",
+  "call.leave": "Colgar",
+  "call.connecting": "Conectando…",
+  "call.reconnecting": "Se perdió la conexión. Reintentando…",
+  "call.listening": "Habla cuando quieras",
+  "call.hearing": "Escuchando…",
+  "call.muted": "Tu micrófono está apagado",
+  "call.thinking": "Pensando…",
+  "call.speaking": "Hablando. Puedes interrumpir",
+  "call.failed": "La voz no pudo responder. Repítelo, por favor.",
+  "call.working": "Agente: {doing}",
+  "call.mute": "Apagar el micrófono",
+  "call.unmute": "Encender el micrófono",
+  "call.spoken": "(hablado)",
+  "call.lost": "Se perdió la conexión.",
+  "call.ended": "La llamada terminó: {error}",
+  "call.noMicrophone": "Esta app no da el micrófono a sus páginas. Abre esta página en un navegador para llamar.",
+  "call.task": "Agente:",
+  "call.pictureFailed": "No se pudo mostrar la imagen en la llamada: {error}"
+}

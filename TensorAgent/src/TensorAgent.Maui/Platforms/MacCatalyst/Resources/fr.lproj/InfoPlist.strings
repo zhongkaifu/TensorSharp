@@ -1,4 +1,4 @@
 "NSCameraUsageDescription" = "TensorAgent utilise la caméra pour prendre les photos que vous souhaitez montrer au modèle exécuté sur l’appareil.";
-"NSMicrophoneUsageDescription" = "TensorAgent utilise le microphone pour dicter des messages et joindre du son destiné au modèle exécuté sur l’appareil.";
+"NSMicrophoneUsageDescription" = "TensorAgent utilise le microphone pour les appels avec le modèle exécuté sur l’appareil, pour dicter des messages et pour joindre du son.";
 "NSPhotoLibraryUsageDescription" = "TensorAgent lit les photos et les vidéos que vous choisissez de joindre à une conversation.";
 "NSSpeechRecognitionUsageDescription" = "TensorAgent transcrit votre dictée dans le champ de message.";

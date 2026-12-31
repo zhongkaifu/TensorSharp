@@ -937,6 +937,15 @@ button.primary:hover { background: var(--accent-hover); }
   margin-top: 20px;
 }
 
+/* What was said on a call, and what its voice asked the agent for. */
+.message.call-said .bubble-text::before { content: '\1F4DE'; margin-right: 6px; font-size: 11px; opacity: .6; }
+.message.call-task .avatar { visibility: hidden; }
+.message.call-task .bubble { padding: 6px 12px; border: 1px dashed var(--border); background: none; color: var(--text2); font-size: 13px; }
+.message.call-task .bubble-text::before { content: '\2192  Agent: '; }
+.call-note { margin: 8px auto; color: var(--text2); font-size: 13px; text-align: center; }
+#call-bar:not(:empty) { margin-bottom: 10px; }
+.on-call .msg-actions { display: none; }
+
 .msg-actions {
   display: flex;
   gap: 6px;
@@ -1415,6 +1424,7 @@ button.primary:hover { background: var(--accent-hover); }
 
   <div id="input-area">
     <button id="jump-to-latest" type="button" hidden title="Jump to the latest" aria-label="Jump to the latest">&#x2193;</button>
+    <div id="call-bar"></div>
     <div class="attachments" id="attachments"></div>
     <div class="attachments" id="skill-chips"></div>
     <div class="model-switcher" id="model-switcher">
@@ -1435,6 +1445,7 @@ button.primary:hover { background: var(--accent-hover); }
       </span>
       <button type="button" class="model-value skills-pill" id="skills-pill" style="display:none" onclick="openSkillsModal()" title="Agent Skills the model can use">&#x1F9E9; Skills</button>
       <button type="button" class="model-value skills-pill" id="mcp-pill" style="display:none" onclick="openMcpModal()" title="MCP servers whose tools the model can use">&#x1F50C; MCP</button>
+      <button type="button" class="model-value skills-pill" id="call-pill" style="display:none" onclick="startCall()">&#x1F4DE; Call</button>
     </div>
     <div class="input-row">
       <div class="input-wrapper">
@@ -1776,6 +1787,8 @@ async function fetchServerState() {
     loadMcp();
     currentSpeechCaps = (data && data.speechOutput && data.speechOutput.available === true) ? data.speechOutput : null;
     updateSpeechControl();
+    currentCallCaps = (data && data.calls && data.calls.available === true) ? data.calls : null;
+    updateCallControl();
     takesSpokenTurns = !!(data && data.spokenTurns);
     currentEffortCaps = (data && data.reasoningEffort && Array.isArray(data.reasoningEffort.levels)
       && data.reasoningEffort.levels.length > 1) ? data.reasoningEffort : null;
@@ -1842,6 +1855,7 @@ async function disposeCurrentSession() {
 
 async function clearChat() {
   const contextVersion = ++chatContextVersion;
+  if (activeCall) activeCall.hangUp();
   queuedChatMessages.length = 0;
   queuedResponseRequested = false;
   cancelCurrentGeneration('discarded');
@@ -3920,12 +3934,16 @@ async function sendMessage() {
   pendingAttachments = [];
   activeImageEditTarget = null;
   attachmentsDiv.innerHTML = '';
+  if (activeCall) { sayOnCall(text, userContent, msg, attachmentsCopy); return; }
+  await submitMessages([{ message: msg, displayText: userContent, attachments: attachmentsCopy }]);
+}
 
-  queuedChatMessages.push({ message: msg, displayText: userContent, attachments: attachmentsCopy });
+function submitMessages(messages) {
+  queuedChatMessages.push(...messages);
   queuedResponseRequested = true;
   cancelCurrentGeneration('steered');
   setSendButtonState(true);
-  await drainChatSubmissions();
+  return drainChatSubmissions();
 }
 
 // Finish the interrupted assistant entry before appending guidance. Several
@@ -3949,7 +3967,9 @@ function drainChatSubmissions() {
           if (chatResetTask) await chatResetTask;
         }
         if (!queuedChatMessages.length && !queuedResponseRequested) break;
-        for (const queued of queuedChatMessages.splice(0)) {
+        const submitted = queuedChatMessages.splice(0);
+        for (const queued of submitted) {
+          if (chatHistory.includes(queued.message)) continue; // (A call has shown it.)
           chatHistory.push(queued.message);
           addUserBubble(queued.displayText, queued.attachments, chatHistory.length - 1);
         }
@@ -3957,7 +3977,7 @@ function drainChatSubmissions() {
         if (empt) empt.remove();
         if (queuedResponseRequested) {
           queuedResponseRequested = false;
-          await requestAssistantResponse();
+          await requestAssistantResponse(chatHistory.filter(message => submitted.some(queued => queued.message === message)).pop());
         }
       }
     } finally {
@@ -4406,7 +4426,7 @@ async function runVideoGenerate(userMsg, bubbleText, statsDiv, generation) {
   }
 }
 
-async function requestAssistantResponse() {
+async function requestAssistantResponse(asked = chatHistory[chatHistory.length - 1]) {
   if (currentGeneration) return currentGeneration.finished;
   if (!currentLoadedModel) return;
 
@@ -4415,19 +4435,28 @@ async function requestAssistantResponse() {
     controller: new AbortController(),
     contextVersion: chatContextVersion,
     cancelReason: null,
+    // What it answers. On a call more is said while it works: that comes after its answer.
+    asked,
+    view: null,
+    // What a call is to know of it (voice.js), and how it ends: { answer }, { error } or { stopped }.
+    request: wordsOf(asked),
+    since: Date.now(),
+    get session() { return currentSessionId; },
     finished: new Promise(resolve => { finishGeneration = resolve; })
   };
   currentGeneration = generation;
   isGenerating = true;
   setSendButtonState(true);
 
-  const assistDiv = addAssistantBubble();
+  const assistDiv = generation.view = addAssistantBubble();
+  if (asked !== chatHistory[chatHistory.length - 1]) chatContainer.insertBefore(assistDiv, divOf(asked).nextSibling);
   const bubbleText = assistDiv.querySelector('.bubble-text');
   const statsDiv = assistDiv.querySelector('.stats');
+  let failure = null;
 
   // A spoken reply: heard while it is generated (where the browser can play it), and
   // kept as a player and a download once it is done.
-  const spokenTurn = speechRequested() && !(currentArchitecture === 'qwen_image' || currentArchitecture === 'qwen-image')
+  const spokenTurn = !activeCall && speechRequested() && !(currentArchitecture === 'qwen_image' || currentArchitecture === 'qwen-image')
     && !VIDEO_ARCHITECTURES.has(currentArchitecture);
   const speechBubble = assistDiv.querySelector('.bubble');
   let spokenReply = null;
@@ -4492,7 +4521,7 @@ async function requestAssistantResponse() {
     ensureCurrentGeneration(generation);
 
     // Image models use the diffusion endpoints; an attachment selects editing.
-    const _lastUser = chatHistory[chatHistory.length - 1];
+    const _lastUser = generation.asked;
     if (isImageModel() && _lastUser) {
       await runImageEdit(_lastUser, bubbleText, statsDiv, generation);
       return;
@@ -4509,7 +4538,8 @@ async function requestAssistantResponse() {
     }
 
     const reasoningOn = document.getElementById('reasoning-toggle').checked;
-    const chatPayload = { messages: chatHistory, maxTokens: serverDefaultMaxTokens, think: reasoningOn, replaceActive: true };
+    const messages = chatHistory.slice(0, 1 + chatHistory.indexOf(generation.asked)).filter(message => message.content || message.imagePaths || message.call !== 'said');
+    const chatPayload = { messages, maxTokens: serverDefaultMaxTokens, think: reasoningOn, replaceActive: true };
     const effort = reasoningOn ? effortRequestField() : null;
     if (effort) chatPayload.reasoning_effort = effort;
     if (currentSessionId) {
@@ -4658,6 +4688,7 @@ async function requestAssistantResponse() {
             clearCurrentActivity(assistDiv);
             if (data.sessionId) currentSessionId = data.sessionId;
             if (data.error) {
+              failure = data.error;
               bubbleText.textContent = 'Error: ' + data.error;
               statsDiv.textContent = 'Inference failed';
             } else {
@@ -4713,6 +4744,7 @@ async function requestAssistantResponse() {
       }
     } else {
       cancelLiveAnswer();
+      failure = e.message;
       bubbleText.textContent = 'Error: ' + e.message;
     }
   } finally {
@@ -4728,14 +4760,11 @@ async function requestAssistantResponse() {
       // Sent back with the history: audioId splices the spoken turn as it was generated
       // (the next turn reuses its prefix), audioUrl keeps its player and download.
       if (spokenReply) Object.assign(assistantMessage, spokenReply);
-      chatHistory.push(assistantMessage);
-
-      const assistIdx = chatHistory.length - 1;
-      assistDiv.dataset.idx = assistIdx;
+      insertAfter(generation.asked, assistantMessage, assistDiv);
       const bubble = assistDiv.querySelector('.bubble');
       const actionsDiv = document.createElement('div');
       actionsDiv.className = 'msg-actions';
-      actionsDiv.innerHTML = `<button class="danger" onclick="revertFrom(${assistIdx})" title="Remove this response">&#x21A9; Revert</button>`;
+      actionsDiv.innerHTML = `<button class="danger" onclick="revertFrom(indexOfMessage(this))" title="Remove this response">&#x21A9; Revert</button>`;
       bubble.appendChild(actionsDiv);
     }
     if (currentGeneration === generation) {
@@ -4747,12 +4776,32 @@ async function requestAssistantResponse() {
     if (liveSpeech) liveSpeech.end(); else releaseSpeechPlayback();
     const indicator = assistDiv.querySelector('.typing-indicator');
     if (indicator) indicator.remove();
-    finishGeneration();
+    finishGeneration(failure ? { error: failure } : generation.controller.signal.aborted ? { stopped: true } : { answer: fullText });
   }
 }
 
+/** Where a message stands in the history: what a button on it goes by. */
+const indexOfMessage = element => Number(element.closest('.message').dataset.idx);
+
+/** ... and where it stands in the page. */
+const divOf = message => Array.from(chatContainer.querySelectorAll('.message')).find(el => el.entry === message);
+
+/** What the user wrote in a message, without the texts of its files. */
+const wordsOf = message => message.content.replace(/^(\[File: [\s\S]*?\n\[End of file\]\n\n)+/, '');
+
+/** Puts a message into the history behind another one, where not the newest is meant; its place in the page is the caller's. */
+function insertAfter(earlier, message, div) {
+  chatHistory.splice(1 + chatHistory.indexOf(earlier), 0, message);
+  div.entry = message;
+  numberMessages();
+}
+
+function numberMessages() {
+  chatContainer.querySelectorAll('.message').forEach(el => { if (el.entry) el.dataset.idx = chatHistory.indexOf(el.entry); });
+}
+
 function revertFrom(historyIdx) {
-  if (isGenerating || chatSubmissionTask || chatResetTask) return;
+  if (isGenerating || chatSubmissionTask || chatResetTask || activeCall) return;
 
   chatHistory.splice(historyIdx);
 
@@ -4767,7 +4816,7 @@ function revertFrom(historyIdx) {
 }
 
 function startEdit(historyIdx) {
-  if (isGenerating || chatSubmissionTask || chatResetTask) return;
+  if (isGenerating || chatSubmissionTask || chatResetTask || activeCall) return;
 
   const msgEl = chatContainer.querySelector(`.message[data-idx="${historyIdx}"]`);
   if (!msgEl) return;
@@ -4805,7 +4854,7 @@ function cancelEdit(historyIdx) {
 }
 
 async function submitEdit(historyIdx) {
-  if (isGenerating || chatSubmissionTask || chatResetTask) return;
+  if (isGenerating || chatSubmissionTask || chatResetTask || activeCall) return;
   const msgEl = chatContainer.querySelector(`.message[data-idx="${historyIdx}"]`);
   if (!msgEl) return;
 
@@ -4817,6 +4866,8 @@ async function submitEdit(historyIdx) {
   editOriginalHtml.delete(historyIdx);
 
   chatHistory[historyIdx].content = newText;
+  delete chatHistory[historyIdx].call;
+  msgEl.classList.remove('call-said', 'call-task');
   chatHistory.splice(historyIdx + 1);
 
   chatContainer.querySelectorAll('.message').forEach(el => {
@@ -4829,8 +4880,8 @@ async function submitEdit(historyIdx) {
 
   bubble.innerHTML = `${mediaHtml}<span class="bubble-text">${escapeHtml(newText)}</span>
     <div class="msg-actions">
-      <button onclick="startEdit(${historyIdx})" title="Edit this message">&#x270E; Edit</button>
-      <button class="danger" onclick="revertFrom(${historyIdx})" title="Revert from here">&#x21A9; Revert</button>
+      <button onclick="startEdit(indexOfMessage(this))" title="Edit this message">&#x270E; Edit</button>
+      <button class="danger" onclick="revertFrom(indexOfMessage(this))" title="Revert from here">&#x21A9; Revert</button>
     </div>`;
 
   needsCacheReset = true;
@@ -4876,6 +4927,8 @@ function addUserBubble(text, attachments, historyIdx) {
   const div = document.createElement('div');
   div.className = 'message user';
   div.dataset.idx = historyIdx;
+  div.entry = chatHistory[historyIdx];
+  if (div.entry.call) div.classList.add('call-' + div.entry.call);
 
   let mediaHtml = '';
   attachments.forEach(att => {
@@ -4905,12 +4958,13 @@ function addUserBubble(text, attachments, historyIdx) {
     <div class="avatar">U</div>
     <div class="bubble">${mediaHtml}<span class="bubble-text">${escapeHtml(text)}</span>
       <div class="msg-actions">
-        <button onclick="startEdit(${historyIdx})" title="Edit this message">&#x270E; Edit</button>
-        <button class="danger" onclick="revertFrom(${historyIdx})" title="Revert from here">&#x21A9; Revert</button>
+        <button onclick="startEdit(indexOfMessage(this))" title="Edit this message">&#x270E; Edit</button>
+        <button class="danger" onclick="revertFrom(indexOfMessage(this))" title="Revert from here">&#x21A9; Revert</button>
       </div>
     </div>`;
   chatContainer.appendChild(div);
   scrollChatToBottom();
+  return div;
 }
 
 function addAssistantBubble() {
@@ -4926,6 +4980,135 @@ function addAssistantBubble() {
   chatContainer.appendChild(div);
   scrollChatToBottom();
   return div;
+}
+
+// ---- Calls -----------------------------------------------------------------
+//
+// A live spoken conversation (voice.js) whose voice has this chat's agent work for it. What is said on one stays in the
+// chat as messages with call: 'said', and what the agent is asked for with call: 'task'; /api/chat reads them as such.
+
+let currentCallCaps = null;
+let activeCall = null;
+
+function updateCallControl() {
+  const pill = document.getElementById('call-pill');
+  pill.style.display = currentCallCaps && !activeCall ? '' : 'none';
+  pill.title = currentCallCaps && currentCallCaps.agent ? 'Talk with the agent as on the phone, while it works for you' : 'Talk with the model as on the phone';
+  document.body.classList.toggle('on-call', !!activeCall);
+}
+
+function startCall() {
+  if (activeCall || !currentCallCaps) return;
+  if (activeLiveSpeech) activeLiveSpeech.stop();
+  // New Chat takes the call's messages away, and so may a revert once the call is over.
+  const version = chatContextVersion, gone = message => version !== chatContextVersion || !!message && !chatHistory.includes(message);
+  activeCall = window.TensorSharpVoice.call({
+    mount: document.getElementById('call-bar'),
+    choices() {
+      const choices = {}, voice = document.getElementById('speech-voice').value;
+      if (selectedSkills.length > 0) choices.skills = selectedSkills.slice();
+      if (mcpRoster.some(row => row.enabled)) choices.mcp_servers = mcpSelection();
+      if (voice) choices.voice = voice;
+      return choices;
+    },
+    history: () => chatHistory,
+    caption: addCaption,
+    working: () => gone() ? null : currentGeneration,
+    show(request, message) {
+      if (gone(message)) return null;
+      if (message) markCall(message, 'task');
+      else addCallMessage(message = { role: 'user', content: request, call: 'task' });
+      return message;
+    },
+    ask(message) { if (!gone(message)) submitMessages([{ message }]); },
+    told(generation, message) {
+      if (gone(message)) return;
+      const div = divOf(message);
+      chatHistory.splice(chatHistory.indexOf(message), 1);
+      insertAfter(generation.asked, message, div);
+      generation.asked = message;
+      chatContainer.insertBefore(div, generation.view);
+    },
+    stop: abortGeneration,
+    doing() {
+      const view = currentGeneration && currentGeneration.view, activity = view && view.querySelector('.current-activity-status');
+      return !view ? '' : activity ? activity.textContent : view.querySelector('.bubble-text').textContent ? 'Writing the answer…' : 'Thinking…';
+    },
+    notes() {
+      const view = currentGeneration && currentGeneration.view, thoughts = view && view.querySelector('.thinking-content');
+      const answers = view && !view.querySelector('.current-activity-status') && view.querySelector('.bubble-text').textContent;
+      return thoughts && !answers ? thoughts.textContent : '';
+    },
+    unheard(messages) {
+      if (gone()) return;
+      messages.forEach(message => markCall(message, null));
+      // One answer to them all, and to what the agent was asked for behind them.
+      const newest = chatHistory.filter(message => message.call !== 'said').pop();
+      submitMessages([{ message: newest.role === 'user' ? newest : messages[messages.length - 1] }]);
+    },
+    note: addCallNote,
+    changed(on, error) {
+      if (!on) activeCall = null;
+      updateCallControl();
+      if (error) addCallNote('The call ended: ' + error);
+    }
+  });
+  updateCallControl();
+}
+
+/** Puts a message of the call into the chat. */
+function addCallMessage(message, text = message.content, attachments = []) {
+  const empty = chatContainer.querySelector('.empty-state');
+  if (empty) empty.remove();
+  const idx = chatHistory.push(message) - 1;
+  const div = message.role === 'user' ? addUserBubble(text, attachments, idx) : addAssistantBubble();
+  div.classList.add('call-' + message.call);
+  div.dataset.idx = idx;
+  div.entry = message;
+  return div;
+}
+
+/** What a message is to the agent: something 'said' on a call, a 'task' from one, or (null) a message like any other. */
+function markCall(message, call) {
+  const { classList } = divOf(message);
+  classList.remove('call-said', 'call-task');
+  if (call) { message.call = call; classList.add('call-' + call); } else delete message.call;
+}
+
+/** A message of the call, whose words are still to come. */
+function addCaption(role) {
+  const message = { role, content: '', call: 'said' };
+  const div = addCallMessage(message), words = div.querySelector('.bubble-text');
+  return {
+    set(text, whole) {
+      message.content = text;
+      words.textContent = text;
+      const typing = div.querySelector('.typing-indicator');
+      if (typing && (text || whole)) typing.remove();
+      if (whole && !text) {
+        chatHistory.splice(chatHistory.indexOf(message), 1);
+        div.remove();
+        numberMessages();
+      }
+      scrollChatToBottom();
+    }
+  };
+}
+
+/** What is typed during a call. The voice takes words, and pictures if it sees; other files go to the agent. */
+function sayOnCall(text, userContent, message, attachments) {
+  const pictures = attachments.filter(att => att.mediaType === 'image'), files = attachments.length > pictures.length;
+  message.call = 'said';
+  addCallMessage(message, files ? userContent : text, attachments);
+  activeCall.say(text, message, pictures.map(uploadUrlForAttachment), files);
+}
+
+function addCallNote(text) {
+  const note = document.createElement('div');
+  note.className = 'call-note';
+  note.textContent = text;
+  chatContainer.appendChild(note);
+  scrollChatToBottom();
 }
 
 // ---- Spoken replies --------------------------------------------------------

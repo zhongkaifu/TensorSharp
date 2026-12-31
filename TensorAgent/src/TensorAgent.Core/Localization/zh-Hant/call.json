@@ -1,0 +1,22 @@
+{
+  "call.start": "像打電話一樣與智慧代理對話",
+  "call.title": "語音通話",
+  "call.leave": "掛斷",
+  "call.connecting": "正在接通…",
+  "call.reconnecting": "連線中斷，正在重試…",
+  "call.listening": "請隨時說話",
+  "call.hearing": "正在聽…",
+  "call.muted": "麥克風已關閉",
+  "call.thinking": "正在思考…",
+  "call.speaking": "正在說話，可以隨時打斷",
+  "call.failed": "語音沒能回答，請再說一次。",
+  "call.working": "智慧代理：{doing}",
+  "call.mute": "關閉麥克風",
+  "call.unmute": "開啟麥克風",
+  "call.spoken": "（語音）",
+  "call.lost": "連線已中斷。",
+  "call.ended": "通話已結束：{error}",
+  "call.noMicrophone": "此應用程式不向網頁提供麥克風。請在瀏覽器中開啟本頁面再通話。",
+  "call.task": "智慧代理：",
+  "call.pictureFailed": "無法在通話中顯示圖片：{error}"
+}

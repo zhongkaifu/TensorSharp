@@ -97,6 +97,17 @@ public sealed class MainPage : ContentPage
                 handler.PlatformView.NavigationDelegate = _chatNavigationDelegate;
             }
         };
+#elif WINDOWS
+        // The page's calls and recordings: WebView2 would ask at every launch whether "127.0.0.1" may listen. Windows has its own switch for it.
+        _webView.HandlerChanged += (_, _) =>
+        {
+            if (_webView.Handler?.PlatformView is Microsoft.UI.Xaml.Controls.WebView2 view)
+                view.CoreWebView2Initialized += (_, _) => view.CoreWebView2.PermissionRequested += (_, request) =>
+                {
+                    if (request.PermissionKind == Microsoft.Web.WebView2.Core.CoreWebView2PermissionKind.Microphone && IsOwnPage(request.Uri))
+                        request.State = Microsoft.Web.WebView2.Core.CoreWebView2PermissionState.Allow;
+                };
+        };
 #endif
 
         var grid = new Grid
@@ -139,6 +150,13 @@ public sealed class MainPage : ContentPage
         });
         StartHost();
     }
+
+#if WINDOWS
+    /// <summary>Whether a web origin is the one of the app's page.</summary>
+    private bool IsOwnPage(string origin)
+        => Uri.TryCreate(origin, UriKind.Absolute, out Uri? asking) && Uri.TryCreate(_host.EntryUrl, UriKind.Absolute, out Uri? page)
+            && string.Equals(asking.GetLeftPart(UriPartial.Authority), page.GetLeftPart(UriPartial.Authority), StringComparison.OrdinalIgnoreCase);
+#endif
 
     /// <summary>The route every generated file is reached through.</summary>
     private const string ArtifactPrefix = "/api/code/artifacts/";
@@ -1148,6 +1166,7 @@ public sealed class MainPage : ContentPage
         await RunUiCheckAsync();
         await RunTtftProbeAsync();
         await RunSpeechProbeAsync();
+        await RunPageDriverAsync();
 
         // Screenshot hook: neither simctl nor devicectl can tap, so the menu -- the one
         // surface all of this app's navigation lives on -- can otherwise never appear in
@@ -1602,6 +1621,52 @@ public sealed class MainPage : ContentPage
                 catch (Exception ex) { Say("speechcheck cleanup failed " + ex.Message); }
             }
             Say("speechcheck end");
+        }
+    }
+
+    /// <summary>
+    /// E2E hook (Debug builds only): a script outside the app has its page at its hands, as it has a browser's (<c>eng/voice/browser.mjs</c>, which holds calls).
+    ///
+    /// <para>
+    /// Launched with <c>TENSORAGENT_PAGE_DRIVER=FOLDER</c>. Once the model is loaded, each <c>1.js</c>, <c>2.js</c> ... that appears there is evaluated in the
+    /// page as an expression, and what it comes to, awaited, is written beside it as <c>1.json</c>: <c>{ "value": ... }</c> or <c>{ "error": "..." }</c>.
+    /// Files are to be moved into place whole. It goes on until the app ends.
+    /// </para>
+    /// </summary>
+    private async Task RunPageDriverAsync()
+    {
+        if (Environment.GetEnvironmentVariable("TENSORAGENT_PAGE_DRIVER") is not { Length: > 0 } folder)
+            return;
+
+        // (As Base64 a script passes MAUI's own quoting unchanged.)
+        async Task<string> RunAsync(string script) => UnwrapEvaluated(await _webView.EvaluateJavaScriptAsync(
+            "(0,eval)(new TextDecoder().decode(Uint8Array.from(atob('" + Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(script))
+            + "'),function(c){return c.charCodeAt(0);})))"));
+
+        Core.Hosting.AgentAppHost app = _host.App;
+        for (int i = 0; i < 1200 && (app.ModelLoad != Core.Hosting.AgentAppHost.ModelLoadState.Loaded || !app.PrefixCacheIsWarm); i++)
+            await Task.Delay(500);
+        Console.WriteLine($"TensorAgent: pagedriver model={app.ModelLoad} warm={app.PrefixCacheIsWarm} folder={folder}");
+        for (int next = 1; ; next++)
+        {
+            string asked = Path.Combine(folder, next + ".js"), told = Path.Combine(folder, next + ".json");
+            while (!File.Exists(asked))
+                await Task.Delay(15);
+            string answer;
+            try
+            {
+                await RunAsync("window.__told='';(async function(){return (" + await File.ReadAllTextAsync(asked) + "\n);})().then("
+                    + "function(v){window.__told=JSON.stringify({value:v===undefined?null:v});},"
+                    + "function(e){window.__told=JSON.stringify({error:String(e&&e.stack||e)});});1");
+                while ((answer = await RunAsync("window.__told")) is "" or "null")
+                    await Task.Delay(15);
+            }
+            catch (Exception ex)
+            {
+                answer = JsonSerializer.Serialize(new { error = ex.Message });
+            }
+            await File.WriteAllTextAsync(told + ".part", answer);
+            File.Move(told + ".part", told, overwrite: true);
         }
     }
 
@@ -2117,6 +2182,7 @@ public sealed class MainPage : ContentPage
     {
         dictation = Services.Dictation.IsSupported,
         knowledgeDirectory = true,
+        sound = _host.App.SoundAddress,
 #if WINDOWS
         composerHint = Loc.T("app.composer.placeholderWindows"),
 #else

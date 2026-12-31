@@ -60,6 +60,7 @@
     native: false,         // true when the page is inside the app, not a browser
     knowledgeDirectory: false, // host can choose and recursively index a folder
     dictation: false,      // native pickers can exist without a speech recogniser
+    sound: null,           // where the app's own microphone and loudspeaker are, if its web view has none
     composerHint: t('page.composer.message'),
     netMsg: '',            // the host's own wording for a network refusal
     voice: false,          // the composer is the hold-to-talk button
@@ -78,6 +79,8 @@
     speechOutput: null,
     // A recording sent alone is what the user says to this model (/api/models' spokenTurns).
     spokenTurns: false,
+    // The model can be called (/api/models' calls when they are available, else null).
+    calls: null,
     speakReplies: false,
     speechVoice: null,
   };
@@ -613,7 +616,7 @@
   /** The names the page shows for the voices the host lists (any other shows as sent). */
   var VOICE_NAMES = { female: 'page.speech.voiceFemale', male: 'page.speech.voiceMale' };
 
-  function speaksReplies() { return !!state.speechOutput && state.speakReplies; }
+  function speaksReplies() { return !!state.speechOutput && state.speakReplies && !activeCall; }
 
   /** The request's `speech`: true, or the voice picked when the model has several. */
   function speechField() {
@@ -726,7 +729,7 @@
    * (its chunks would only take both back). The next send, or chunk, wakes it.
    */
   function releaseSpeech(why) {
-    if (liveSpeech && liveSpeech.speaking()) return;
+    if (activeCall || liveSpeech && liveSpeech.speaking()) return;
     if (state.generating && speaksReplies()) return;
     speechSession('auto');
     var context = speechContext;
@@ -916,6 +919,8 @@
     }
     turn.appendChild(b);
     chat.appendChild(turn);
+    turn.entry = entry;
+    if (entry && entry.call) showCall(turn, entry.call);
     // The files this turn produced, put back the way the live turn showed them.
     // They are the point of the turn far more often than the prose is.
     if (extra && extra.artifacts) extra.artifacts.forEach(function (f) { fileLine({ turn: turn, bubble: b }, f); });
@@ -1247,6 +1252,291 @@
     return true;
   }
 
+  // ---- calls ---------------------------------------------------------------
+  //
+  // A live spoken conversation (voice.js) whose voice has this chat's agent work for it. What is said on one stays in the
+  // chat as messages with call: 'said', and what the agent is asked for with call: 'task'; /api/chat reads them as such.
+
+  var activeCall = null;
+  // The chat that is open. A call holds on to its own, which has: `called`, once there was one; `left`, once another chat was
+  // opened instead, with the `turn` that the agent goes on with there; `unkept`, while the host does not have all that was
+  // said; `drafts`, what was typed on calls, to give it back if it is refused; `shares`, what of that came from another app,
+  // until the host knows that it was sent.
+  var here = { drafts: [] };
+
+  /**
+   * The turn the agent is in, or null, as a call follows it: { asked, request, session, since, finished } (voice.js). It is the
+   * same one until the agent has ended it, also while this page has lost the connection to it.
+   */
+  var agentTurn = null;
+  function newTurn(asked, session, since) {
+    var turn = { asked: asked, request: asked ? displayText(asked.content) : '', session: session, since: since };
+    turn.finished = new Promise(function (resolve) { turn.end = resolve; });
+    return turn;
+  }
+  function beginTurn(asked, session, since) { agentTurn = newTurn(asked, session, since); }
+  /** What the turn came to: { answer }, { error }, { stopped } or, in a chat that this page has left, only that it is over: { left }. */
+  function answered(outcome) {
+    var turn = agentTurn;
+    agentTurn = null;
+    if (turn) turn.end(outcome);
+  }
+
+  /** What the agent is still to answer in a chat: its newest message but for what was only said on a call. */
+  function unanswered(messages) {
+    var last = messages.filter(function (m) { return m.call !== 'said'; }).pop();
+    return last && last.role === 'user' ? last : null;
+  }
+
+  /** A message as the chat has it: itself or, where the chat was read from the host again since, the one that says the same. */
+  function find(message) {
+    if (!message || state.history.indexOf(message) >= 0) return message || null;
+    return state.history.filter(function (m) {
+      return m.role === message.role && m.content === message.content && (m.call || null) === (message.call || null);
+    }).pop() || null;
+  }
+
+  /** Puts a message behind another one, or at the end where that is not there. */
+  function insertBehind(earlier, message, messages) {
+    var all = messages || state.history, now = all.indexOf(message);
+    if (now >= 0) all.splice(now, 1);
+    var at = all.indexOf(earlier);
+    all.splice(at < 0 ? all.length : at + 1, 0, message);
+  }
+
+  /** Where a message stands in the page. */
+  function nodeOf(message) {
+    return Array.prototype.filter.call(chat.children, function (n) { return message && n.entry === message; })[0] || null;
+  }
+  function placeBehind(earlier, node) {
+    var before = nodeOf(earlier);
+    chat.insertBefore(node, before ? before.nextSibling : null);
+  }
+
+  /** Shows what a message is to the agent: something 'said' on a call, a 'task' from one, or (null) a message like any other. */
+  function showCall(turn, call) {
+    var bubble = turn.querySelector('.bubble'), who = turn.querySelector('.call-who');
+    turn.classList.remove('call-said');
+    turn.classList.remove('call-task');
+    if (who) who.remove();
+    if (call) turn.classList.add('call-' + call);
+    if (call === 'task') bubble.insertBefore(el('span', 'call-who', t('call.task') + ' '), bubble.firstChild);
+  }
+  function markCall(message, call) {
+    if (call) message.call = call; else delete message.call;
+    var node = nodeOf(message);
+    if (node) showCall(node, call);
+  }
+
+  function paintCall() {
+    var button = $('call');
+    if (state.calls && !button.firstChild) window.TensorSharpVoice.icon(button, 'call', t('call.start'));
+    button.style.display = state.calls && !activeCall ? '' : 'none';
+    document.body.classList.toggle('on-call', !!activeCall);
+  }
+
+  function startCall() {
+    // (While a chat is being opened the history is still that of the one before it.)
+    if (activeCall || !state.calls || conversationOpening) return;
+    stopLiveSpeech();
+    if (state.voice) setVoice(false);
+    var mine = here;
+    mine.called = true;
+    /** The call's chat, if another one is open now. What is still to be done for the call is done there. */
+    function away() {
+      return mine.left && (conversationOpening || state.conversation !== mine.left.conversation) ? mine.left : null;
+    }
+    /** What was said is to be kept: by openConversation, where the call ends because another chat is opened, and what comes later here. */
+    function changed() {
+      var left = away();
+      if (!left) { keepCall(); return; }
+      mine.unkept = true;
+      setTimeout(function () { if (mine.unkept) keep(mine, leftBody(left)); }, 0);
+    }
+    /** A message of the call in the chat that is open. */
+    function own(message) {
+      var known = find(message);
+      if (known) return known;
+      state.history.push(message);
+      addTurn('user', displayText(message.content), message.attachments, { entry: message });
+      return message;
+    }
+    activeCall = window.TensorSharpVoice.call({
+      mount: $('callbar'),
+      sound: state.sound,
+      choices: function () {
+        var body = chatBody(), choices = { voice: state.speechVoice };
+        ['skills', 'skills_discovery'].forEach(function (key) { if (key in body) choices[key] = body[key]; });
+        return choices;
+      },
+      history: function () { return state.history; },
+      caption: function (role) {
+        var entry = { role: role, content: '', call: 'said' }, view = addTurn(role, '', null, { entry: entry }), words = el('div');
+        view.bubble.appendChild(words);
+        state.history.push(entry);
+        return {
+          set: function (said, whole) {
+            entry.content = words.textContent = said;
+            if (whole && !said) {
+              state.history = state.history.filter(function (m) { return m !== entry; });
+              view.turn.remove();
+            }
+            if (whole) changed();
+            if (stickBottom) toBottom();
+          },
+        };
+      },
+      working: function () { var left = away(); return left ? left.turn : agentTurn; },
+      show: function (request, message) {
+        var left = away();
+        if (message) {
+          if (!left) message = own(message);
+          markCall(message, 'task');
+        } else {
+          message = { role: 'user', content: request, call: 'task' };
+          (left ? left.messages : state.history).push(message);
+          if (!left) addTurn('user', request, null, { entry: message });
+        }
+        changed();
+        return message;
+      },
+      ask: function (message) {
+        var left = away();
+        if (left) askElsewhere(left, message); else ask(own(message));
+      },
+      told: function (turn, message) {
+        var left = away();
+        if (left) { // (The host has put it there itself.)
+          insertBehind(turn.asked, message, left.messages);
+          turn.asked = message;
+          return;
+        }
+        var asked = find(turn.asked);
+        message = own(message);
+        if (asked) {
+          insertBehind(asked, message);
+          placeBehind(asked, nodeOf(message));
+          if (agentTurn && agentTurn.asked === asked) agentTurn.asked = message;
+        }
+        turn.asked = message;
+        keepCall();
+      },
+      // (The next message is a new one, not guidance for the turn that was stopped.)
+      stop: function () { stop(); state.interrupted = false; },
+      doing: function () { return activityLabel.textContent; },
+      // (No label: it writes its answer.)
+      notes: function () {
+        var thoughts = activityLabel.textContent && state.liveView && state.liveView.turn.querySelector('.think .body');
+        return thoughts ? thoughts.textContent : '';
+      },
+      unheard: function (messages) {
+        var left = away();
+        messages.forEach(function (message) { markCall(message, null); });
+        changed();
+        // One answer to them all, and to what the agent was asked for behind them.
+        var last = unanswered(left ? left.messages : state.history) || messages[messages.length - 1];
+        if (left) { askElsewhere(left, last); return; }
+        if (state.generating) retireResponse();
+        ask(last);
+      },
+      note: function (said) { notice(said, 'error'); },
+      changed: function (on, error) {
+        if (!on) {
+          activeCall = null;
+          if (here.unkept) keepCall();
+        }
+        paintCall();
+        paintSpeech();
+        if (error) notice(t('call.ended', { error: error }), 'error');
+      },
+    });
+    paintCall();
+  }
+
+  /** Has the agent answer a message that stands in the chat already. */
+  function ask(message) {
+    state.interrupted = false;
+    stream(chatBody(message), here.drafts.filter(function (d) { return d.message === message; })[0], message);
+    keepCall();
+  }
+
+  /**
+   * ... or in a chat that was left since, as if it were typed there. Nobody reads the answer here: the host keeps it in that
+   * chat, whose saved transcript is also what the agent reads (`steer`), as this page does not know what came there meanwhile.
+   */
+  function askElsewhere(left, message) {
+    // (Where the agent is still at work, this takes the place of that and of all that waits for its end.)
+    if (left.turn) left.turn.end({ stopped: true });
+    left.turn = newTurn(message, left.body.sessionId, Date.now());
+    // (Once all that was said there is kept.)
+    delay(0).then(function () { return keeping; }).then(function () {
+      return fetch('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(Object.assign(leftBody(left, message), { steer: true })),
+      });
+    }).then(function (res) {
+      note('asked-elsewhere', res.status);
+      if (res.body && res.body.cancel) res.body.cancel();
+      // (It is open again.)
+      if (!conversationOpening && state.conversation === left.conversation) resumeTurn();
+    }).catch(function (e) { note('ask-elsewhere-failed', (e && e.message) || e); })
+      .then(function () { followElsewhere(left); });
+  }
+  /** What a call has asked for may wait until the agent is free in a chat that was left: the host is asked whether it is. */
+  function followElsewhere(left) {
+    var turn = left.turn;
+    if (!turn) return;
+    delay(1000).then(function () {
+      return fetchTimed('/api/agent/turns?conversation=' + encodeURIComponent(left.conversation), 10000);
+    }).then(function (r) { return r.json(); }).then(function (d) {
+      return !(d.turn && d.turn.running);
+    }).catch(function () { return false; }).then(function (over) {
+      if (left.turn !== turn) return;
+      if (!over) { followElsewhere(left); return; }
+      left.turn = null;
+      turn.end({ left: true });
+    });
+  }
+  function leftBody(left, last) {
+    return Object.assign({}, left.body, { messages: sentMessages(left.messages, last) });
+  }
+
+  /** What is typed during a call. The voice takes words, and pictures if it sees; other files go to the agent. */
+  function sayOnCall(typed, atts, msg) {
+    var pictures = atts.filter(function (a) { return a.mediaType === 'image'; });
+    msg.call = 'said';
+    state.history.push(msg);
+    here.drafts.push({ text: typed, attachments: atts, message: msg, turn: addTurn('user', typed, atts, { entry: msg }).turn });
+    if (appliedShareOrder.length) here.shares = appliedShareOrder.slice();
+    clearDraft(typed, atts);
+    keepCall();
+    activeCall.say(typed, msg, pictures.map(editImageOf), atts.length > pictures.length);
+  }
+
+  var keepTimer = 0, keeping = null;
+  /** The host is to keep what was said on a call by now, whether or not the agent works: its turn has only what it was asked for. */
+  function keepCall(later) {
+    here.unkept = true;
+    clearTimeout(keepTimer);
+    keepTimer = setTimeout(function () { keep(here, chatBody()); }, later || 0);
+  }
+  /** One after another, so that what was said last is what stays. */
+  function keep(where, body) {
+    where.unkept = false;
+    if (where.shares) body.shareIds = where.shares;
+    var mine = keeping = (keeping || Promise.resolve()).then(function () {
+      return post('/api/agent/transcript', body);
+    }).then(function (r) { return r.json(); }).then(function (d) {
+      if (!d.kept || !body.shareIds) return;
+      forgetAppliedShares(body.shareIds);
+      where.shares = null;
+    }).catch(function (e) {
+      note('call-not-kept', (e && e.message) || e);
+      if (networkFailure(e) && here === where) keepCall(4000);
+    }).then(function () { if (keeping === mine) keeping = null; });
+  }
+
   // ---- model state ---------------------------------------------------------
   // Video Studio (studio.js) re-reads what the loaded model can make when this fires.
   function modelChanged() {
@@ -1286,7 +1576,9 @@
     state.speechOutput = d && d.speechOutput && d.speechOutput.available === true ? d.speechOutput : null;
     if (!state.speechOutput) state.speakReplies = false;
     state.spokenTurns = !!(d && d.spokenTurns);
+    state.calls = d && d.calls && d.calls.available === true ? d.calls : null;
     paintSpeech();
+    paintCall();
     if (previousModel !== state.model) modelChanged();
     // A foreground capability refresh must not discard an unsent clip's
     // length or image semantics. A different checkpoint starts a fresh choice,
@@ -1493,7 +1785,15 @@
    * turn that carried on while they were somewhere else.
    */
   function openConversation(conversationId, options) {
+    var was = here;
     conversationOpening = true;
+    was.left = { conversation: state.conversation, messages: state.history, body: chatBody(), turn: agentTurn };
+    agentTurn = null;
+    if (was.called) followElsewhere(was.left);
+    here = { drafts: [] };
+    if (activeCall) activeCall.hangUp();
+    clearTimeout(keepTimer);
+    if (was.unkept) keep(was, leftBody(was.left));
     // Another chat, or a new one, starts at its newest line and follows it.
     stickBottom = true;
     paintJump();
@@ -1512,7 +1812,9 @@
     // from -- left the user with an empty chat and an error line where their
     // conversation had been. What is on screen is the last thing known to be true;
     // it is replaced when there is something to replace it with.
-    return newSession(conversationId).then(function (s) {
+    function open() { return newSession(conversationId); }
+    // (What is still being kept may be of the same chat, and a chat in which nothing is kept is what the host opens as a new one.)
+    return (keeping ? Promise.race([keeping, delay(3000)]).then(open) : open()).then(function (s) {
       var msgs = (s && s.messages) || [];
       state.history = [];
       chat.innerHTML = '';
@@ -1548,12 +1850,12 @@
       // the tokens it produced while nobody was reading arrive first, then the rest
       // as they come.
       if (s && s.activeTurn) {
-        if (s.activeTurn.running) attachTurn(s.activeTurn.id);
+        if (s.activeTurn.running) attachTurn(s.activeTurn, msgs[s.unanswered]);
         // The host publishes a finished turn after recording its answer. Its
         // transcript is already on screen; a later native resume/pageshow must
         // not append the retained stream as another answer. A question-only
         // snapshot still needs replay if completion raced with session binding.
-        else if (msgs.length && msgs[msgs.length - 1].role === 'assistant') rememberTurn(s.activeTurn.id);
+        else if (s.unanswered === null) rememberTurn(s.activeTurn.id);
       }
       return s;
     }).catch(function (e) {
@@ -1856,6 +2158,7 @@
   // ---- sending -------------------------------------------------------------
   function setGenerating(on) {
     state.generating = !!on;
+    if (!on) answered({ stopped: true });
     // A turn that ended with nothing left to say (no speech, a refusal, a stop) gives the
     // audio back now; one whose reply is still sounding does when the reply has drained.
     if (!on) releaseSpeech('turn-ended');
@@ -1989,20 +2292,14 @@
   }
 
   function commitMessage(typed, atts, msg) {
+    if (activeCall) { sayOnCall(typed, atts, msg); return; }
     var steering = state.generating || state.interrupted;
     if (state.generating) retireResponse();
     state.interrupted = false;
     // The turn above is no longer the newest, so it can no longer be answered another way.
     retireImageRedo();
-    var userView = addTurn('user', typed, atts);
-    // A capability refresh is asynchronous. Preserve anything newly typed or
-    // attached during that short check instead of clearing it with the sent draft.
-    if (text.value.trim() === typed) text.value = '';
-    autoGrow();
-    state.attachments = state.attachments.filter(function (a) {
-      return atts.indexOf(a) < 0;
-    });
-    paintChips();
+    var userView = addTurn('user', typed, atts, { entry: msg });
+    clearDraft(typed, atts);
 
     state.history.push(msg);
 
@@ -2022,15 +2319,32 @@
     });
   }
 
+  // A capability refresh is asynchronous. Preserve anything newly typed or
+  // attached during that short check instead of clearing it with the sent draft.
+  function clearDraft(typed, atts) {
+    if (text.value.trim() === typed) text.value = '';
+    autoGrow();
+    state.attachments = state.attachments.filter(function (a) {
+      return atts.indexOf(a) < 0;
+    });
+    paintChips();
+  }
+
+  /** What a turn came to goes behind the message it answers: on a call more has been said since. */
+  function keepAnswer(view, entry) {
+    insertBehind(agentTurn && agentTurn.asked, entry);
+    view.entry = view.turn.entry = entry;
+  }
+
   // Keep the visible fragment while a replacement is accepted. The host returns
   // its complete saved prefix, including any tokens this reader had not received.
   function retireResponse() {
     var view = state.liveView;
     if (view && view.partialEntry) {
-      state.history.push(view.partialEntry);
-      view.entry = view.partialEntry;
+      keepAnswer(view, view.partialEntry);
       if (view.partialEntry.content) addCopy(view.turn, function () { return view.partialEntry.content; });
     }
+    answered({ stopped: true });
     var old = state.abort;
     state.abort = null;
     state.readerVersion++;
@@ -2045,15 +2359,21 @@
     if (old) { try { old.abort(); } catch (e) {} }
   }
 
-  /** The /api/chat body for the history as it stands, with this chat's settings. */
-  function chatBody() {
+  /** What the agent is sent of a chat: all of it, or what stands in it up to a message; a caption that has no words yet says nothing. */
+  function sentMessages(messages, last) {
+    return messages.slice(0, messages.indexOf(last) + 1 || messages.length)
+      .filter(function (m) { return m.call !== 'said' || m.content || m.attachments; });
+  }
+
+  /** The /api/chat body for the history as it stands, or up to a message of it, with this chat's settings. */
+  function chatBody(last) {
     var body = {
       // The history AS IT IS, not a copy of it with the attachments removed. The
       // whole array used to be flattened to {role, content} on its way out, which
       // dropped every image path from every previous turn -- so the model could
       // answer a follow-up question about a photo it had been shown, and could not
       // see it any more.
-      messages: state.history.slice(),
+      messages: sentMessages(state.history, last),
       maxTokens: state.maxTokens,
       think: !!state.think,
       knowledgeCollections: state.knowledgeCollections.slice(),
@@ -2347,7 +2667,7 @@
       // was and write that hole over the saved chat.
       var interrupted = { role: 'assistant', content: view.answerSoFar };
       if (view.knowledgeSources && view.knowledgeSources.length) interrupted.knowledgeSources = view.knowledgeSources;
-      state.history.push(interrupted);
+      keepAnswer(view, interrupted);
     } else if (view && view.turn && view.turn.parentNode) {
       // Nothing ever arrived in it; an empty bubble under the question says less than
       // the notice below does.
@@ -2357,6 +2677,7 @@
     state.turn = null;
     state.liveView = null;
     progressDone();
+    answered({ error: t('page.send.connectionLost') });
     setGenerating(false);
     notice(t('page.send.connectionLost'), 'error');
   }
@@ -2376,13 +2697,12 @@
     if (draft) {
       // The request itself was lost before the host took it: give the words back.
       withdrawSend(draft);
+      answered({ error: t('page.send.connectionLost') });
       detach();
       return;
     }
     state.abort = null;
     state.turn = null;
-    progressDone();
-    setGenerating(false);
     openConversation(conversation, { keepDraft: true });
   }
 
@@ -2458,7 +2778,7 @@
           // the request never arrived.
           if (recovery.sentDraft && recovery.sentDraft.shareIds) forgetAppliedShares(recovery.sentDraft.shareIds);
           recovery.sentDraft = null;
-          attachTurn(t.id);
+          attachTurn(t);
           return;
         }
         // Nothing to attach to. If this page was in the middle of an answer, the
@@ -2497,12 +2817,14 @@
       state.turn = null;
       if (view && view.turn && view.turn.parentNode) view.turn.remove();
       withdrawSend(sentDraft);
+      var why = e.message || (networkRefusal
+        ? t('page.send.needsNetwork')
+        : routedSetupRefusal
+          ? t('page.send.needsSetup')
+          : t('page.send.cannotProcessImage'));
+      answered({ error: why });
       noticeWithAction(
-        e.message || (networkRefusal
-          ? t('page.send.needsNetwork')
-          : routedSetupRefusal
-            ? t('page.send.needsSetup')
-            : t('page.send.cannotProcessImage')),
+        why,
         networkRefusal ? t('page.action.turnOnNetwork')
           : routedSetupRefusal ? t('page.action.openSettings') : t('page.action.openModels'),
         networkRefusal
@@ -2536,6 +2858,7 @@
       scheduleResume('the request lost its stream before the turn was named');
       return;
     }
+    answered({ error: (e && e.message) || t('page.send.failed') });
     if (offerNetworkIfRefused((e && e.message) || '', false)) {
       setGenerating(false);
       state.liveView = null;
@@ -2569,11 +2892,17 @@
       return live;
     }
     state.liveView = addTurn('assistant', '');
+    // More has been said on a call since: the answer comes before that.
+    var asked = agentTurn && agentTurn.asked;
+    if (asked && asked !== state.history[state.history.length - 1]) placeBehind(asked, state.liveView.turn);
     return state.liveView;
   }
 
-  function stream(body, sentDraft) {
+  /** `asked` is the message to answer, where that is not the newest. */
+  function stream(body, sentDraft, asked) {
     state.liveView = null;
+    answered({ stopped: true });
+    beginTurn(asked || state.history[state.history.length - 1], state.session, Date.now());
     var view = liveView();
     setGenerating(true);
     // "Thinking…" (or "Drawing…", "Filming…") immediately, before a single byte comes
@@ -2627,8 +2956,13 @@
    */
   var errorsSaid = {};
 
-  function attachTurn(id) {
-    var hadAnswer = !!(state.liveView && state.liveView.answerSoFar);
+  /** `described` is what the host says of the turn, and `asked` the message it answers, if that is known. */
+  function attachTurn(described, asked) {
+    var id = described.id, hadAnswer = !!(state.liveView && state.liveView.answerSoFar);
+    if (!agentTurn) {
+      beginTurn(asked || unanswered(state.history), described.session || state.session,
+        Date.now() - 1000 * (described.seconds || 0));
+    }
     var view = liveView();
     setGenerating(true);
     state.turn = id;
@@ -2658,6 +2992,7 @@
           state.liveView = null;
           state.turn = null;
           progressDone();
+          answered({ error: t('page.send.connectionLost') });
           setGenerating(false);
           return null;
         }
@@ -2835,7 +3170,7 @@
           if (t && t.id === turn && !reattached) {
             reattached = true;
             if (t.running) scheduleResume('the stream ended before the answer did');
-            else attachTurn(turn);
+            else attachTurn(t);
             return;
           }
           finish();
@@ -2847,10 +3182,18 @@
     }
     function handle(f) {
       if (Array.isArray(f.steeringMessages)) {
+        // What was said on a call behind the message that this turn answers is not among them.
+        var newest = f.steeringMessages[f.steeringMessages.length - 1], known = find(newest);
+        var later = known ? state.history.slice(state.history.indexOf(known) + 1) : [], nodes = later.map(nodeOf);
         state.history = [];
         chat.innerHTML = '';
         renderMessages(f.steeringMessages);
-        chat.appendChild(view.turn);
+        later.forEach(function (m, i) {
+          state.history.push(m);
+          if (nodes[i]) chat.appendChild(nodes[i]);
+        });
+        if (later.indexOf(agentTurn.asked) < 0) agentTurn.asked = newest;
+        placeBehind(agentTurn.asked, view.turn);
       }
       if (typeof f.audio === 'string') {
         // Played once per turn: a page attaching to a running turn again is handed every
@@ -2996,6 +3339,7 @@
       }
       if (f.detail || f.output) steps += ' ' + (f.detail || '') + ' ' + (f.output || '');
       if (f.error) {
+        view.failure = String(f.error);
         steps += ' ' + f.error;
         var errorKey = (state.turn || 'live') + ':' + (++errors);
         if (errorsSaid[errorKey]) {
@@ -3155,11 +3499,11 @@
       // turn too, and an empty assistant entry in the history would be sent back to
       // the model as a message it never wrote.
       if (answer || thinking || made.length || madeImage || madeVideo) {
-        state.history.push(entry);
         // What a plan's other readings and a question's buttons answer again.
-        view.entry = entry;
+        keepAnswer(view, entry);
       }
       if (answer) addCopy(view.turn, function () { return answer; });
+      answered(!answer && view.failure ? { error: view.failure } : { answer: answer });
       setGenerating(false);
       // No more chunks: the reply gives the audio back once what it scheduled has played.
       if (view.liveSpeech) view.liveSpeech.end();
@@ -3357,6 +3701,7 @@
     state.history.push(msg);
     view.turn.remove();
     retireImageRedo();
+    if (asked) asked.entry = msg;
     stream(chatBody(), { text: msg.content, attachments: [], message: msg, turn: asked });
   }
 
@@ -4174,7 +4519,7 @@
       if (speechOutput && speechOutput.available === true) state.speechOutput = speechOutput;
       if (made) state.speechVoice = made;
       paintSpeech();
-    });
+    }, state.sound);
   });
   $('lora-search').addEventListener('input', function () { if (state.loras) paintLoras(state.loras); });
   $('lora-close').addEventListener('click', closeSheets);
@@ -6141,6 +6486,7 @@
   });
   send.addEventListener('click', sendMessage);
   $('new').addEventListener('click', function () { openConversation(null); });
+  $('call').addEventListener('click', startCall);
 
   // ---- voice ---------------------------------------------------------------
   //
@@ -6166,7 +6512,7 @@
     if (pressAt && (Math.abs(x - pressAt.x) > 10 || Math.abs(y - pressAt.y) > 10)) cancelPress();
   }
   function beginPress(x, y) {
-    if (state.voice || (state.native && !state.dictation)) return;
+    if (state.voice || activeCall || (state.native && !state.dictation)) return;
     cancelPress();
     pressAt = { x: x, y: y };
     pressTimer = setTimeout(function () {
@@ -6565,6 +6911,7 @@
       state.native = true;
       state.knowledgeDirectory = !!(capabilities && capabilities.knowledgeDirectory);
       state.dictation = !capabilities || capabilities.dictation !== false;
+      state.sound = (capabilities && capabilities.sound) || null;
       state.composerHint = (capabilities && capabilities.composerHint) || t('page.composer.message');
       paintComposerHint();
       if (!state.dictation) {

@@ -103,6 +103,9 @@ namespace TensorSharp.Server.Skills
             [EnumeratorCancellation] CancellationToken cancellationToken)
         {
             var working = new List<ChatMessage>(messages);
+            // (The turn may be begun anew, from the messages that it had at first.)
+            foreach (string said in plan.Additions?.ReadBefore ?? Array.Empty<string>())
+                working.Add(SaidMeanwhile(said));
             plan.ToolContext.UserRequest ??= SkillToolContext.LatestUserText(messages);
             int maxRounds = Math.Max(1, plan.LoopOptions.MaxRounds);
             bool guardCompletion = plan.CompletionRequirement != null;
@@ -147,6 +150,8 @@ namespace TensorSharp.Server.Skills
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 roundsRun = round;
+                foreach (string said in plan.Additions?.Read() ?? Array.Empty<string>())
+                    working.Add(SaidMeanwhile(said));
 
                 // The loop parses the stream itself, because it has to: it is looking
                 // for skills_read calls to answer. Having parsed, it forwards the
@@ -338,7 +343,10 @@ namespace TensorSharp.Server.Skills
 
                 if (skillCalls.Count == 0 && unknownCalls.Count == 0)
                 {
-                    if (clientCalls.Count == 0 && plan.Agents?.HasPendingResults("/root") == true)
+                    bool agentsPending = clientCalls.Count == 0 && plan.Agents?.HasPendingResults("/root") == true;
+                    // The user said more while this was written: it is no answer to that yet.
+                    bool saidMore = clientCalls.Count == 0 && !agentsPending && round < maxRounds && plan.Additions?.TryEnd() == false;
+                    if (agentsPending || saidMore)
                     {
                         // Do not expose a premature final answer. Results remain
                         // unobserved even after a child finishes until the parent
@@ -357,6 +365,14 @@ namespace TensorSharp.Server.Skills
                             RawPromptTrailingWhitespace = terminal.RawPromptTrailingWhitespace,
                             RawGenerationSuffix = terminal.RawGenerationSuffix,
                         });
+                        if (saidMore)
+                        {
+                            if (holdForAgents && !guardCompletion)
+                                foreach (ChatStreamUpdate held in heldAnswer) yield return held;
+                            if (!guardCompletion && content.Length > 0)
+                                yield return ChatStreamUpdate.Parsed("\n\n", null, null);
+                            continue;
+                        }
                         await foreach (ChatStreamUpdate progress in CollectAgentResultsAsync(
                             plan, working, cancellationToken).ConfigureAwait(false)) yield return progress;
                         continue;
@@ -1849,6 +1865,10 @@ namespace TensorSharp.Server.Skills
             "Error: you repeated a tool call that cannot return anything new, after being told so, so no more tool "
             + "calls will be answered in this turn. Answer the user now using what you already have, and say which "
             + "part you could not check.";
+
+        /// <summary>What the user says to a turn that runs (<see cref="SkillRequestPlan.Additions"/>), as its agent reads it.</summary>
+        private static ChatMessage SaidMeanwhile(string said)
+            => new() { Role = "user", Content = "(The user says this while you are at work. Go on with it in mind.)\n" + said };
 
         private static ChatMessage BuildResult(SkillRequestPlan plan, string content, string tool = null, string picture = null)
         {

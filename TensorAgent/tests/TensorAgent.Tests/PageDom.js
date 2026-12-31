@@ -61,18 +61,24 @@
     parent.children = [];
   }
 
-  Element.prototype.appendChild = function (child) {
-    child.parentNode = this;
-    this.children.push(child);
-    return child;
-  };
+  Element.prototype.appendChild = function (child) { return this.insertBefore(child, null); };
   Element.prototype.append = function () { Array.prototype.forEach.call(arguments, this.appendChild, this); };
+  // As a browser does: an element that is put somewhere is no longer where it was.
   Element.prototype.insertBefore = function (child, before) {
+    if (child === before) return child;
+    child.remove();
     var at = this.children.indexOf(before);
     child.parentNode = this;
     if (at < 0) this.children.push(child); else this.children.splice(at, 0, child);
     return child;
   };
+  Object.defineProperty(Element.prototype, 'firstChild', { get: function () { return this.children[0] || null; } });
+  Object.defineProperty(Element.prototype, 'nextSibling', {
+    get: function () {
+      var all = this.parentNode ? this.parentNode.children : [];
+      return all[all.indexOf(this) + 1] || null;
+    },
+  });
   Element.prototype.remove = function () {
     if (!this.parentNode) return;
     var at = this.parentNode.children.indexOf(this);
@@ -396,6 +402,10 @@
   Object.keys(globals).forEach(function (k) { globalThis[k] = globals[k]; });
   globalThis.window = globalThis;
 
+  /** What a person reads in an element: also where the page has put words, elements and markup side by side. */
+  function textOf(node) {
+    return node._text + node._html.replace(/<[^>]*>/g, '').trim() + node.children.map(textOf).join('');
+  }
   function ownAndChildText(node) {
     return node._text + node.children.map(ownAndChildText).join('');
   }
@@ -415,6 +425,7 @@
     routes: routes,
     calls: calls,
     element: element,
+    textOf: textOf,
     /** Every request whose path matches, newest last. */
     requests: function (path) { return calls.filter(function (c) { return c.path === path; }); },
     /**

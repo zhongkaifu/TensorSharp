@@ -65,7 +65,7 @@ public sealed class WebUiSpokenAgentTurnTests : IDisposable
         public string SpokenReplySystemPrompt(string language) => language == null || Prompt == null ? Prompt : $"{Prompt} ({language})";
         /// <summary>What it has before a host's skills and tools, or null: it calls none.</summary>
         public string AssistantSystemPrompt { get; init; }
-        public string LanguageChangeNote(string language) => $"(the {language})";
+        public string LanguageChangeNote(string language, bool instructed) => $"(the {language})";
         public bool HasSpeechOutput => true;
         public string SpeechOutputUnavailableReason => null;
         public IReadOnlyList<string> SpeechVoices => new[] { "female", "male" };

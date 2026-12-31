@@ -90,8 +90,11 @@ public sealed partial class WebUiPageTests : IDisposable
 
         int start = result.Stdout.IndexOf("<<RESULT>>", StringComparison.Ordinal);
         Assert.True(start >= 0, "the driver printed no result: " + result.Stdout + result.Stderr);
-        return JsonSerializer.Deserialize<JsonElement>(
+        JsonElement value = JsonSerializer.Deserialize<JsonElement>(
             result.Stdout[(start + "<<RESULT>>".Length)..].Trim());
+        Assert.False(value.ValueKind == JsonValueKind.Object && value.EnumerateObject().Count() == 1 && value.TryGetProperty("error", out _),
+            "the driver failed: " + value);
+        return value;
     }
 
     /// <summary>The answers a launch needs before anything a test does can happen.</summary>
@@ -1877,7 +1880,7 @@ public sealed partial class WebUiPageTests : IDisposable
             }
             R['/api/sessions?conversation=saved'] = { sessionId: 's2', conversationId: 'saved',
               messages: [{ role: 'user', content: 'Make it.' }, reply],
-              activeTurn: { id: 'finished', running: false, state: 'Completed' } };
+              activeTurn: { id: 'finished', running: false, state: 'Completed' }, unanswered: null };
             R['/api/agent/turns'] = { turn: { id: 'finished', running: false, state: 'Completed' } };
             R['/api/agent/turns/finished'] = { __sse: [frame, { done: true }] };
             """, """

@@ -42,6 +42,38 @@ public sealed partial class ChatTurnTests
         finally { try { Directory.Delete(root, true); } catch (IOException) { } }
     }
 
+    /// <summary>On a call more is said while the agent works: a request of the page is answered where it stands in the chat.</summary>
+    [Fact]
+    public async Task AnAnswerIsSavedBehindTheMessageOfItsRequest()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "turn-asked-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var harness = new RouteHarness(root);
+            using var release = new SemaphoreSlim(0);
+            harness.RequestFrames = Response;
+            using HttpResponseMessage response = await harness.SendChatAsync("Explain the plan");
+            harness.Recorder.Keep(harness.SessionId, JsonSerializer.Deserialize<JsonElement>("""
+                {"messages":[{"role":"user","content":"Explain the plan"},{"role":"user","content":"Take your time","call":"said"}]}
+                """));
+            release.Release();
+            await WaitFor(() => !harness.Turns.IsBusy);
+            Assert.Equal(new[] { "Explain the plan", "It is short.", "Take your time" },
+                new ConversationStore(harness.ConversationRoot).Load(harness.ConversationId)!.Messages.Select(message => message.Content));
+
+            async IAsyncEnumerable<object> Response(JsonElement body, [EnumeratorCancellation] CancellationToken token)
+            {
+                harness.Recorder.Record(harness.SessionId, body);
+                yield return new { thinking = "Well" };
+                await release.WaitAsync(token);
+                yield return new { token = "It is short." };
+                yield return new { done = true, sessionId = harness.SessionId };
+            }
+        }
+        finally { try { Directory.Delete(root, true); } catch (IOException) { } }
+    }
+
     [Fact]
     public async Task OrdinaryReplacementsCannotBypassAPendingSteeringCleanup()
     {

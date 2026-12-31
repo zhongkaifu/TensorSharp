@@ -236,6 +236,74 @@ public class SkillChatLoopStreamingTests : IDisposable
         Assert.Equal("skills_read", plan.Invocations[0].Tool);
     }
 
+    // ---- what the user says while it works --------------------------------------
+
+    /// <summary>What is said while a tool runs is read with the tool's result, and what is said while the answer is written makes it go on.</summary>
+    [Fact]
+    public async Task WhatTheUserSaysMeanwhile_IsReadBeforeTheNextRound_AndBeforeTheEnd()
+    {
+        WriteSkill("alpha", "does alpha things", ("guide.md", "The magic number is 1238."));
+        SkillRequestPlan plan = Plan(new[] { "alpha" });
+        plan.Additions = new TensorSharp.Chat.TurnAdditions();
+        var prompts = new List<List<ChatMessage>>();
+        var said = new List<Task<bool>>();
+        string[] rounds =
+        {
+            "<think>look</think><tool_call>\n{\"name\": \"skills_read\", \"arguments\": {\"skill\": \"alpha\", \"path\": \"guide.md\"}}\n</tool_call>",
+            "<think>got it</think>It is 1238.",
+            "<think>twice</think>Twice that is 2476.",
+        };
+        string[] meanwhile = { "In words, please.", "And twice that?", null };
+        List<ChatStreamUpdate> updates = await Run(plan, (messages, _, ct) =>
+        {
+            int round = prompts.Count;
+            prompts.Add(messages.ToList());
+            if (meanwhile[round] != null) said.Add(plan.Additions.AddAsync(meanwhile[round]));
+            return Emit(rounds[round], ct);
+        });
+
+        Assert.Equal(3, prompts.Count);
+        Assert.Equal(("user", true), (prompts[1][^1].Role, prompts[1][^1].Content.EndsWith("\nIn words, please.", StringComparison.Ordinal)));
+        Assert.Equal("tool", prompts[1][^2].Role);
+        Assert.Equal(("user", true), (prompts[2][^1].Role, prompts[2][^1].Content.EndsWith("\nAnd twice that?", StringComparison.Ordinal)));
+        Assert.Equal(("assistant", "It is 1238."), (prompts[2][^2].Role, prompts[2][^2].Content));
+        Assert.Equal("It is 1238.\n\nTwice that is 2476.", Content(updates));
+        Assert.Equal(new[] { true, true }, await Task.WhenAll(said));
+        // It has ended: what is said now is for another turn.
+        Assert.False(await plan.Additions.AddAsync("Thanks"));
+    }
+
+    /// <summary>A turn that spent all it had on thinking is made anew from its first messages: what the agent was told meanwhile is still to be kept in mind.</summary>
+    [Fact]
+    public async Task WhatTheUserSaidMeanwhile_IsReadAgainByATurnThatIsMadeAnew()
+    {
+        WriteSkill("alpha", "does alpha things", ("guide.md", "The magic number is 1238."));
+        SkillRequestPlan plan = Plan(new[] { "alpha" });
+        plan.Additions = new TensorSharp.Chat.TurnAdditions();
+        var prompts = new List<List<ChatMessage>>();
+        Task<bool> read = null;
+        string[] rounds =
+        {
+            "<think>look</think><tool_call>\n{\"name\": \"skills_read\", \"arguments\": {\"skill\": \"alpha\", \"path\": \"guide.md\"}}\n</tool_call>",
+            "<think>and so on, without an end",
+            "It is one thousand two hundred and thirty-eight.",
+        };
+        SkillChatGeneration generate = (messages, _, ct) =>
+        {
+            prompts.Add(messages.ToList());
+            if (prompts.Count == 1) read = plan.Additions.AddAsync("In words, please.");
+            return Emit(rounds[prompts.Count - 1], ct);
+        };
+        await Run(plan, generate);
+        Assert.True(await read);
+        await Run(plan, generate);
+
+        Assert.Equal(3, prompts.Count);
+        Assert.Equal(prompts[0].Select(message => (message.Role, message.Content)), prompts[2].SkipLast(1).Select(message => (message.Role, message.Content)));
+        Assert.Equal((prompts[1][^1].Role, prompts[1][^1].Content), (prompts[2][^1].Role, prompts[2][^1].Content));
+        Assert.EndsWith("\nIn words, please.", prompts[2][^1].Content, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task AClientToolCall_IsForwardedOnce_OnItsOwnUpdate()
     {

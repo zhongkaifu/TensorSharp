@@ -28,7 +28,8 @@ namespace TensorAgent.Maui.Services;
 /// once when a user's answer starts, and covers the stretches a turn spends running a
 /// command rather than the engine. A look at the engine's own counters twice a second
 /// also sees the work no page asked for: the prefix-cache warm-up after a load,
-/// sub-agents, a benchmark. The activity is held only while one of them says so.
+/// sub-agents, a benchmark. The activity is held only while one of them says so, and for
+/// the length of a call, most of which is waiting for the user to speak.
 /// </para>
 /// </summary>
 internal sealed class DesktopActivity : IDisposable
@@ -45,6 +46,7 @@ internal sealed class DesktopActivity : IDisposable
     {
         _host = host ?? throw new ArgumentNullException(nameof(host));
         _host.Turns.BusyChanged += OnBusyChanged;
+        _host.CallsChanged += OnBusyChanged;
         _poll = new Timer(_ => Update(), null, PollInterval, PollInterval);
     }
 
@@ -53,7 +55,7 @@ internal sealed class DesktopActivity : IDisposable
     private void Update()
     {
         bool working;
-        try { working = _host.Turns.IsBusy || _host.IsEngineWorking; }
+        try { working = _host.Turns.IsBusy || _host.IsOnACall || _host.IsEngineWorking; }
         catch (Exception) { return; }
         lock (_gate)
         {
@@ -67,6 +69,7 @@ internal sealed class DesktopActivity : IDisposable
     public void Dispose()
     {
         _host.Turns.BusyChanged -= OnBusyChanged;
+        _host.CallsChanged -= OnBusyChanged;
         _poll.Dispose();
         lock (_gate)
         {

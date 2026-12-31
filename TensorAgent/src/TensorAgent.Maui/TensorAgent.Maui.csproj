@@ -88,6 +88,9 @@
     <TensorSharpNativeSkipProperties>TensorSharpSkipGgmlNative=true;TensorSharpSkipMlxNative=true</TensorSharpNativeSkipProperties>
     <TensorSharpNativeSkipProperties Condition="!$([MSBuild]::IsOSPlatform('windows'))">$(TensorSharpNativeSkipProperties);TensorSharpAppleTargets=true</TensorSharpNativeSkipProperties>
 
+    <!-- The checks that scripts drive the app through (TENSORAGENT_* in MainPage.cs) are a Debug build's. TensorAgentTestHooks=true (also as an environment
+         variable) puts them into a Release build: a Debug build's code runs too slowly to measure anything with. Never for an app that is given to anybody. -->
+    <DefineConstants Condition="'$(TensorAgentTestHooks)' == 'true'">$(DefineConstants);DEBUG</DefineConstants>
     <!-- LLVM applies only to Release builds that explicitly select Mono. The
          .NET 11 CoreCLR default must not set the Mono-only property. -->
     <MtouchUseLlvm Condition="'$(UseMonoRuntime)' == 'true' And '$(Configuration)' == 'Release' And ('$(TensorAgentPlatform)' == 'ios' Or '$(TensorAgentPlatform)' == 'maccatalyst')">true</MtouchUseLlvm>

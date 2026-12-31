@@ -53,9 +53,10 @@ public class WebUiSpokenReplySourceTests
     public void OnlyASpokenTurnAsksForSpeech()
     {
         string html = ReadWebUi();
-        string request = Between(html, "async function requestAssistantResponse()", "function revertFrom(");
+        string request = Between(html, "async function requestAssistantResponse(", "function revertFrom(");
         Assert.Contains("if (spokenTurn) chatPayload.speech = speechRequestField();", request, StringComparison.Ordinal);
-        Assert.Contains("const spokenTurn = speechRequested()", request, StringComparison.Ordinal);
+        // On a call the voice tells what the agent has answered.
+        Assert.Contains("const spokenTurn = !activeCall && speechRequested()", request, StringComparison.Ordinal);
         string field = Between(html, "function speechRequestField()", "let speechAudioContext");
         Assert.Contains("{ voice: voice.value } : true", field, StringComparison.Ordinal);
     }
@@ -96,7 +97,7 @@ public class WebUiSpokenReplySourceTests
         Assert.Contains("nextAt += buffer.duration;", player, StringComparison.Ordinal);
         Assert.Contains("stop()", player, StringComparison.Ordinal);
 
-        string request = Between(html, "async function requestAssistantResponse()", "function revertFrom(");
+        string request = Between(html, "async function requestAssistantResponse(", "function revertFrom(");
         // A chunk that arrives while the context is suspended or interrupted (a call, the tab in the background) resumes it.
         Assert.Contains("if (liveSpeech) { setSpeechSession('playback'); wakeSpeechPlayback(); liveSpeech.push(data.audio, data.sampleRate); }",
             request, StringComparison.Ordinal);
@@ -137,7 +138,7 @@ public class WebUiSpokenReplySourceTests
         string player = Between(html, "function createLiveSpeech(", "function spokenReplyFileName(");
         Assert.Contains("if (sources.size === 0) { onState(false); drain(); }", player, StringComparison.Ordinal);
         Assert.Contains("end() { ended = true; drain(); }", player, StringComparison.Ordinal);
-        string request = Between(html, "async function requestAssistantResponse()", "function revertFrom(");
+        string request = Between(html, "async function requestAssistantResponse(", "function revertFrom(");
         Assert.Contains("releaseSpeechPlayback();", request, StringComparison.Ordinal);
         Assert.Contains("if (liveSpeech) liveSpeech.end(); else releaseSpeechPlayback();", request, StringComparison.Ordinal);
 
@@ -156,7 +157,7 @@ public class WebUiSpokenReplySourceTests
         Assert.Contains("download.setAttribute('download',", keep, StringComparison.Ordinal);
         Assert.Contains("download.href = message.audioUrl;", keep, StringComparison.Ordinal);
 
-        string request = Between(html, "async function requestAssistantResponse()", "function revertFrom(");
+        string request = Between(html, "async function requestAssistantResponse(", "function revertFrom(");
         Assert.Contains("spokenReply = { audioId: data.audioId };", request, StringComparison.Ordinal);
         Assert.Contains("appendSpokenReply(speechBubble, spokenReply);", request, StringComparison.Ordinal);
         Assert.Contains("if (spokenReply) Object.assign(assistantMessage, spokenReply);", request, StringComparison.Ordinal);

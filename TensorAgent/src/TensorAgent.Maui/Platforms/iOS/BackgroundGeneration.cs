@@ -72,6 +72,7 @@ internal sealed class BackgroundGeneration : IDisposable
         _settings = host.Settings;
 
         _turns.BusyChanged += OnBusyChanged;
+        _host.CallsChanged += OnCallsChanged;
 
         // The GPU goes away here, not at DidEnterBackground. See the class comment: this
         // is the earliest notification, and the several hundred milliseconds it buys
@@ -149,7 +150,7 @@ internal sealed class BackgroundGeneration : IDisposable
         // only when the user has left that setting on. It is a real cost to their
         // battery, so it is never held a moment longer than the answer takes.
         bool keepAwake = busy && _settings.Load().KeepAwakeWhileGenerating;
-        DeviceState.KeepAwake(keepAwake);
+        DeviceState.KeepAwake(keepAwake || _host.IsOnACall);
         // Traced, because the display going to sleep mid-answer is not a cosmetic
         // problem on iOS: it resigns the app exactly as switching apps does, and is
         // by far the likeliest way a real user reaches the refused-GPU failure. When
@@ -164,9 +165,17 @@ internal sealed class BackgroundGeneration : IDisposable
             _assertion.Release();
     }
 
+    /// <summary>A call holds the display awake whatever the setting says, and also while nobody answers: the user talks and touches nothing.</summary>
+    private void OnCallsChanged(bool open)
+    {
+        DeviceState.KeepAwake(open || (_turns.IsBusy && _settings.Load().KeepAwakeWhileGenerating));
+        _host.TraceBackground(open ? "a call began: holding the display awake" : "the call ended");
+    }
+
     public void Dispose()
     {
         _turns.BusyChanged -= OnBusyChanged;
+        _host.CallsChanged -= OnCallsChanged;
         foreach (NSObject observer in _observers)
             NSNotificationCenter.DefaultCenter.RemoveObserver(observer);
         _observers.Clear();

@@ -219,6 +219,29 @@ public sealed class WebUiAdapter
         }
     }
 
+    // ---- Calls -----------------------------------------------------------
+
+    public Task<IResult> DescribeCallAsync(HttpRequest req) => AnswerAsync(req, body => Task.FromResult(_service.DescribeCall(body)));
+
+    public Task<IResult> AddToTurnAsync(HttpRequest req) => AnswerAsync(req, body => _service.AddToTurnAsync(body, req.HttpContext.RequestAborted));
+
+    private static async Task<IResult> AnswerAsync(HttpRequest req, Func<JsonElement, Task<object>> answer)
+    {
+        try
+        {
+            using JsonDocument body = await JsonDocument.ParseAsync(req.Body, cancellationToken: req.HttpContext.RequestAborted).ConfigureAwait(false);
+            return Results.Json(await answer(body.RootElement).ConfigureAwait(false));
+        }
+        catch (JsonException)
+        {
+            return Results.Json(new { error = "Expected a JSON object." }, statusCode: 400);
+        }
+        catch (WebUiRequestRejectedException ex)
+        {
+            return Rejected(ex);
+        }
+    }
+
     // ---- Image editing (Qwen-Image-2.1) ----------------------------------
 
     /// <summary>

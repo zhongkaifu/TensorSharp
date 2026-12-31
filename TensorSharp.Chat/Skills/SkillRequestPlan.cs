@@ -16,6 +16,7 @@ using TensorSharp.AgentHost.CodeExec;
 using TensorSharp.AgentHost.Agents;
 using TensorSharp.AgentHost.Skills;
 using TensorSharp.AgentHost.Knowledge;
+using TensorSharp.Chat;
 using TensorSharp.Server.Hosting;
 
 namespace TensorSharp.Server.Skills
@@ -110,6 +111,9 @@ namespace TensorSharp.Server.Skills
         /// <summary>The model made such a call again after being told it was a repeat: it is stuck, and the loop stops
         /// answering tools for this turn.</summary>
         internal bool StuckRepeating { get; set; }
+
+        /// <summary>What the user says to this turn while it runs, or null where nobody can.</summary>
+        internal TurnAdditions? Additions { get; set; }
 
         internal MultiAgentOptions? MultiAgent { get; private set; }
         internal MultiAgentSession? Agents { get; set; }

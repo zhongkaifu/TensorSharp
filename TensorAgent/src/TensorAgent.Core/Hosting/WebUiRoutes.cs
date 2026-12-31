@@ -182,9 +182,10 @@ public static partial class WebUiRoutes
                 || role.ValueKind != JsonValueKind.String || role.GetString() != "user"))
                 return LoopbackResponse.Json(new { error = "Steering requires a user message." }, 400);
             string key = TurnKeyFor(body, recorder);
+            AskedMessage? asked = AskedMessage.Of(body);
             string id = steering
-                ? turns.StartSteered(key, token => SteeringFrames(body, sessionId, recorder, chatFrames, token), sessionId)
-                : turns.Start(key, token => Guarded(chatFrames(body, token)), sessionId);
+                ? turns.StartSteered(key, token => SteeringFrames(body, sessionId, recorder, chatFrames, token), sessionId, asked)
+                : turns.Start(key, token => Guarded(chatFrames(body, token)), sessionId, asked);
             return LoopbackResponse.Sse(
                 turns.WatchAsync(id, 0, CancellationToken.None),
                 request.Cancellation,
@@ -270,6 +271,8 @@ public static partial class WebUiRoutes
                 // torn down mid-turn learns about it in the same breath as it learns
                 // which conversation it is in.
                 activeTurn = Describe(turns?.StatusOfKey(conversation.Id)),
+                // Which of the messages that turn is still to answer: on a call more is said behind it.
+                unanswered = recorder.Unanswered(conversation.Messages, turns?.AskedOfKey(conversation.Id)),
             }));
         });
         server.MapDelete("/api/sessions/{id}", async (request, ct) =>
@@ -1161,6 +1164,8 @@ public static partial class WebUiRoutes
         state = turn.State.ToString(),
         running = turn.IsRunning,
         frames = turn.FrameCount,
+        session = turn.SessionId,
+        seconds = Math.Round(turn.Age.TotalSeconds, 1),
     };
 
     /// <summary>

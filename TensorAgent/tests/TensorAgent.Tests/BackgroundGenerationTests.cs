@@ -13,6 +13,7 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using TensorAgent.Core.Hosting;
 using TensorAgent.Core.Settings;
+using TensorSharp.Chat;
 
 namespace TensorAgent.Tests;
 
@@ -586,6 +587,8 @@ public sealed class BackgroundGenerationTests : IDisposable
 
         Assert.Equal(2, bodies.Count);
         Assert.True(bodies[1].GetProperty(AgentAppHost.ResumedTurnMarker).GetBoolean());
+        Assert.False(bodies[0].TryGetProperty(WebUiChatService.SameTurn, out _));
+        Assert.True(bodies[1].GetProperty(WebUiChatService.SameTurn).GetBoolean());
         Assert.Equal(carried, bodies[1].GetProperty("messages")[1].GetProperty("content").GetString());
         Assert.Contains(frames, f => f.TryGetProperty("restart", out _) && !f.TryGetProperty("replace", out _));
         JsonElement retraction = Assert.Single(frames, f => f.TryGetProperty("replace", out _));
@@ -615,6 +618,7 @@ public sealed class BackgroundGenerationTests : IDisposable
 
         Assert.Equal(2, bodies.Count);
         Assert.False(bodies[1].TryGetProperty(AgentAppHost.ResumedTurnMarker, out _));
+        Assert.True(bodies[1].GetProperty(WebUiChatService.SameTurn).GetBoolean());
         Assert.Equal(1, bodies[1].GetProperty("messages").GetArrayLength());
         JsonElement restart = Assert.Single(frames, f => f.TryGetProperty("restart", out _));
         Assert.Equal(string.Empty, restart.GetProperty("replace").GetString());

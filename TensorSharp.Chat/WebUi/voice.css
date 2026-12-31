@@ -1,5 +1,6 @@
 /* Speech in the pages of TensorSharp.Server.Host and TensorAgent, in either one's colours. */
-.ts-voice { --voice-panel: var(--surface, #1a1a1a); --voice-control: var(--surface-2, var(--surface2, #252525)); --voice-border: var(--border, #333); --voice-text: var(--text, #e8e8e8); --voice-muted: var(--muted, var(--text2, #999)); --voice-accent: var(--accent, #6c8cff); position: fixed; inset: 0; z-index: 9000; display: flex; align-items: center; justify-content: center; padding: max(12px, env(safe-area-inset-top)) 12px max(12px, env(safe-area-inset-bottom)); background: #000a; color: var(--voice-text); font: 14px/1.5 system-ui, sans-serif; overscroll-behavior: contain; }
+.ts-voice, .ts-call { --voice-panel: var(--surface, #1a1a1a); --voice-control: var(--surface-2, var(--surface2, #252525)); --voice-border: var(--border, #333); --voice-text: var(--text, #e8e8e8); --voice-muted: var(--muted, var(--text2, #999)); --voice-accent: var(--accent, #6c8cff); }
+.ts-voice { position: fixed; inset: 0; z-index: 9000; display: flex; align-items: center; justify-content: center; padding: max(12px, env(safe-area-inset-top)) 12px max(12px, env(safe-area-inset-bottom)); background: #000a; color: var(--voice-text); font: 14px/1.5 system-ui, sans-serif; overscroll-behavior: contain; }
 .ts-voice *, .ts-voice *::before, .ts-voice *::after { box-sizing: border-box; }
 .ts-voice [hidden] { display: none !important; }
 .ts-voice-panel { display: flex; flex-direction: column; gap: 12px; width: min(460px, 100%); max-height: 100%; overflow: auto; padding: 20px; border: 1px solid var(--voice-border); border-radius: 14px; background: var(--voice-panel); }
@@ -23,3 +24,22 @@
 .ts-voice-status { min-height: 1.5em; color: var(--voice-muted); }
 .ts-voice-status[data-error=true] { color: var(--danger, #ef4444); }
 .ts-voice-actions { justify-content: flex-end; }
+
+/* A call: a bar above the composer. */
+.ts-call { display: flex; align-items: center; gap: 12px; box-sizing: border-box; width: 100%; min-height: 60px; padding: 8px 10px 8px 16px; border: 1px solid var(--voice-border); border-radius: 16px; background: var(--voice-panel); color: var(--voice-text); font: 14px/1.4 system-ui, sans-serif; }
+.ts-call [hidden] { display: none !important; }
+.ts-call-orb { --level: 0; flex: none; width: 22px; height: 22px; border-radius: 50%; background: var(--voice-accent); box-shadow: 0 0 0 calc(var(--level) * 11px) color-mix(in srgb, var(--voice-accent) 28%, transparent); transition: box-shadow 90ms linear, background .2s; }
+.ts-call[data-state=hearing] .ts-call-orb { background: #22a06b; box-shadow: 0 0 0 calc(var(--level) * 11px) #22a06b47; }
+.ts-call[data-state=muted] .ts-call-orb { background: var(--voice-muted); }
+.ts-call[data-state=connecting] .ts-call-orb, .ts-call[data-state=reconnecting] .ts-call-orb, .ts-call[data-state=thinking] .ts-call-orb { animation: ts-call-breathe 1.2s ease-in-out infinite alternate; }
+@keyframes ts-call-breathe { to { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .ts-call .ts-call-orb { animation: none; transition: none; } }
+.ts-call-text { flex: 1; min-width: 0; }
+.ts-call-state { font-weight: 600; }
+.ts-call-work { overflow: hidden; color: var(--voice-muted); font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
+.ts-call-time { color: var(--voice-muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+.ts-call button { display: grid; flex: none; place-items: center; width: 44px; height: 44px; padding: 0; border: 1px solid var(--voice-border); border-radius: 50%; background: var(--voice-control); color: inherit; cursor: pointer; }
+.ts-call button svg { width: 21px; height: 21px; }
+.ts-call button[aria-pressed=true] { background: var(--voice-text); color: var(--voice-panel); }
+.ts-call button.ts-call-leave { border-color: transparent; background: #d92d20; color: #fff; }
+.ts-call :focus-visible { outline: 2px solid var(--voice-accent); outline-offset: 2px; }

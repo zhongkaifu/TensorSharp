@@ -183,7 +183,7 @@ internal sealed class Dictation : IDisposable
     }
 
     /// <summary>A refused permission, and where the user turns it back on, on this platform.</summary>
-    private static string TurnedOff(bool microphone) =>
+    internal static string TurnedOff(bool microphone) =>
 #if MACCATALYST
         microphone ? Loc.T("app.dictation.microphoneOffMac") : Loc.T("app.dictation.speechOffMac");
 #else

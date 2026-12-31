@@ -26,7 +26,19 @@ class Element {
     this.listeners = {};
   }
   appendChild(child) { child.parentNode = this; this.children.push(child); return child; }
-  insertBefore(child, before) { child.parentNode = this; this.children.splice(this.children.indexOf(before), 0, child); }
+  insertBefore(child, before) {
+    if (child.parentNode === this) this.children.splice(this.children.indexOf(child), 1);
+    child.parentNode = this;
+    this.children.splice(before ? this.children.indexOf(before) : this.children.length, 0, child);
+  }
+  get nextSibling() { return this.parentNode.children[this.parentNode.children.indexOf(this) + 1] || null; }
+  get classList() {
+    const names = () => this.className.split(' ').filter(Boolean);
+    return {
+      add: name => { if (!names().includes(name)) this.className = [...names(), name].join(' '); },
+      remove: (...gone) => { this.className = names().filter(name => !gone.includes(name)).join(' '); },
+    };
+  }
   remove() { this.removed = true; if (this.parentNode) this.parentNode.children.splice(this.parentNode.children.indexOf(this), 1); }
   setAttribute(name, value) { this.attributes[name] = value; }
   addEventListener(name, action) { this.listeners[name] = action; }
@@ -38,6 +50,10 @@ class Element {
       if (nested) return nested;
     }
     return null;
+  }
+  querySelectorAll(selector) {
+    const name = selector.split(/[ :]/)[0].slice(1);
+    return this.children.flatMap(child => [...(child.className.split(' ').includes(name) ? [child] : []), ...child.querySelectorAll(selector)]);
   }
   set innerHTML(value) {
     this._html = value;
@@ -77,10 +93,10 @@ class Stream {
 function page({ deferAbort = false, sessionReplies = [] } = {}) {
   const elements = {
     'message-input': new Element(), 'btn-send': new Element('send-btn'),
-    'btn-stop': new Element('stop-btn'), 'reasoning-toggle': { checked: true },
+    'btn-stop': new Element('stop-btn'), 'reasoning-toggle': { checked: true }, 'speech-voice': { value: '' },
   };
   elements['message-input'].value = '';
-  const assistantBubbles = [], userBubbles = [], calls = [], streams = [], alerts = [];
+  const assistantBubbles = [], userBubbles = [], calls = [], streams = [], alerts = [], notes = [], phone = { said: [] };
   const frames = new Map();
   let frameId = 0;
   const container = new Element();
@@ -98,8 +114,21 @@ function page({ deferAbort = false, sessionReplies = [] } = {}) {
     cancelAnimationFrame: id => frames.delete(id),
     scrollChatToBottom() {}, renderMarkdown: (element, content) => { element.textContent = content; },
     clearCurrentActivity() {}, renderEmptyState: () => container.appendChild(new Element('empty-state')),
-    describeAttachments: () => 'Use these files', isQwenImageModel: () => false,
-    addUserBubble: (content, attachments, index) => userBubbles.push({ content, attachments, index }),
+    describeAttachments: () => 'Use these files', isImageModel: () => false,
+    // No call, no speech, no reasoning effort and no MCP servers.
+    activeCall: null, currentVideoCaps: null, currentEffortCaps: null, effortRequestField: () => null, mcpRoster: [], mcpExcluded: new Set(), mcpSelection: () => [],
+    speechRequested: () => false, primeSpeechPlayback: () => null, releaseSpeechPlayback() {}, wakeSpeechPlayback() {}, setSpeechSession() {},
+    // A call, whose page is all that the tests of calls need.
+    currentCallCaps: { agent: true }, activeLiveSpeech: null, updateCallControl() {}, addCallNote: text => notes.push(text), uploadUrlForAttachment: att => '/uploads/' + att.file,
+    window: { TensorSharpVoice: { call: chat => Object.assign(phone, { chat, say: (...given) => phone.said.push(given), hangUp: () => { chat.changed(false, null); } }) } },
+    addUserBubble(content, attachments, index) {
+      userBubbles.push({ content, attachments, index });
+      const root = container.appendChild(new Element('message user'));
+      root.appendChild(new Element('bubble-text')).textContent = content;
+      root.entry = context.chatHistory[index];
+      root.dataset.idx = index;
+      return root;
+    },
     addAssistantBubble() {
       const root = new Element('message assistant');
       const bubble = root.appendChild(new Element('bubble'));
@@ -125,11 +154,17 @@ function page({ deferAbort = false, sessionReplies = [] } = {}) {
     },
   });
   vm.runInContext(section('async function sendMessage()', 'async function runImageEdit('), context);
-  vm.runInContext(section('async function requestAssistantResponse()', 'function describeAttachments()'), context);
+  vm.runInContext(section('async function requestAssistantResponse(', 'function describeAttachments()'), context);
   vm.runInContext(section('async function createSession(', 'let uploadQueue ='), context);
+  vm.runInContext(section('function startCall()', 'function addCallNote('), context);
   vm.runInContext(section("messageInput.addEventListener('keydown'", "document.getElementById('btn-clear')"), context);
   return {
-    context, elements, assistantBubbles, userBubbles, calls, streams, alerts, frames, container,
+    context, elements, assistantBubbles, userBubbles, calls, streams, alerts, frames, container, notes, phone,
+    /** Begins a call, and gives the chat as the call has it. */
+    call() { context.startCall(); return phone.chat; },
+    /** The messages as they stand in the page: what they say, and the numbers they are known by. */
+    get shown() { return container.children.filter(child => child.className.startsWith('message')).map(child => child.querySelector('.bubble-text').textContent); },
+    get numbers() { return container.children.filter(child => child.entry).map(child => context.chatHistory.indexOf(child.entry) === child.dataset.idx); },
     read: expression => vm.runInContext(expression, context),
     get history() { return JSON.parse(JSON.stringify(context.chatHistory)); },
     get requests() { return calls.filter(call => call.url === '/api/chat').map(call => call.payload); },
@@ -320,6 +355,164 @@ test('edits and reverts cannot mutate a reply while guidance is being applied', 
   assert.deepEqual(ui.history, [{ role: 'user', content: 'Initial prompt' }]);
   complete(ui.streams[0]);
   await first;
+});
+
+test('a call follows the reply that is being written, whoever has asked for it', async () => {
+  const ui = page();
+  const first = ui.submit('Explain the design');
+  await settle();
+  const chat = ui.call(), turn = chat.working();
+  assert.equal(chat.working(), turn);
+  assert.deepEqual([turn.asked.content, turn.request, turn.session], ['Explain the design', 'Explain the design', 'chat-session']);
+  assert.ok(Date.now() - turn.since < 60000);
+  complete(ui.streams[0], 'Use a queue.');
+  await first;
+  assert.equal((await turn.finished).answer, 'Use a queue.');
+  assert.equal(chat.working(), null);
+
+  const second = ui.context.submitMessages([{ message: { role: 'user', content: '[File: a.txt]\nMany words\n[End of file]\n\nShorten it' }, displayText: 'Shorten it', attachments: [] }]);
+  await settle();
+  assert.equal(chat.working().request, 'Shorten it');
+  ui.streams[1].frame({ done: true, error: 'The disk is full.' });
+  ui.streams[1].close();
+  const failed = chat.working().finished;
+  await second;
+  assert.equal((await failed).error, 'The disk is full.');
+});
+
+test('what the agent is asked for on a call is in the chat at once, and has its answer behind it', async () => {
+  const ui = page();
+  const chat = ui.call();
+  chat.caption('user').set('Compare the flights, please.', true);
+  const flights = chat.show('Compare the flights');
+  chat.ask(flights);
+  await settle();
+  assert.deepEqual(ui.requests[0].messages, [
+    { role: 'user', content: 'Compare the flights, please.', call: 'said' }, { role: 'user', content: 'Compare the flights', call: 'task' }]);
+  chat.caption('assistant').set('I am on it.', true);
+  const hotel = chat.show('Find a hotel');
+  chat.caption('assistant').set('That comes next.', true);
+  assert.deepEqual(ui.shown, ['Compare the flights, please.', 'Compare the flights', '', 'I am on it.', 'Find a hotel', 'That comes next.']);
+  assert.equal(ui.streams[0].signal.aborted, false, 'the reply that is being written goes on');
+  complete(ui.streams[0], 'The first is the cheapest.');
+  await settle();
+  chat.ask(hotel);
+  await settle();
+  assert.deepEqual(ui.requests[1].messages.map(message => message.content),
+    ['Compare the flights, please.', 'Compare the flights', 'The first is the cheapest.', 'I am on it.', 'Find a hotel'], 'what was said later is no part of it');
+  complete(ui.streams[1], 'There is one by the river.');
+  await settle();
+  const all = ['Compare the flights, please.', 'Compare the flights', 'The first is the cheapest.', 'I am on it.', 'Find a hotel', 'There is one by the river.', 'That comes next.'];
+  assert.deepEqual(ui.history.map(message => message.content), all);
+  assert.deepEqual(ui.shown, all);
+  assert.ok(ui.numbers.every(Boolean));
+});
+
+test('what the agent has read while it worked stands before its answer, also when that came first', async () => {
+  for (const late of [false, true]) {
+    const ui = page();
+    const chat = ui.call();
+    chat.ask(chat.show('Compare the flights'));
+    await settle();
+    const turn = chat.working();
+    chat.caption('user').set('And the trains!', true);
+    const trains = chat.show('The trains as well');
+    if (late) { complete(ui.streams[0], 'The train is the cheapest.'); await settle(); }
+    chat.told(turn, trains);
+    if (!late) { complete(ui.streams[0], 'The train is the cheapest.'); await settle(); }
+    const all = ['Compare the flights', 'The trains as well', 'The train is the cheapest.', 'And the trains!'];
+    assert.deepEqual(ui.history.map(message => message.content), all);
+    assert.deepEqual(ui.shown, all);
+    assert.ok(ui.numbers.every(Boolean));
+    assert.equal(ui.requests.length, 1);
+  }
+});
+
+test('what is typed during a call is shown and said on it, and is an ordinary message where nobody has answered it', async () => {
+  const ui = page();
+  const first = ui.submit('Initial prompt');
+  await settle();
+  ui.streams[0].frame({ token: 'Partial answer' });
+  const chat = ui.call();
+  await ui.submit('Are you there?');
+  ui.context.pendingAttachments = [{ mediaType: 'image', file: 'a.png' }];
+  await ui.submit('');
+  ui.context.pendingAttachments = [{ mediaType: 'text', file: 'b.txt', fileName: 'b.txt', textContent: 'Many words' }];
+  await ui.submit('Shorten it');
+  assert.equal(ui.requests.length, 1);
+  assert.equal(ui.streams[0].signal.aborted, false);
+  assert.deepEqual(ui.shown.slice(-3), ['Are you there?', '', 'Shorten it']);
+  const [there, picture, text] = ui.phone.said;
+  assert.deepEqual([there[0], [...there[2]], there[3]], ['Are you there?', [], false]);
+  assert.deepEqual([picture[0], [...picture[2]], picture[3]], ['', ['/uploads/a.png'], false]);
+  assert.deepEqual([text[0], [...text[2]], text[3]], ['Shorten it', [], true]);
+  assert.ok(ui.phone.said.every(([, message], i) => message === ui.context.chatHistory[1 + i] && message.call === 'said'));
+
+  ui.context.activeCall.hangUp();
+  chat.unheard([there[1], picture[1], text[1]]);
+  await settle();
+  assert.equal(ui.streams[0].signal.aborted, true, 'it guides the reply that is being written, as ever');
+  assert.deepEqual(ui.requests[1].messages, [
+    { role: 'user', content: 'Initial prompt' }, { role: 'assistant', content: 'Partial answer' }, { role: 'user', content: 'Are you there?' },
+    { role: 'user', content: 'Use these files', imagePaths: ['a.png'], stillImagePaths: ['a.png'], attachments: [{ file: 'a.png', fileName: 'a.png', mediaType: 'image' }] },
+    { role: 'user', content: '[File: b.txt]\nMany words\n[End of file]\n\nShorten it', textFilePaths: ['b.txt'], textFileNames: ['b.txt'],
+      attachments: [{ file: 'b.txt', fileName: 'b.txt', mediaType: 'text' }] }]);
+  complete(ui.streams[1], 'Yes.');
+  await first;
+  await settle();
+  assert.equal(ui.history.length, 6);
+  assert.ok(ui.container.children.every(child => !child.className.includes('call-')));
+});
+
+test('what nobody has answered on a call has one answer together with what the agent was asked for behind it', async () => {
+  const ui = page();
+  const chat = ui.call();
+  await ui.submit('Good morning.');
+  ui.context.pendingAttachments = [{ mediaType: 'text', file: 'b.txt', fileName: 'b.txt', textContent: 'Many words' }];
+  await ui.submit('Shorten it');
+  const [morning, text] = ui.phone.said.map(([, message]) => message);
+  chat.ask(chat.show('Shorten it', text));
+  await settle();
+  ui.context.activeCall.hangUp();
+  chat.unheard([morning]);
+  await settle();
+  assert.deepEqual(ui.requests.map(request => request.messages.map(message => message.call)), [['said', 'task'], [undefined, 'task']]);
+  complete(ui.streams[1], 'Good morning! It is short.');
+  await settle();
+  assert.deepEqual(ui.shown, ['Good morning.', 'Shorten it', 'Interrupted by new prompt.', 'Good morning! It is short.']);
+});
+
+test('messages keep their numbers when one of a call turns out to be empty', async () => {
+  const ui = page();
+  const chat = ui.call();
+  chat.caption('user').set('Hello', true);
+  const nothing = chat.caption('user');
+  chat.caption('assistant').set('Hello! How can I help?', true);
+  chat.show('Compare the flights');
+  nothing.set('', true);
+  assert.deepEqual(ui.shown, ['Hello', 'Hello! How can I help?', 'Compare the flights']);
+  assert.deepEqual(ui.container.children.map(child => child.dataset.idx), [0, 1, 2]);
+});
+
+test('New Chat takes along what still waits on a call', async () => {
+  const ui = page({ deferAbort: true });
+  const chat = ui.call();
+  chat.ask(chat.show('Compare the flights'));
+  await settle();
+  const turn = chat.working(), typed = { role: 'user', content: 'Are you there?', call: 'said' };
+  ui.context.addCallMessage(typed);
+  const clear = ui.context.clearChat();
+  assert.equal(chat.working(), null);
+  assert.equal(chat.show('Find a hotel'), null);
+  chat.ask(typed);
+  chat.unheard([typed]);
+  chat.told(turn, typed);
+  ui.streams[0].close();
+  await clear;
+  assert.equal((await turn.finished).stopped, true);
+  assert.deepEqual(ui.history, []);
+  assert.equal(ui.requests.length, 1);
+  assert.deepEqual(ui.container.children.map(child => child.className), ['empty-state']);
 });
 
 test('the WebUX controls expose Send and Stop as separate accessible actions', () => {

@@ -1,0 +1,22 @@
+{
+  "call.start": "電話のようにエージェントと話す",
+  "call.title": "音声通話",
+  "call.leave": "電話を切る",
+  "call.connecting": "接続しています…",
+  "call.reconnecting": "接続が切れました。再接続しています…",
+  "call.listening": "いつでも話しかけてください",
+  "call.hearing": "聞いています…",
+  "call.muted": "マイクはオフです",
+  "call.thinking": "考えています…",
+  "call.speaking": "話しています。途中で話しかけてもかまいません",
+  "call.failed": "音声が応答できませんでした。もう一度お話しください。",
+  "call.working": "エージェント：{doing}",
+  "call.mute": "マイクをオフにする",
+  "call.unmute": "マイクをオンにする",
+  "call.spoken": "（音声）",
+  "call.lost": "接続が切れました。",
+  "call.ended": "通話が終了しました：{error}",
+  "call.noMicrophone": "このアプリはページにマイクの使用を許していません。通話するには、このページをブラウザーで開いてください。",
+  "call.task": "エージェント：",
+  "call.pictureFailed": "通話で画像を見せられませんでした：{error}"
+}
