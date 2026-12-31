@@ -24,22 +24,37 @@ export PATH="${DOTNET_ROOT}:${PATH}"
 # The GGML native build stays enabled so the desktop engine matches its exports.
 export TENSORSHARP_MLX_NATIVE_SKIP=true
 
+PROJECT="${REPO_ROOT}/TensorAgent/src/TensorAgent.Maui"
+
+# The build keeps note of the libraries it has signed. An app that was deleted, or moved to
+# /Applications, is put together again with libraries it takes for signed, and macOS kills
+# such an app as it starts: all of them are signed again.
+if ! ls -d "${PROJECT}/bin/${CONFIGURATION}/net11.0-maccatalyst/"*/TensorAgent.app >/dev/null 2>&1; then
+    rm -rf "${PROJECT}/obj/"*"/${CONFIGURATION}/net11.0-maccatalyst/"*/codesign
+fi
+
 echo "==> dotnet $(dotnet --version): building TensorAgent.Maui (${CONFIGURATION}, Mac Catalyst)"
 # TensorSharpAppleTargets=true must be on the command line for the same reason as in
 # build-sim.sh: restore resolves TensorSharp.Models' target frameworks before a
 # ProjectReference's AdditionalProperties apply. Single-node for the same reason too.
-dotnet build "${REPO_ROOT}/TensorAgent/src/TensorAgent.Maui/TensorAgent.Maui.csproj" \
+dotnet build "${PROJECT}/TensorAgent.Maui.csproj" \
     -f net11.0-maccatalyst \
     -c "${CONFIGURATION}" \
     -p:TensorSharpAppleTargets=true \
     -m:1 \
     -nologo
 
-APP="$(ls -d "${REPO_ROOT}/TensorAgent/src/TensorAgent.Maui/bin/${CONFIGURATION}/net11.0-maccatalyst/"*/TensorAgent.app 2>/dev/null | head -1)"
+APP="$(ls -d "${PROJECT}/bin/${CONFIGURATION}/net11.0-maccatalyst/"*/TensorAgent.app 2>/dev/null | head -1)"
 if [[ -z "${APP}" || ! -d "${APP}" ]]; then
     echo "Build finished but no TensorAgent.app is under bin/${CONFIGURATION}/net11.0-maccatalyst/" >&2
     exit 1
 fi
+for LIBRARY in "${APP}/Contents/MonoBundle/"*.dylib; do
+    codesign -v "${LIBRARY}" 2>/dev/null && continue
+    echo "$(basename "${LIBRARY}") has no valid signature: macOS would kill the app as it starts." \
+         "Delete ${PROJECT}/obj and build again." >&2
+    exit 1
+done
 echo "App: ${APP}"
 
 # The other configuration's app shares this one's data but not its code, and nothing else
@@ -87,7 +102,7 @@ changed_input() {
 for OTHER_CONFIGURATION in Debug Release; do
     [[ "${OTHER_CONFIGURATION}" == "${CONFIGURATION}" ]] && continue
     # Never built: ls fails, which must not fail a build that succeeded.
-    OTHER="$(ls -d "${REPO_ROOT}/TensorAgent/src/TensorAgent.Maui/bin/${OTHER_CONFIGURATION}/net11.0-maccatalyst/"*/TensorAgent.app 2>/dev/null | head -1)" || true
+    OTHER="$(ls -d "${PROJECT}/bin/${OTHER_CONFIGURATION}/net11.0-maccatalyst/"*/TensorAgent.app 2>/dev/null | head -1)" || true
     [[ -n "${OTHER}" ]] || continue
     BUILT="${OTHER}/Contents/_CodeSignature/CodeResources"
     [[ -f "${BUILT}" ]] || BUILT="$(ls -t "${OTHER}"/Contents/MonoBundle/*.dll 2>/dev/null | head -1)" || true
