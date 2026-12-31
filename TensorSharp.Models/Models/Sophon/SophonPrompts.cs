@@ -32,10 +32,11 @@ namespace TensorSharp.Models.Sophon
         /// in their place it told what a program had printed that it could not run.</summary>
         public const string AssistantV2 = "You are Sophon, a voice assistant that can hear and speak.";
 
-        /// <summary>Has Sophon-Realtime v2 write down what is said in a clip, in any language: "Write down word for word what the user says. Give only
-        /// that; do not answer." Of 60 Chinese clips it wrote 0.5 % of the characters differently and of 55 English ones 2.7 % of the words, most of them
-        /// numbers in digits. Asked in English it wrote 3.4 % of the English words differently.</summary>
-        public const string WriteDownV2 = "请把用户说的话逐字转写成文字，只输出转写内容，不要回答。";
+        /// <summary>Has Sophon-Realtime v2 write down what is said in a clip, in any language. Of 60 Chinese clips it wrote 0.5 % of the characters
+        /// differently and of 55 English ones 3.0 % of the words, all of them numbers. Asked the same in Chinese it was as accurate, but it put 5 of 24
+        /// English clips that begin with "haha", "ah" or "hey" into Chinese; asked in English, none.</summary>
+        public const string WriteDownV2 = "Write down word for word what the user says, in the language they say it in. Do not translate it and do not " +
+            "answer it. Output only their words.";
 
         /// <summary>The system prompt of a conversation in <paramref name="language"/>. The English one where nobody named a language: under it
         /// the model answers each user in their own. Of 497 questions, spoken in Chinese and in English, cut 0.1 s or 0.5 s after their last

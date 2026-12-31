@@ -166,11 +166,12 @@ A client that shows what the user said asks for it in the session:
 The model then writes down each spoken turn, in `conversation.item.input_audio_transcription.delta` and `.completed`. The
 reply does not wait for this: the text comes after the reply's first sound.
 
-Measured with 115 clips that macOS voices spoke, without noise, on a Mac (`ggml_metal`, Q4_K_M): 0.5% to 0.6% of the
-Chinese characters were wrong and 2.7% of the English words, most of them "twelve" written as "12". A clip took about
-0.7 s. Real microphones, rooms with noise and other languages were not measured. Replies began as soon with transcripts as
-without, after about 0.6 s (median of the [short questions](#speed)). While the text is being written the voice can stand
-still for 0.1 to 0.2 s.
+The words are in the language that was spoken. Measured with 115 clips that macOS voices spoke, without noise, on a Mac
+(`ggml_metal`, Q4_K_M): 0.5% of the Chinese characters were wrong and 3.0% of the English words, all of them numbers. Most
+were digits for words ("10" for "ten"), once the number itself was wrong ("1000" for "ten thousand"). A clip took about
+0.7 s. In 18 clips in eight other languages the errors were not counted, and real microphones and rooms with noise were not
+measured. Replies began as soon with transcripts as without, after about 0.6 s (median of the [short questions](#speed)).
+While the text is being written the voice can stand still for 0.1 to 0.2 s.
 
 ## Voices from recordings
 
@@ -338,8 +339,8 @@ Sources: `Qwen35RuntimeModel.Sophon.cs`; `SophonRealtime*.cs`, `SophonThoughts.c
 
 ## Limits
 
-- **Transcripts** may have numbers as digits, "12" for "twelve". Only clear clips of synthetic voices
-  [were measured](#transcripts).
+- **Transcripts** may have numbers as digits, "12" for "twelve", and a foreign word translated: "你好" for a "Hello" within a
+  Chinese sentence. Only clear clips of synthetic voices [were measured](#transcripts).
 - **Waits for the thought.** A question that takes long to think about makes the reply stand still after its first
   sentence or two ([Speed](#speed)): on a slower device longer, for the thought is written at the speed of the thinker.
 - **Long replies.** A spoken reply stops at the end of the sentence in which it passes 2,500 characters, about three minutes
