@@ -169,8 +169,8 @@ F16). `--prompt-products f16` turns the rounding off: a prompt of 7,300 tokens t
 [Splash](https://github.com/incoai/splash) 1.9.3, a Metal engine with kernels written for this model, is a little faster on
 prompts (2,570 tok/s at 7,300 tokens against 2,486 here) and faster with the same drafter: greedy requests to both servers ran
 at 144 tok/s there and 105 here on code, 117 and 78 on prose, 94 and 83 in Chinese, 148 and 115 on reasoning (means over 16,
-8, 8 and 6 prompts). Its draft runs on the Neural Engine beside the GPU. Without a drafter TensorSharp's step is the shorter
-one (14.3 ms against 17.5 ms).
+8, 8 and 6 prompts). On code a cycle there accepts 3.7 tokens in 25.8 ms, here 3.1 in 29.8 ms: a further row of a verify window
+costs 0.6 to 0.8 ms there and 1.6 to 2.0 ms here.
 
 On the CPU of this Mac the file decodes at 32 tok/s with `ggml_cpu` (prompts at 89 tok/s) and at 1 tok/s with the managed `cpu`
 backend.
