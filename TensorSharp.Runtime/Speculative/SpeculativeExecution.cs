@@ -745,7 +745,8 @@ namespace TensorSharp.Runtime.Speculative
         /// verify returns null NextLogits; the drawn NextToken must be retained.
         /// <paramref name="greedyDrafts"/> says how many of the proposals such a verify
         /// may forward (null: all of them): a row after one the caller must draw from
-        /// logits has none.
+        /// logits has none. <paramref name="draws"/>: the noise of the reply's next draws
+        /// (<see cref="DraftContext.Draws"/>).
         /// The trunk advances to <c>position + AcceptedCount + 1</c>.
         /// </summary>
         public SpeculativeStepOutcome DecodeStep(
@@ -757,7 +758,8 @@ namespace TensorSharp.Runtime.Speculative
             Action<int>? onDraftAccepted = null,
             IReadOnlyList<int>? history = null,
             Func<int, int>? drawGreedy = null,
-            GreedyDraftLimit? greedyDrafts = null)
+            GreedyDraftLimit? greedyDrafts = null,
+            NextDraws draws = default)
         {
             ArgumentNullException.ThrowIfNull(drawNext);
 
@@ -801,6 +803,7 @@ namespace TensorSharp.Runtime.Speculative
                         CarryHidden = _pendingH,
                         History = history,
                         AdjustLogits = adjustDraftLogits,
+                        Draws = draws,
                     },
                     _draftTokens);
                 if (_draftTokens.Count > kMax)
@@ -1028,10 +1031,11 @@ namespace TensorSharp.Runtime.Speculative
         /// the sequence alone asks it first (<see cref="BeginSoloBatchStep"/>).
         /// <paramref name="treeWindow"/>: the widest window whose proposals may branch (0: chains). Under <see cref="Yield"/> a
         /// block drafter that hands over its lattice then proposes a <see cref="Tree"/> of up to that many rows, no deeper than
-        /// <paramref name="kMax"/>.
+        /// <paramref name="kMax"/>. <paramref name="draws"/>: the noise of the reply's next draws (<see cref="DraftContext.Draws"/>).
         /// </summary>
         public int ProposeForBatch(int lastToken, int position, int kMax, List<int> draftsOut,
-            Action<float[], IReadOnlyList<int>>? adjustDraftLogits = null, int lanes = 1, Func<int, int>? windowOf = null, int treeWindow = 0)
+            Action<float[], IReadOnlyList<int>>? adjustDraftLogits = null, int lanes = 1, Func<int, int>? windowOf = null, int treeWindow = 0,
+            NextDraws draws = default)
         {
             ArgumentNullException.ThrowIfNull(draftsOut);
             draftsOut.Clear();
@@ -1048,7 +1052,7 @@ namespace TensorSharp.Runtime.Speculative
                 int depth = PlanTreeTokens(kMax, lanes);
                 DraftLattice? lattice = branching.ProposeLattice(new DraftContext
                 {
-                    LastToken = lastToken, Position = position, MaxTokens = depth, CarryHidden = _pendingH,
+                    LastToken = lastToken, Position = position, MaxTokens = depth, CarryHidden = _pendingH, Draws = draws,
                 });
                 if (lattice != null)
                 {
@@ -1067,6 +1071,7 @@ namespace TensorSharp.Runtime.Speculative
                 MaxTokens = kMax,
                 CarryHidden = _pendingH,
                 AdjustLogits = adjustDraftLogits,
+                Draws = draws,
             };
             // Under the yield policy every proposal comes back with its confidence, and the caller verifies as many as
             // their expected yield pays for (ChooseWindow); else the speculator's own gate has kept its drafts.
@@ -1180,12 +1185,22 @@ namespace TensorSharp.Runtime.Speculative
         }
 
         /// <summary>This sequence's <paramref name="lattice"/> of a pass over several sequences
-        /// (<see cref="IBatchedSpeculativeTarget.TryDraftBatchLattices"/>) as its proposals: a <see cref="Tree"/> of up to
-        /// <paramref name="treeWindow"/> rows, no deeper than <paramref name="maxTokens"/>.</summary>
-        public int AcceptBatchLattice(DraftLattice lattice, int maxTokens, int treeWindow, List<int> draftsOut, long draftTicks)
+        /// (<see cref="IBatchedSpeculativeTarget.TryDraftBatchLattices"/>) as its proposals, under the noise of its next
+        /// <paramref name="draws"/>: a <see cref="Tree"/> of up to <paramref name="treeWindow"/> rows, no deeper than
+        /// <paramref name="maxTokens"/>, or the lattice's chain where proposals do not branch (0).</summary>
+        public int AcceptBatchLattice(DraftLattice lattice, int maxTokens, int treeWindow, List<int> draftsOut, long draftTicks,
+            NextDraws draws = default)
         {
             ArgumentNullException.ThrowIfNull(lattice);
             ArgumentNullException.ThrowIfNull(draftsOut);
+            lattice = lattice.Under(draws);
+            if (treeWindow <= 1 || _yield == null)
+            {
+                var tokens = new int[lattice.Positions];
+                var confidence = new float[lattice.Positions];
+                lattice.Chain(tokens, confidence);
+                return AcceptBatchDraft(tokens, confidence, maxTokens, draftsOut, draftTicks);
+            }
             Stats.DraftTicks += draftTicks;
             _stepDraftTokens = Math.Max(1, Math.Min(lattice.Positions, MaxDraftTokens));
             _batchStepDrafted = true;

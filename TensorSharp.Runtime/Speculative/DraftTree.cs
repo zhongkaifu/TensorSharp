@@ -19,6 +19,9 @@ namespace TensorSharp.Runtime.Speculative
         private readonly int[] _candidates;
         private readonly float[] _unary;
         private readonly float[]? _first, _transitions;
+        // Under the noise of a reply's draws (Under): each candidate's, [positions x width], and what a score counts for.
+        private readonly float[]? _noise;
+        private readonly float _scoreWeight;
 
         /// <param name="positions">The block's positions; position 0 follows the anchor.</param>
         /// <param name="width">Candidates a position.</param>
@@ -37,6 +40,10 @@ namespace TensorSharp.Runtime.Speculative
             (Positions, Width) = (positions, width);
             (_candidates, _unary, _first, _transitions) = (candidates, unary, first, transitions);
         }
+
+        private DraftLattice(DraftLattice of, float[] noise, float scoreWeight)
+            : this(of.Positions, of.Width, of._candidates, of._unary, of._first, of._transitions)
+            => (_noise, _scoreWeight) = (noise, scoreWeight);
 
         /// <summary>The block's positions.</summary>
         public int Positions { get; }
@@ -60,6 +67,7 @@ namespace TensorSharp.Runtime.Speculative
             for (int c = 0; c < k; c++)
             {
                 float score = own[c] + (after.IsEmpty ? 0f : after[c]);
+                if (_noise != null) score = score * _scoreWeight + _noise[position * k + c];
                 into[c] = score;
                 if (score > top) top = score;
             }
@@ -70,6 +78,28 @@ namespace TensorSharp.Runtime.Speculative
                 sum += into[c];
             }
             for (int c = 0; c < k; c++) into[c] = (float)(into[c] / sum);
+        }
+
+        // What a score at the draws' temperature and the noise of its token count for (Under), from the draws of 24 replies of Mistral 5,
+        // Muse-Glimmer 1.5 and Qwen4 with their DFlash2 drafters: the likeliest pairs were 1.08 and 0.37, 0.70 and 0.44, 0.69 and 0.31.
+        private const float ScoreWeight = 0.85f, NoiseWeight = 0.4f;
+
+        /// <summary>
+        /// The lattice under the reply's next <paramref name="draws"/>. A draw takes the token whose log weight plus noise is the largest
+        /// (<see cref="DrawNoise"/>), so a drafter with the target's own distribution would know the token that will be drawn, and one that
+        /// is near it guesses better with the noise than without: a candidate's chance is the softmax of its score at the draws' temperature
+        /// and of its noise, by <paramref name="scoreWeight"/> and <paramref name="noiseWeight"/>. Itself where the draws are greedy.
+        /// </summary>
+        public DraftLattice Under(in NextDraws draws, float scoreWeight = ScoreWeight, float noiseWeight = NoiseWeight)
+        {
+            if (!draws.AreSampled) return this;
+            var noise = new float[Positions * Width];
+            for (int e = 0; e < Positions; e++)
+            {
+                DrawNoise draw = draws.After(e);
+                for (int i = e * Width; i < (e + 1) * Width; i++) noise[i] = noiseWeight * (float)draw.Of(_candidates[i]);
+            }
+            return new DraftLattice(this, noise, scoreWeight / draws.Temperature);
         }
 
         /// <summary>The first largest of <paramref name="chances"/>, as the drafter's own walk picks.</summary>

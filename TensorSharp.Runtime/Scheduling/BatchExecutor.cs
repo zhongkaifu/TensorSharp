@@ -3698,7 +3698,8 @@ namespace TensorSharp.Runtime.Scheduling
                         throw new InvalidOperationException("Thinking end token is outside the model vocabulary.");
                     return forced;
                 } : null,
-                greedyDrafts: penaltySampler.GreedyTokens);
+                greedyDrafts: penaltySampler.GreedyTokens,
+                draws: DrawsOf(seq));
             swDecode.Stop();
             accepted = acceptedTokens;
             elapsedTicks = swDecode.ElapsedTicks;
@@ -4385,7 +4386,11 @@ namespace TensorSharp.Runtime.Scheduling
                         blockConf[j] = new float[width];
                     }
                     long tDraft0 = Timestamp();
-                    var lattices = treeWindow > 1 ? new DraftLattice[m] : null;
+                    // A reply that samples proposes under the noise of its draws, which takes the lattice; for a greedy one its chain is the
+                    // one that the drafter's own walk makes.
+                    var draws = new NextDraws[m];
+                    for (int j = 0; j < m; j++) draws[j] = DrawsOf(decodeWork[lanes[j]].Sequence);
+                    var lattices = treeWindow > 1 || Array.Exists(draws, d => d.AreSampled) ? new DraftLattice[m] : null;
                     bool latticed = lattices != null
                         && batched.TryDraftBatchLattices(laneIds, laneAnchors, carries.ToArray(), lanePositions, width, lattices);
                     draftedTogether = latticed || batched.TryDraftBatch(laneIds, laneAnchors, carries.ToArray(), lanePositions,
@@ -4393,7 +4398,7 @@ namespace TensorSharp.Runtime.Scheduling
                     long share = (Timestamp() - tDraft0) / m;
                     if (latticed)
                         for (int j = 0; j < m; j++)
-                            ctxs[lanes[j]].Exec.AcceptBatchLattice(lattices![j], caps[j], treeWindow, drafts[lanes[j]], share);
+                            ctxs[lanes[j]].Exec.AcceptBatchLattice(lattices![j], caps[j], treeWindow, drafts[lanes[j]], share, draws[j]);
                     else if (draftedTogether)
                         for (int j = 0; j < m; j++)
                             ctxs[lanes[j]].Exec.AcceptBatchDraft(blockTokens[j], blockConf[j], caps[j], drafts[lanes[j]], share);
@@ -4418,7 +4423,8 @@ namespace TensorSharp.Runtime.Scheduling
                         continue;
                     batched.BindDraftState(requestIds[i]);
                     NoteDraftText(i);
-                    ctxs[i].Exec.ProposeForBatch(anchors[i], positions[i], kMaxes[i], drafts[i], null, n, WindowFor, treeWindow);
+                    ctxs[i].Exec.ProposeForBatch(anchors[i], positions[i], kMaxes[i], drafts[i], null, n, WindowFor, treeWindow,
+                        DrawsOf(decodeWork[i].Sequence));
                 }
             }
             // Under the yield policy the proposals came back ungated with their confidences: the step verifies the window
@@ -4901,6 +4907,14 @@ namespace TensorSharp.Runtime.Scheduling
 
         /// <summary>TS_SPEC_TREE=0: a block drafter's proposals are its chain alone, never a tree (measuring, bisecting).</summary>
         private static readonly bool s_specTree = Environment.GetEnvironmentVariable("TS_SPEC_TREE") != "0";
+
+        /// <summary>TS_SPEC_NOISE=0: a block drafter proposes its likeliest tokens to a reply that samples as well, whatever noise the reply's
+        /// draws read (measuring, bisecting: the texts are the same).</summary>
+        private static readonly bool s_specNoise = Environment.GetEnvironmentVariable("TS_SPEC_NOISE") != "0";
+
+        /// <summary>The noise of the reply's next draws, for its drafter to propose under (<see cref="DraftContext.Draws"/>).</summary>
+        private NextDraws DrawsOf(SequenceState seq)
+            => s_specNoise && !Speculation.DrawNoiseDisabledForTests ? seq.GetOrCreateSampler().NextDraws : default;
 
         private static readonly bool s_batchedSpecLog =
             Environment.GetEnvironmentVariable("TS_BATCHED_SPEC_LOG") == "1";

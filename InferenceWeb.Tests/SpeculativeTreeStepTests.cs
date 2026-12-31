@@ -350,6 +350,31 @@ public partial class SpeculativeExecutionTests
             Assert.All(r.Paths.Select((path, i) => (path, i)).Where(p => p.path != null), p => Assert.Equal(r.Kept[p.i] - 1, p.path.Length)));
     }
 
+    /// <summary>
+    /// A drafter that reads the noise of a reply's draws has more of its proposals taken than one that proposes its likeliest tokens, by
+    /// chains and by trees, one reply alone and several together; the replies are the same (RunTreeSteps checks each against plain
+    /// decoding's).
+    /// </summary>
+    [Theory]
+    [InlineData(1, true, false)]
+    [InlineData(1, false, false)]
+    [InlineData(2, true, true)]
+    [InlineData(2, false, true)]
+    [InlineData(4, true, false)]
+    public void ProposalsUnderTheDrawsNoiseAreTakenMoreOften(int lanes, bool trees, bool together)
+    {
+        TreeRun Run(bool noise) => RunTreeSteps(new SpeculationOptions
+        {
+            Enabled = true, SpeculatorName = SpeculatorRegistry.Block, LookupDisabledForTests = true, TreesDisabledForTests = !trees,
+            DrawNoiseDisabledForTests = !noise,
+        }, Sampled, 200, lanes, m => m.DraftsTogether = together);
+        TreeRun under = Run(true), likeliest = Run(false);
+        double TokensAStep(TreeRun run) => (double)run.Tokens / run.Records.Count / lanes;
+        double Rate(TreeRun run) => (double)run.Tokens / run.Ticks;
+        Assert.True(TokensAStep(under) > 1.04 * TokensAStep(likeliest), $"{TokensAStep(under):F2} tokens a step, {TokensAStep(likeliest):F2} without the noise");
+        Assert.True(Rate(under) > 1.04 * Rate(likeliest), $"{Rate(under) / Rate(likeliest):F3} of the speed without the noise");
+    }
+
     /// <summary>A stop token ends a reply on a branch as on a chain, and what follows it is not drawn.</summary>
     [Theory]
     [InlineData(false)]

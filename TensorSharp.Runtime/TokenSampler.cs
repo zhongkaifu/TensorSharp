@@ -22,7 +22,9 @@ namespace TensorSharp.Runtime
     public sealed class TokenSampler
     {
         private readonly SamplingConfig _config;
-        private readonly Random _rng;
+        // The reply's random numbers: a seed, and how many draws it has made (DrawNoise).
+        private readonly ulong _seed;
+        private long _draws;
         private float[]? _scoreBuffer;
         private int[]? _indexBuffer;
         // Reused top-k heap. Sized k (typically 20-40), so this is only about
@@ -51,7 +53,7 @@ namespace TensorSharp.Runtime
         public TokenSampler(SamplingConfig config)
         {
             _config = config ?? SamplingConfig.Default;
-            _rng = config?.Seed >= 0 ? new Random(config.Seed) : new Random();
+            _seed = DrawNoise.Mix(config?.Seed >= 0 ? (ulong)config.Seed : unchecked((ulong)Random.Shared.NextInt64(long.MinValue, long.MaxValue)));
             // A sampled draw reads every mask: build each one while the forward runs (GrammarConstraint.PrefetchMasks).
             // A greedy draw usually needs none (Draw), nor does one that is made first and checked.
             if (_config.Grammar is { ChecksDraws: false } && _config.Temperature > 0f)
@@ -120,9 +122,14 @@ namespace TensorSharp.Runtime
         internal int SampleRow(Span<float> logits, IList<int>? generatedTokenIds)
             => CloseInsteadOfStop(generatedTokenIds, Draw(logits, generatedTokenIds));
 
+        /// <summary>The noise and the temperature of the draws after those made so far, for a drafter to propose under; none where the
+        /// request's draws are greedy.</summary>
+        internal NextDraws NextDraws => _config.Temperature > 0f ? new NextDraws(_seed, _draws, _config.Temperature) : default;
+
         private int Draw(Span<float> logits, IList<int>? generatedTokenIds)
         {
             int vocabSize = logits.Length;
+            _draws++;   // (every token of the reply is one draw, a forced one too: the noise belongs to its place)
 
             if (TryGetForcedThinkingToken(generatedTokenIds, out int thinkingEnd))
             {
@@ -662,9 +669,9 @@ namespace TensorSharp.Runtime
             return null;
         }
 
-        /// <summary>A draw from the whole row at the temperature, nothing cut off: the row is read from its best token down, as
-        /// far as the draw falls. Where the row holds values that are not numbers, or the temperature leaves it without any, that
-        /// is the best token.</summary>
+        /// <summary>A draw from the whole row at the temperature, nothing cut off (<see cref="Winner"/>); one that falls behind the best
+        /// tokens reads the row down to its place. Where the row holds values that are not numbers, or the temperature leaves it without
+        /// any, that is the best token.</summary>
         private int DrawFromWholeRow(float[] scores)
         {
             int first = FirstLargest(scores);
@@ -673,7 +680,12 @@ namespace TensorSharp.Runtime
             float max = scores[first];
             double sum = SumOfExp(scores, max);
             if (!(sum > 0d)) return first;
-            return AtShare(scores, max, _rng.NextDouble() * sum);
+            int[] best = Best(scores, Math.Min(FirstBest, scores.Length));
+            double own = 0d;
+            foreach (int id in best) own += Math.Exp(scores[id] - max);
+            double rest = best.Length < scores.Length ? Math.Max(0d, sum - own) : 0d;
+            int won = Winner(scores, best, max, rest);
+            return won >= 0 ? won : AtShare(scores, max, own + new DrawNoise(_seed, _draws - 1).PlaceInTheRest * rest);
         }
 
         /// <summary>The first token, the largest score first, up to which exp(score - <paramref name="max"/>) sums to
@@ -969,25 +981,41 @@ namespace TensorSharp.Runtime
             if (candidates.Length == 1)
                 return candidates[0];
 
-            // Softmax only the final candidate set. With Qwen3.5's top_k=20
-            // this replaces a 248K-element exp loop with at most twenty.
             float max = scores[candidates[0]];
-            double sum = 0d;
-            for (int i = 0; i < candidates.Length; i++)
-                sum += Math.Exp(scores[candidates[i]] - max);
+            double rest = 0d;
+            for (int i = FirstBest; i < candidates.Length; i++)
+                rest += Math.Exp(scores[candidates[i]] - max);
+            int won = Winner(scores, candidates.AsSpan(0, Math.Min(FirstBest, candidates.Length)), max, rest);
+            if (won >= 0) return won;
 
-            if (!(sum > 0d))
-                return candidates[0];
-
-            double r = _rng.NextDouble() * sum;
-            double cumulative = 0d;
-            for (int i = 0; i < candidates.Length; i++)
+            double share = new DrawNoise(_seed, _draws - 1).PlaceInTheRest * rest;
+            int at = candidates[0];
+            for (int i = FirstBest; i < candidates.Length && share >= 0d; i++)
             {
-                cumulative += Math.Exp(scores[candidates[i]] - max);
-                if (r <= cumulative)
-                    return candidates[i];
+                double part = Math.Exp(scores[candidates[i]] - max);
+                if (part > 0d) at = candidates[i];   // (the share may round past them all: never to a token that a mask took out)
+                share -= part;
             }
-            return candidates[candidates.Length - 1];
+            return at;
+        }
+
+        /// <summary>
+        /// The draw: of <paramref name="best"/>, the best tokens in order, and of all others together, which weigh
+        /// <paramref name="rest"/> times what the best one does, the one whose log weight plus noise is the largest
+        /// (<see cref="DrawNoise"/>). -1 for the others. A mask's -inf is never drawn, and where nothing compares (scores that are not
+        /// numbers) it is the best token.
+        /// </summary>
+        private int Winner(float[] scores, ReadOnlySpan<int> best, float max, double rest)
+        {
+            var noise = new DrawNoise(_seed, _draws - 1);
+            double largest = rest > 0d ? Math.Log(rest) + noise.OfTheRest : double.NegativeInfinity;
+            int won = rest > 0d ? -1 : best[0];
+            foreach (int id in best)
+            {
+                double value = (double)scores[id] - max + noise.Of(id);
+                if (value > largest) (largest, won) = (value, id);
+            }
+            return won;
         }
 
         /// <summary>

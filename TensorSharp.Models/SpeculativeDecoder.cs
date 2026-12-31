@@ -424,7 +424,8 @@ namespace TensorSharp.Models
                         {
                             history?.Add(d);
                             _acceptedScratch.Add(d);
-                        });
+                        },
+                        draws: sampler?.NextDraws ?? default);
 
                     if (!outcome.UsedSpeculation)
                     {
