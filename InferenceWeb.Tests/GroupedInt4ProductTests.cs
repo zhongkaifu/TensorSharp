@@ -248,7 +248,9 @@ public sealed class GroupedInt4ProductTests(ITestOutputHelper output)
         foreach (int rows in new[] { 1, 2, 5, 8, 16, 17, 28, 32, 33, 64, 65, 100, 128, 129, 512, 700 })
         {
             (float[] X, float[] Y) tokens = (Tokens(100 + rows, K, rows), Tokens(200 + rows, Wide, rows));
+            long tiles = backend == GgmlBackendType.Metal ? GgmlMetalStepKernels.GroupedInt4Tiles : 0;
             float[][] got = Run(backend, w, rows, true, tokens)[0];
+            if (backend == GgmlBackendType.Metal) Assert.Equal(rows > 64, GgmlMetalStepKernels.GroupedInt4Tiles > tiles);
             double worst = WorstError(w, tokens, rows, got);
             output.WriteLine($"{backend}, {rows} tokens: largest error {worst:E2} of the sums' magnitude");
             Assert.True(worst < 1e-6, $"{rows} tokens: {worst:E2}");

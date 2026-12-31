@@ -9657,6 +9657,7 @@ TSG_EXPORT std::int64_t TSGgml_MetalStepNodes(int which)
     if (which == 4) return tsg::metal_int8_experts_count();
     if (which == 5) return tsg::metal_few_routes_nodes();
     if (which == 9) return tsg::metal_int8_matrices();
+    if (which == 10) return tsg::metal_w4a8_tiled();
     if (which >= 6) return tsg::metal_nodes_count(which - 6);
     if (which != 0) return tsg::metal_step_nodes(true);
     return tsg::metal_step_nodes() + tsg::metal_gdn_step_nodes() + tsg::metal_delta_product_nodes() + tsg::metal_wide_nodes() + tsg::metal_draft_nodes()
