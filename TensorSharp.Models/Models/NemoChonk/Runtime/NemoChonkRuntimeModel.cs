@@ -238,14 +238,11 @@ namespace TensorSharp.Models
         /// then route and select as the decode rows at their positions do.</summary>
         protected override bool ExactFloatRowProducts(string weight) => _backend is BackendType.GgmlCuda or BackendType.Cuda;
 
-        protected override bool RoundsPromptRows => !PromptRoundingDisabledForTests;
+        protected override bool RoundsPromptRows => true;
 
         /// <summary>A recurrent layer takes six products of its row, an attention layer five, and a mixture layer's router and the experts' input two of
         /// another: on ggml_cuda a node each.</summary>
         protected override bool GroupsRowProducts => true;
-
-        /// <summary>Tests: prompts run every product as it is stored.</summary>
-        internal bool PromptRoundingDisabledForTests { get; set; }
 
         // ---------------------------------------------------------------- weights
 

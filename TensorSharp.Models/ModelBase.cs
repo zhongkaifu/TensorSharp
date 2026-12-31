@@ -270,6 +270,25 @@ namespace TensorSharp.Models
             Console.WriteLine($"{Nvfp4PromptActivationsConfig.OptionName} q8: {effect}.");
         }
 
+        /// <summary>Whether this family's prompts follow <c>--prompt-products</c> (<see cref="PromptProductsConfig"/>): the shared decoder runtime's
+        /// graphs do.</summary>
+        protected virtual bool AppliesPromptProducts => false;
+
+        /// <summary>One line at load when <c>--prompt-products</c> is given: where it takes effect for this model.</summary>
+        private void ReportPromptProducts(BackendType backend)
+        {
+            if (PromptProductsConfig.Current is not { } chosen) return;
+            string effect = backend switch
+            {
+                BackendType.GgmlMetal when !AppliesPromptProducts => "no effect: this family's prompts do not run on the shared decoder runtime",
+                BackendType.GgmlMetal when chosen == PromptProducts.Int8 => "prompts round the rows of their quantized products to 8 bits on an M5-class GPU; elsewhere they run as stored",
+                BackendType.GgmlMetal => "prompts keep the rows of their quantized products in floating point",
+                BackendType.GgmlCuda or BackendType.GgmlCpu => "no effect: this backend rounds the rows of quantized products to 8 bits by itself",
+                _ => "no effect on this backend",
+            };
+            Console.WriteLine($"{PromptProductsConfig.Flag} {PromptProductsConfig.Name(chosen)}: {effect}.");
+        }
+
         /// <summary>
         /// Pick a model-aligned default KV-cache dtype based on the dominant
         /// weight quantization tier seen in <paramref name="quantWeights"/>
@@ -545,6 +564,7 @@ namespace TensorSharp.Models
                 for (int r = 1; r < cudaGroup.Degree; r++)
                     ApplyNvfp4PromptActivations(cudaGroup.GetAllocator(r));
             ReportNvfp4PromptActivations(backend);
+            ReportPromptProducts(backend);
 
             // Tell the kernels about the whole cluster, not just this process.
             // Expert parallelism is sharded by the GLOBAL degree, so a kernel

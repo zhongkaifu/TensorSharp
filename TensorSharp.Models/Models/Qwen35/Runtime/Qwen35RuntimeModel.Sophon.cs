@@ -39,10 +39,7 @@ namespace TensorSharp.Models
         /// after exact ones, over 3,072 tokens each: perplexity 8.988 and 8.985 in English and 9.907 and 9.910 in Chinese after 383 tokens, 8.237 and
         /// 8.230 after 767; the likeliest token is the same at 99.5 % and more. The family's other models were not measured.
         /// </summary>
-        protected override bool RoundsPromptRows => !PromptRoundingDisabledForTests && IsDuplexJev;
-
-        /// <summary>Tests: prompts run every product as it is stored.</summary>
-        internal bool PromptRoundingDisabledForTests { get; set; }
+        protected override bool RoundsPromptRows => IsDuplexJev;
 
         private bool IsDuplexJev => _isDuplexJev ??= _gguf.GetStringArray("general.tags")?.Contains("duplexjev", StringComparer.OrdinalIgnoreCase) == true;
         private bool? _isDuplexJev;

@@ -110,6 +110,9 @@ namespace TensorSharp.GGML
         /// <summary>The products of <see cref="PromptInt8"/> among them.</summary>
         public static long Int8Products => GgmlNative.TSGgml_MetalStepNodes(3);
 
+        /// <summary>The matrices that chunks of many rows unpacked for those products, once for all of a chunk's, since the process started.</summary>
+        public static long Int8Matrices => GgmlNative.TSGgml_MetalStepNodes(9);
+
         /// <summary>The layers of routed experts that <see cref="PromptInt8"/> computed since the process started (among
         /// <see cref="GgmlMetalPromptExperts.Layers"/>, not among <see cref="Nodes"/>).</summary>
         public static long Int8ExpertLayers => GgmlNative.TSGgml_MetalStepNodes(4);

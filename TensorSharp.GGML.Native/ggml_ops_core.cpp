@@ -3547,7 +3547,11 @@ namespace tsg
                     key += ":" + std::to_string(node->src[0]->ne[0]) + "x" + std::to_string(node->src[0]->ne[1]);
             }
             if (by_type && node->op == GGML_OP_CUSTOM && node->name[0] != '\0')
+            {
                 key = node->name;
+                if (by_type == 2 && node->src[0] != nullptr && ggml_is_quantized(node->src[0]->type))
+                    key += std::string(":") + ggml_type_name(node->src[0]->type) + ":" + std::to_string(node->src[0]->ne[0]) + "x" + std::to_string(node->src[0]->ne[1]);
+            }
             if (outside[static_cast<std::size_t>(i)])
                 key += ":offload";
             NodeProfileBucket& b = s.buckets[key];

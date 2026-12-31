@@ -551,6 +551,7 @@ TestMatrix 配置中 sweep。
 | `TENSORSHARP_CUDA_NVML` | 直连 `cuda` 后端 | `0` 不加载 NVML：容量检查只读取 cuMemGetInfo（设置了 `TENSORSHARP_CUDA_DEVICE_BUDGET_MB` 时再受其约束） | 未设置（存在 NVML 时使用） | 未注册 | 否 |
 | `TS_CUDA_PROFILE` | 直连 `cuda` 后端 | 退出时打印 CPU 回退算子与主机↔设备同步计数（`1`），含调用点归因（`2`） | 关闭 | 未注册 | 否 |
 | 无：仅 `--nvfp4-prompt-activations fp4\|q8` | CC 12.x GPU 上的 NVFP4 模型：`--backend cuda`（每个模型族）与 `ggml_cuda`（共享解码运行时上的模型族，也包括其 MXFP4 矩阵乘），CLI 与服务器 | prompt 行 NVFP4 矩阵乘（在 `ggml_cuda` 上也包括 MXFP4 矩阵乘）的激活：`fp4` 在 FP4 Tensor Core 上以 W4A4 运行，`q8` 以 8 位激活按 W4A8 运行（与 decode 行相同）。每个模型在加载时读取；其他情况下 `q8` 会记录它不起作用。若设置了 ggml 自己的 `GGML_CUDA_MMQ_PREC`（`q4` / `q8`），它会在 `ggml_cuda` 上对整个进程覆盖这一选择 | `fp4` | 未注册 | 否 |
+| 无：仅 `--prompt-products f16\|int8` | 在 `ggml_metal` 上使用 M5 级 GPU 时，共享解码运行时上的模型族，CLI 与服务器 | prompt 分块量化乘积的行：`int8` 把它们舍入为 8 位，每 32 个输入一个缩放系数；`f16` 保持浮点。每个模型在加载时读取；其他情况下会记录它不起作用 | 由模型族决定：Mistral 5、Qwen 4 与 Sophon-Realtime v2 的 thinker 为 `int8`，其他为 `f16` | 未注册 | 否 |
 
 ## 矩阵外的知识库配置
 

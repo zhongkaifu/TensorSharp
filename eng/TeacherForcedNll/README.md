@@ -23,6 +23,8 @@ hashes), `targets.i32`, `nll.f64`, `topk_ids.i32`, `topk_lp.f32` (one row per sc
   tokens, each following any row before it: the text's rows lie among them as in a verify whose drafts branch, are scored, and
   move to their places at the commit. `--tree 0` runs the same steps without branches, the run to compare with. A chunk's last
   tokens that fill no window are not scored.
+- `--prompt-products f16|int8`: the CLI's flag of that name for the prompt forward on `ggml_metal`; without it the family's own
+  default. With `--window 8` behind it the rounding of a prompt is all that differs between two runs.
 - `--append`: continue an earlier run in the same directory up to `--chunks` in total; the chunks already scored must cover
   the same tokens (per-chunk SHA-256).
 - `--cases FILE`: teacher-force recorded continuations after their prompts (`[{"name", "prompt", "continuation"}]`, raw text

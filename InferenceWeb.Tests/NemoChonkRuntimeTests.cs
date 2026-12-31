@@ -181,6 +181,28 @@ public sealed class NemoChonkRuntimeTests : IDisposable
         Served("steps of several sequences");
     }
 
+    /// <summary><c>--prompt-products</c>: a prompt rounds the rows of its K-quant products to 8 bits by the family's own choice and where int8 is asked
+    /// for, not with f16; a decode step never does.</summary>
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.PromptExperts)]
+    [InlineData(null, true)]
+    [InlineData(PromptProducts.Int8, true)]
+    [InlineData(PromptProducts.F16, false)]
+    public void PromptsRoundTheirRowsUnlessToldNotTo(PromptProducts? chosen, bool rounds)
+    {
+        using IDisposable flow = chosen is { } products ? PromptProductsConfig.ForCurrentFlowInTests(products) : null;
+        string path = new NemoChonkSyntheticModelBuilder
+        {
+            Vocab = 128, Hidden = 256, HeadDim = 64, IndexerTopK = 64, ProductHeads = 4, DenseFf = 512, Latent = 512, ExpertFf = 512,
+            WeightType = SyntheticGguf.GgmlType.Q4_K,
+        }.Write(Path.Combine(_dir, "rounded.gguf"));
+        using NemoChonkRuntimeModel model = Create(path, BackendType.GgmlMetal);
+        long before = GgmlMetalStepKernels.Int8Products;
+        _ = model.ForwardRefill(Enumerable.Range(1, 40).ToArray());
+        long prompt = GgmlMetalStepKernels.Int8Products - before;
+        _ = model.Forward(new[] { 5 });
+        Assert.Equal((rounds, 0), (prompt > 0, GgmlMetalStepKernels.Int8Products - before - prompt));
+    }
+
     /// <summary>The same on ggml_cuda: experts as wide as tsg_routed_experts.h's kernels take, and a step's one or two rows by several matrices together
     /// (tsg_grouped_products.h). Every product rounds its rows to 8 bits there, ggml's as TensorSharp's, and what these random checkpoints make of a last bit
     /// that goes over such a step is a tenth of the logits: the streams are compared with row-invariant steps on (their logits:

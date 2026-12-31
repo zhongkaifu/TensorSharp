@@ -500,7 +500,7 @@ namespace
         // The program's dense products of many rows may round them to INT8, a scale for 32 inputs (GraphProgram.PromptInt8Activations): on ggml_metal
         // they are nodes (int8_product), which share a tensor's rounded rows. Set before the first node.
         bool prompt_int8 = false;
-        std::unordered_map<const ggml_tensor*, ggml_tensor*> int8_rows;
+        std::unordered_map<const ggml_tensor*, ggml_tensor*> int8_rows, int8_planes;   // by the rows, by the matrix
         // A few-row product's bounded squares (ggml's rows of them, by which they are found) from that product's own kernel (few_rows_squared).
         std::unordered_map<const ggml_tensor*, ggml_tensor*> squared_rows;
         // F32 rows as TSG_GRAPH_HALF_ROWS nodes, by the rows: one for every product that takes them (dense_rows).
@@ -1750,6 +1750,7 @@ namespace
 
 #if defined(TSG_GGML_USE_METAL)
     ggml_tensor* half_rows_beside(TsgGraph* g, const ggml_tensor* x);
+    ggml_tensor* half_rows_of(TsgGraph* g, ggml_tensor* x);
     float hc_normed_most(TsgGraph* g, const ggml_tensor* gamma, std::int64_t hidden);
     float hc_mix_unit(float most);
 #endif
@@ -1947,19 +1948,23 @@ namespace
         ggml_tensor* routed = output->view_src;
         if (routed == nullptr || owned_kind(routed) != TSG_GRAPH_PROMPT_EXPERTS || output->view_offs != 0) return false;
         const tsg_dsv4_fused_desc d = *owned_desc(routed);
-        // The matrix and the half rows of a wide dense product with nothing behind it (dense_rows).
+        // The matrix and the rows of a wide dense product with nothing behind it (dense_rows): halves, or INT8 where the program asks for it, which its products
+        // give up here: in the node's passes, beside the routed experts', they take no longer.
         const auto product_of = [&](const ggml_tensor* t) {
-            const bool wide = owned_kind(t) == TSG_GRAPH_DENSE_ROWS && t->src[1]->type == GGML_TYPE_F16 && owned_desc(t)->i1 == 0 && owned_desc(t)->i2 == 0;
+            const bool wide = owned_kind(t) == TSG_GRAPH_DENSE_ROWS ? t->src[1]->type == GGML_TYPE_F16 && owned_desc(t)->i1 == 0 && owned_desc(t)->i2 == 0
+                                                                    : owned_kind(t) == TSG_METAL_INT8_DENSE && t->type == GGML_TYPE_F32;
             return wide ? std::make_pair(t->src[0], t->src[1]) : std::make_pair<ggml_tensor*, ggml_tensor*>(nullptr, nullptr);
         };
-        const auto [down, halves] = product_of(shared);
-        if (d.i1 != 0 || down == nullptr || owned_kind(halves) != TSG_GRAPH_HALF_ROWS || owned_desc(halves)->i0 != 0) return false;
-        const ggml_tensor* act = halves->src[0];
+        const auto [down, squeezed] = product_of(shared);
+        if (d.i1 != 0 || down == nullptr || !(owned_kind(squeezed) == TSG_METAL_INT8_ROWS || (owned_kind(squeezed) == TSG_GRAPH_HALF_ROWS && owned_desc(squeezed)->i0 == 0))) return false;
+        const ggml_tensor* act = squeezed->src[0];
         if (act->op != GGML_OP_GLU || ggml_get_glu_op(act) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(act, 1) != 0 || act->src[1] == nullptr) return false;
-        const auto [gate, rows] = product_of(act->src[0]);
+        const auto [gate, taken] = product_of(act->src[0]);
         const auto [up, same] = product_of(act->src[1]);
-        const auto known = g->half_rows.find(x);
-        if (gate == nullptr || up == nullptr || rows != same || known == g->half_rows.end() || known->second != rows) return false;
+        if (gate == nullptr || up == nullptr || taken != same) return false;
+        const auto made_of_x = [&](const auto& made) { const auto known = made.find(x); return known != made.end() && known->second == taken; };
+        if (!made_of_x(g->half_rows) && !made_of_x(g->int8_rows)) return false;
+        ggml_tensor* rows = half_rows_of(g, x);
         // The routed experts read these rows: as the same halves, or the floats that they were made of.
         const auto base_of = [](const ggml_tensor* t) { while (t->view_src != nullptr && t->view_offs == 0) t = t->view_src; return t; };
         if (routed->src[0] != rows && (routed->src[0]->type != GGML_TYPE_F32 || ggml_nelements(routed->src[0]) != ggml_nelements(x) || base_of(routed->src[0]) != base_of(x))) return false;
@@ -2524,6 +2529,24 @@ namespace
         halves->nb[3] = halves->nb[2] = halves->nb[1] * static_cast<std::size_t>(halves->ne[1]);
         return halves;
     }
+
+    // Rows [K, ...] as the rows of a matrix.
+    ggml_tensor* matrix_rows(TsgGraph* g, ggml_tensor* x)
+    {
+        return x->ne[2] == 1 && x->ne[3] == 1 ? x : ggml_reshape_2d(g->ctx, ggml_is_contiguous(x) ? x : ggml_cont(g->ctx, x), x->ne[0], ggml_nelements(x) / x->ne[0]);
+    }
+
+    // The F32 rows x as half rows, one node for every product that takes them: another node's, or a pass of their own.
+    ggml_tensor* half_rows_of(TsgGraph* g, ggml_tensor* x)
+    {
+        ggml_tensor*& halves = g->half_rows[x];
+        if (halves == nullptr) halves = half_rows_beside(g, x);
+        if (halves == nullptr) halves = normed_half_rows(g, x);
+        if (halves == nullptr)
+            halves = owned_node(g, TSG_GRAPH_HALF_ROWS, x->ne[0], tsg::metal_step_half_rows(x->ne[0], ggml_nelements(x) / x->ne[0]), 1, 1, { matrix_rows(g, x) }, 0,
+                                "the rows of dense products", GGML_TYPE_F16);
+        return halves;
+    }
 #endif
 
 #if defined(TSG_GGML_USE_METAL)
@@ -2554,22 +2577,30 @@ namespace
 
 #if defined(TSG_GGML_USE_METAL)
     // The product of a prompt's F32 rows x [K, rows] and a matrix [K, N] of the device's in INT8 (tsg_metal_int8_rows.h), or null: too few rows, another format
-    // or no such kernels here. Rows that a feed-forward's bounded square made of such a product come rounded from that product's own kernel.
+    // or no such kernels here. Rows that a feed-forward's bounded square made of such a product come rounded from that product's own kernel. A matrix is
+    // unpacked once where the rows are enough to pay for it.
     ggml_tensor* int8_product(TsgGraph* g, ggml_tensor* w, ggml_tensor* x)
     {
         const std::int64_t rows = x->ne[1];
-        if (rows < tsg::kMetalInt8Rows || !tsg::metal_int8_available(graph_backend(g)) || !tsg::metal_int8_takes(w, false)) return nullptr;
+        if (rows < tsg::kMetalInt8Rows || !tsg::metal_int8_available(graph_backend(g)) || !tsg::metal_int8_takes(w, rows, false)) return nullptr;
         ggml_tensor*& in = g->int8_rows[x];
         if (in == nullptr)
         {
             float limit = 0.0f;
             const ggml_tensor* up = clamped_squared_relu_of(x, limit);
-            const bool squared = up != nullptr && owned_kind(up) == TSG_METAL_INT8_DENSE && ggml_nelements(up) == ggml_nelements(x) && tsg::metal_int8_takes(up->src[0], true);
-            in = squared ? owned_node(g, TSG_METAL_INT8_DENSE, tsg::metal_int8_bytes(x->ne[0], rows), 1, 1, 1, { up->src[0], up->src[1] }, static_cast<int>(rows), "a dense product and its square", GGML_TYPE_I8)
+            const bool squared = up != nullptr && owned_kind(up) == TSG_METAL_INT8_DENSE && ggml_nelements(up) == ggml_nelements(x) && tsg::metal_int8_takes(up->src[0], rows, true);
+            in = squared ? owned_node(g, TSG_METAL_INT8_DENSE, tsg::metal_int8_bytes(x->ne[0], rows), 1, 1, 1, { up->src[0], up->src[1], up->src[2] }, static_cast<int>(rows), "a dense product and its square", GGML_TYPE_I8)
                          : owned_node(g, TSG_METAL_INT8_ROWS, tsg::metal_int8_bytes(x->ne[0], rows), 1, 1, 1, { x }, static_cast<int>(rows), "rows in INT8", GGML_TYPE_I8);
             if (squared) g->owned_descs.back().f0 = limit;
         }
-        return owned_node(g, TSG_METAL_INT8_DENSE, w->ne[1], rows, 1, 1, { w, in }, static_cast<int>(rows), "a dense product in INT8");
+        ggml_tensor* planes = nullptr;
+        if (tsg::metal_int8_unpacks(w, rows))
+        {
+            ggml_tensor*& made = g->int8_planes[w];
+            if (made == nullptr) made = owned_node(g, TSG_METAL_INT8_PLANES, tsg::metal_int8_planes_bytes(w), 1, 1, 1, { w }, 0, "a matrix unpacked for INT8", GGML_TYPE_I8);
+            planes = made;
+        }
+        return owned_node(g, TSG_METAL_INT8_DENSE, w->ne[1], rows, 1, 1, { w, in, planes }, static_cast<int>(rows), "a dense product in INT8");
     }
 #endif
 
@@ -2646,22 +2677,12 @@ namespace
         if (leaf == nullptr || leaf->role != LEAF_WEIGHT || leaf->host_only || tsg::bonsai_any_transform()
             || !tsg::metal_step_available(graph_backend(g), tsg::METAL_STEP_DENSE) || !tsg::metal_graph_ops_available(graph_backend(g)))
             return nullptr;
-        const bool flat = x->ne[2] == 1 && x->ne[3] == 1;
-        const auto matrix_rows = [&] { return flat ? x : ggml_reshape_2d(g->ctx, ggml_is_contiguous(x) ? x : ggml_cont(g->ctx, x), x->ne[0], rows); };
         ggml_tensor* in = nullptr;
-        if (many)
-        {
-            ggml_tensor*& halves = g->half_rows[x];
-            if (halves == nullptr) halves = half_rows_beside(g, x);
-            if (halves == nullptr) halves = normed_half_rows(g, x);
-            if (halves == nullptr)
-                halves = owned_node(g, TSG_GRAPH_HALF_ROWS, x->ne[0], tsg::metal_step_half_rows(x->ne[0], rows), 1, 1, { matrix_rows() }, 0, "the rows of dense products", GGML_TYPE_F16);
-            in = halves;
-        }
-        else in = matrix_rows();
+        if (many) in = half_rows_of(g, x);
+        else in = matrix_rows(g, x);
         ggml_tensor* out = owned_node(g, unit > 0.0f ? TSG_METAL_FEW_DENSE : TSG_GRAPH_DENSE_ROWS, w->ne[1], rows, 1, 1, { w, in }, 0, "a dense product");
         if (unit > 0.0f) g->owned_descs.back().f0 = unit;
-        return flat ? out : ggml_reshape_4d(g->ctx, out, w->ne[1], x->ne[1], x->ne[2], x->ne[3]);
+        return x->ne[2] == 1 && x->ne[3] == 1 ? out : ggml_reshape_4d(g->ctx, out, w->ne[1], x->ne[1], x->ne[2], x->ne[3]);
 #else
         (void) g; (void) w; (void) x;
         return nullptr;
@@ -2790,7 +2811,7 @@ namespace
         // try_lower_prompt_experts, int8_product
         if ((kind >= TSG_METAL_DECODE_ATTENTION && kind <= TSG_METAL_STEP_KEYS)
             || (kind >= TSG_METAL_GDN_ROWS && kind <= TSG_METAL_GDN_WINDOWS) || (kind >= tsm::TSG_METAL_GDN_PROMPT && kind <= tsm::TSG_METAL_SELECTED_ATTENTION)
-            || (kind >= TSG_DELTA_PRODUCT && kind <= TSG_METAL_FEW_DENSE) || kind == TSG_METAL_INT8_ROWS || kind == TSG_METAL_INT8_DENSE || kind == TSG_METAL_FEW_ROUTES) return true;
+            || (kind >= TSG_DELTA_PRODUCT && kind <= TSG_METAL_FEW_DENSE) || kind == TSG_METAL_INT8_ROWS || kind == TSG_METAL_INT8_DENSE || kind == TSG_METAL_INT8_PLANES || kind == TSG_METAL_FEW_ROUTES) return true;
 #endif
         return kind == TSG_GRAPH_QUANT_ROUND || kind == TSG_GRAPH_POOL_MAX_1D || kind == TSG_GRAPH_TOP_K || kind == TSG_GRAPH_INT4_PRODUCT
             || kind == TSG_GRAPH_GQA_ATTENTION || kind == TSG_GRAPH_KQ_EXPERTS || kind == TSG_GRAPH_PROMPT_EXPERTS
@@ -3020,7 +3041,7 @@ namespace
             return tsg::metal_wide_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
         if (owned_kind(node) == TSG_METAL_FEW_EXPERTS || owned_kind(node) == TSG_METAL_FEW_DENSE || owned_kind(node) == TSG_METAL_FEW_ROUTES)
             return tsg::metal_few_rows_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
-        if (owned_kind(node) == TSG_METAL_INT8_ROWS || owned_kind(node) == TSG_METAL_INT8_DENSE)
+        if (owned_kind(node) == TSG_METAL_INT8_ROWS || owned_kind(node) == TSG_METAL_INT8_DENSE || owned_kind(node) == TSG_METAL_INT8_PLANES)
             return tsg::metal_int8_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
         if (owned_kind(node) >= TSG_METAL_STEP_ATTENTION && owned_kind(node) <= TSG_METAL_STEP_KEYS)
             return tsg::metal_step_attn_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
@@ -9613,7 +9634,8 @@ TSG_EXPORT int TSGgml_MetalDeltaNetBlocksRun()
 /// Diagnostics: the nodes those kernels encoded since the process started, `which` 0 all of them, 1 the prompts' n-gram layers
 /// (TSG_GRAPH_STEP_NGRAM), 2 the products of a few rows and a K-quant matrix (TSG_METAL_FEW_DENSE), 3 a prompt's in INT8 (TSG_METAL_INT8_DENSE), 5 the
 /// routers of a few rows (TSG_METAL_FEW_ROUTES), or 4, which are not among those of 0, a prompt's routed experts in INT8. Then what the nodes' encoder did
-/// (tsg_metal_encoder.h): 6 the kernels, 7 the phases they ran in, 8 the kernels that bound memory they had not named. 0 on every other backend.
+/// (tsg_metal_encoder.h): 6 the kernels, 7 the phases they ran in, 8 the kernels that bound memory they had not named. And 9 the matrices unpacked for a
+/// prompt's INT8 products (TSG_METAL_INT8_PLANES). 0 on every other backend.
 TSG_EXPORT std::int64_t TSGgml_MetalStepNodes(int which)
 {
 #if defined(TSG_GGML_USE_METAL)
@@ -9621,6 +9643,7 @@ TSG_EXPORT std::int64_t TSGgml_MetalStepNodes(int which)
     if (which == 3) return tsg::metal_int8_products();
     if (which == 4) return tsg::metal_int8_experts_count();
     if (which == 5) return tsg::metal_few_routes_nodes();
+    if (which == 9) return tsg::metal_int8_matrices();
     if (which >= 6) return tsg::metal_nodes_count(which - 6);
     if (which != 0) return tsg::metal_step_nodes(true);
     return tsg::metal_step_nodes() + tsg::metal_gdn_step_nodes() + tsg::metal_delta_product_nodes() + tsg::metal_wide_nodes() + tsg::metal_draft_nodes()

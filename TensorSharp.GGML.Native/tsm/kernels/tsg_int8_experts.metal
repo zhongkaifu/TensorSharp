@@ -14,9 +14,9 @@
 // simdgroups of a threadgroup decode a quarter of 256 inputs of the 32 columns each, into threadgroup memory: 128 entries share one decoding, which is
 // most of the work where an expert has a hundred entries, and where it has few the tiles in halves are as fast.
 //
-// On an M5 Pro, with 10 of 512 experts of 768 x 4,096 a row, a layer of 4,096 rows takes 18.9 ms with IQ2_XXS and IQ1_S weights against 26.2 of those
-// (24.7 against 29.5 with IQ2_XS and IQ2_S, 21.3 against 28.9 with IQ3_XXS and IQ3_S), 1,536 rows 10.6 against 12.3, 512 rows 13.6 against 7.1. MXFP4
-// weights are decoded as fast into halves (24.0 against 23.6 ms).
+// On an M5 Pro, with 10 of 512 experts of 768 x 4,096 a row, a layer of 4,096 rows takes 15.8 ms with IQ2_XXS and IQ1_S weights against 26.2 of those
+// (21.9 against 29.5 with IQ2_XS and IQ2_S, 18.0 against 28.8 with IQ3_XXS and IQ3_S, 23.7 against 31.2 with Q3_K and IQ3_XXS), 1,024 rows 7.8 against
+// 9.7, 512 rows 6.7 against 7.1. MXFP4 weights are decoded as fast into halves (24.0 against 23.6 ms).
 //
 // That INT8 tiles pay for experts too is Splash's finding (tsm/NOTICE.md; none of its code was taken).
 //
@@ -188,21 +188,19 @@ constexpr constant auto kTsgIe32 = matmul2d_descriptor(16, 32, 32, false, true, 
 constexpr constant auto kTsgIe16 = matmul2d_descriptor(16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply);
 
 // What a tile reads its rows from.
-struct TsgIeGathered   // rows of codes anywhere, by the entries
+struct TsgIeGathered   // rows of codes anywhere, by the entries: a pointer each (their places worked out in the loop took an eighth of a pass)
 {
-    device const uint* codes; device const float* sizes;
-    uint row[4];         // of lines f * 16 + 8 h + the lane's
-    uint groups; ushort x;
+    device const uint* codes[4]; device const float* sizes[4];   // of lines f * 16 + 8 h + the lane's
     uint4 four(uint g, ushort f) const thread
     {
         uint4 r;
-        TSG_IE_UNROLL for (ushort h = 0; h < 2; ++h) TSG_IE_UNROLL for (ushort p = 0; p < 2; ++p) r[p * 2 + h] = codes[ulong(row[f * 2 + h]) * groups * 8 + g * 8 + p * 4 + x];
+        TSG_IE_UNROLL for (ushort h = 0; h < 2; ++h) TSG_IE_UNROLL for (ushort p = 0; p < 2; ++p) r[p * 2 + h] = codes[f * 2 + h][g * 8 + p * 4];
         return r;
     }
     float4 scales(uint g, ushort f) const thread
     {
         float4 r = 0.0f;
-        TSG_IE_UNROLL for (ushort i = 0; i < 4; ++i) if (i / 2 <= f) r[i] = sizes[ulong(row[i]) * groups + g];
+        TSG_IE_UNROLL for (ushort i = 0; i < 4; ++i) if (i / 2 <= f) r[i] = sizes[i][g];
         return r;
     }
 };
@@ -304,14 +302,21 @@ kernel void tsg_ie_up(constant TsgIeArgs& a [[buffer(0)]], device const uint* co
     const int here = t.rows - 32 * sg;
     const ushort2 at = tsg_ie_lane(lane);
     TsgIeGathered rows;
-    rows.codes = codes; rows.sizes = sizes; rows.groups = a.H / 32; rows.x = at.x / 4;
-    TSG_IE_UNROLL for (ushort i = 0; i < 4; ++i) rows.row[i] = uint(entry[t.first + min(32 * int(sg) + 8 * i + at.y, t.rows - 1)]) / uint(a.routes);
+    TSG_IE_UNROLL for (ushort i = 0; i < 4; ++i)
+    {
+        const ulong row = uint(entry[t.first + min(32 * int(sg) + 8 * i + at.y, t.rows - 1)]) / uint(a.routes);
+        rows.codes[i] = codes + row * (a.H / 4) + at.x / 4;
+        rows.sizes[i] = sizes + row * (a.H / 32);
+    }
     float4 sums[8];
     tsg_ie_sums(here, rows, a.H, w + t.expert * a.up_expert + long(tg.x) * 32 * a.up_row, a.up_row, shared, sg, lane, sums);
     if (here <= 0) return;
+    const float inverse_limit = 1.0f / a.limit;
     TSG_IE_UNROLL for (ushort i = 0; i < 8; ++i)
     {
-        const float4 v = a.limit * precise::tanh(clamp(sums[i] / a.limit, 0.0f, 16.0f));
+        // (Below 16 this tanh is right to 2e-7 and, of small values, to 3e-4 of them: a sixteenth of what rounding costs them. The precise one took a
+        // tenth of the pass.)
+        const float4 v = a.limit * fast::tanh(clamp(sums[i] * inverse_limit, 0.0f, 16.0f));
         sums[i] = v * v;
     }
     float4 peak;                                                     // of rows y, y + 8, y + 16, y + 24

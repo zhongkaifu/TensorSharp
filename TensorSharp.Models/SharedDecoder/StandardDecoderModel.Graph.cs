@@ -96,10 +96,13 @@ namespace TensorSharp.Models
         /// (the routed experts' weighted sum in prompt steps). Opted in per family where measured. Default: no.</summary>
         protected virtual bool GgmlCudaBackendFusions => false;
 
-        /// <summary>A prompt chunk's step may round the rows of its dense K-quant products to INT8 where the executor gains by it
-        /// (<see cref="GraphProgram.PromptInt8Activations"/>); decode steps and verify windows never do. Opted in per family where the
-        /// quality was measured. Default: no.</summary>
+        /// <summary>A prompt chunk's step may round the rows of its products with quantized weights to INT8 where the executor gains by it
+        /// (<see cref="GraphProgram.PromptInt8Activations"/>); decode steps and verify windows never do. The family's default, for one whose
+        /// quality was measured; <c>--prompt-products</c> (<see cref="PromptProductsConfig"/>) decides for any. Default: no.</summary>
         protected virtual bool RoundsPromptRows => false;
+
+        private readonly PromptProducts? _promptProducts = PromptProductsConfig.Current;
+        internal bool PromptRowsRound => _promptProducts is { } chosen ? chosen == PromptProducts.Int8 : RoundsPromptRows;
 
         /// <summary>A step's products of a few rows with several quantized matrices may run together where the executor has a kernel for it
         /// (<see cref="GraphProgram.GroupedRowProducts"/>): the same values, fewer launches. Opted in per family where the gain was measured.
@@ -3064,7 +3067,7 @@ namespace TensorSharp.Models
         {
             _productTaps = CaptureLayersForTests != null ? new Dictionary<string, int>(StringComparer.Ordinal) : null;
             step.PromptChunks = request.PromptChunks;
-            if (request.PromptChunks && RoundsPromptRows) step.MarkPromptInt8Activations();
+            if (request.PromptChunks && PromptRowsRound) step.MarkPromptInt8Activations();
             step.InitialVerifySnapshotCapacity = request.InitialVerifySnapshotCapacity;
             int n = step.Sequences, rows = step.Rows, hiddenSize = Config.HiddenSize, width = StreamWidth;
             var outputs = new StepOutputs { Logits = -1, Final = -1, Hidden = -1 };
@@ -3634,7 +3637,7 @@ namespace TensorSharp.Models
             for (int r = 0; r < ranks; r++)
             {
                 steps[r].PromptChunks = request.PromptChunks;
-                if (request.PromptChunks && RoundsPromptRows) steps[r].MarkPromptInt8Activations();
+                if (request.PromptChunks && PromptRowsRound) steps[r].MarkPromptInt8Activations();
                 steps[r].SetPositions(r == 0 ? positions : (int[])positions.Clone());   // each rank's own: an advance bumps it
                 if (request.PositionTable != null)
                 {

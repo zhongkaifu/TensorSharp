@@ -1104,11 +1104,17 @@ Greedy text is identical between the two paths (Hy-MT2, Ministral, 96 tokens).
   accelerators. It takes Q4_K matrices from 3 rows and Q5_K from 2, up to 48, in every family whose rows are RMS-normed, because the
   halves need a bound on the rows, and routed expert stacks up to 64 rows. 16 rows of a Q5_K matrix [3072, 4608] take 67 us instead of
   106 (M5 Pro). Somewhere between 48 and 64 rows products in halves become the faster ones.
-* **Prompts with INT8 activations on ggml_metal:** a program may allow it (`GraphProgram.PromptInt8Activations`; Mistral 5 does, and its
-  perplexity over 9,216 and 6,144 tokens stays within 0.1% of llama.cpp's). From 17 rows on, `tsg_int8_rows.metal` rounds the rows once,
-  32 inputs a scale, for every matrix that reads them, and multiplies INT8 by INT8 at 32 TMAC/s where halves reach 16: a Q4_K product
-  runs at 19.5 TMAC/s against ggml-metal's 9.7 to 10.5. `tsg_int8_experts.metal` does the same for expert stacks of IQ1_S to IQ3_S and Q3_K.
-  Decode steps and verify windows keep F32.
+* **Prompts with INT8 activations on ggml_metal:** a program may allow it (`GraphProgram.PromptInt8Activations`): Mistral 5's and Qwen4's
+  do (`StandardDecoderModel.RoundsPromptRows`), and `--prompt-products` decides otherwise for either and for any other family. From 17 rows
+  on, `tsg_int8_rows.metal` rounds the rows once, 32 inputs a scale, for every matrix that reads them, and multiplies INT8 by INT8, of which
+  the neural accelerators of an M5 Pro do 32 TMAC/s against 16 in halves. A chunk of 512 rows or more first unpacks a matrix into planes, its
+  codes a byte each where the accelerators want them, once for all of the chunk's products with it: a Q4_K, Q5_K or IQ4_XS product runs at
+  25 to 28 TMAC/s then, at 17 to 19 from the file's blocks, against ggml-metal's 10. Q8_0 matrices, which halves serve well, gain by it
+  from 4M weights on, and Q6_K stays in halves. `tsg_int8_experts.metal` does the same for expert stacks of IQ1_S to IQ3_S and Q3_K from 8 of a
+  chunk's rows an expert on (12 in some of the formats, 30 in Q3_K), 128 rows to one unpacking. Qwen4's gated Q4_K and Q5_K experts would have
+  to lie in memory as planes to gain, and stay in halves. The rounding moves a product by 0.2 to 1% of its size. That it does not move the
+  quality of the replies was measured by the likelihood of real text behind such prompts ([Mistral 5](../models/mistral5.md#speed),
+  [Qwen 4](../models/qwen4.md#speed-on-an-m5-class-mac-ggml_metal)). Decode steps and verify windows never round.
 * **Dense products grouped by their rows on ggml_cuda:** ggml-cuda launches a kernel a product, and a product of one row lasts
   hardly longer than a launch. In programs that ask for it (`GraphProgram.GroupedRowProducts`) the builder joins the products
   of one or two rows that read the same rows (`tsg_grouped_products.h`), which made a decode step of Mistral 5 7 to 9% faster on an A40.

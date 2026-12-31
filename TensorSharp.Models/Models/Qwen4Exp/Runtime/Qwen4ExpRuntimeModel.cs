@@ -74,6 +74,9 @@ namespace TensorSharp.Models
         /// <summary>Give CUDA's fused expert reduction the allocation dependencies of its inputs.</summary>
         protected override bool GgmlCudaBackendFusions => true;
 
+        /// <summary>The dense matrices (Q8_0 in the published files). The routed experts stay in halves: they would not gain.</summary>
+        protected override bool RoundsPromptRows => true;
+
         /// <summary>The step that ends a prompt runs its last layer's experts, their hyper-connections and the final mixer on the
         /// rows the head reads only. (A dense last layer's cut would leave the step its rows, which the hyper-connections go by.)</summary>
         protected override bool PrunesLastLayerRows => HasRoutedExperts(Config.NumLayers - 1);

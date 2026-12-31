@@ -19,12 +19,13 @@ using TensorSharp.Runtime.Speculative;
 if (args.Length < 4)
 {
     Console.Error.WriteLine("usage: TeacherForcedNll MODEL BACKEND OUT_DIR TEXT_FILE [--ctx 4608] [--chunks 20] [--topk 10] [--first-chunk 0] [--no-prefill] [--bos]");
-    Console.Error.WriteLine("       [--append] [--cases FILE [--block N]] [--window N [--keep K | --tree PERCENT]]");
+    Console.Error.WriteLine("       [--append] [--cases FILE [--block N]] [--window N [--keep K | --tree PERCENT]] [--prompt-products f16|int8]");
     Console.Error.WriteLine("  --bos: the first token of every window is replaced by BOS, as llama-perplexity does for a vocabulary that adds one.");
     Console.Error.WriteLine("  --window N: the scored half runs as a drafted reply's verify windows of N rows (every row scored); --keep K: each window");
     Console.Error.WriteLine("    keeps its first K rows and the next one starts after them, as when the drafts past them were refused.");
     Console.Error.WriteLine("  --tree PERCENT: the windows hold that share of other tokens, each following any row before it: the text's rows lie among them,");
     Console.Error.WriteLine("    as in a verify whose drafts branch, and are scored and kept (0: the same steps without branches).");
+    Console.Error.WriteLine("  --prompt-products f16|int8: how the prompt forward rounds the rows of its quantized products on ggml_metal, as the CLI's flag does.");
     Console.Error.WriteLine("  BACKEND: ggml_cuda | ggml_vulkan | ggml_cpu | ggml_metal | cuda | cpu | mlx; layer split / TP from");
     Console.Error.WriteLine("  TENSORSHARP_LAYER_SPLIT_DEGREE / TENSORSHARP_TP_DEGREE. Writes summary.json (complete=false until the");
     Console.Error.WriteLine("  end), targets.i32, nll.f64, topk_ids.i32, topk_lp.f32 (row-major, one row per scored position).");
@@ -41,6 +42,18 @@ int window = int.Parse(Opt("--window") ?? "1", CultureInfo.InvariantCulture), ke
 if (window < 1 || keep < 1 || keep > window) { Console.Error.WriteLine("[tfnll] --window N and --keep K need 1 <= K <= N"); return 2; }
 int tree = int.Parse(Opt("--tree") ?? "-1", CultureInfo.InvariantCulture);
 if (tree > 90 || (tree >= 0 && (window < 2 || keep != window))) { Console.Error.WriteLine("[tfnll] --tree PERCENT needs 0 <= PERCENT <= 90, --window N > 1 and no --keep"); return 2; }
+if (Opt("--prompt-products") is string products)
+{
+    // By name: a tree from before the switch builds this tool too (-p:TsTree).
+    Type? config = typeof(ModelBase).Assembly.GetType("TensorSharp.Models.PromptProductsConfig");
+    object?[] parsed = [products, null];
+    if (config?.GetMethod("TryParse")?.Invoke(null, parsed) is not true)
+    {
+        Console.Error.WriteLine($"[tfnll] --prompt-products {products}: " + (config == null ? "this tree has no such switch" : "f16 or int8"));
+        return 2;
+    }
+    config.GetMethod("Set")!.Invoke(null, [parsed[1]]);
+}
 BackendType backend = backendName switch
 {
     "ggml_cuda" => BackendType.GgmlCuda, "ggml_vulkan" => BackendType.GgmlVulkan, "ggml_cpu" => BackendType.GgmlCpu,

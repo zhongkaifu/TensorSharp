@@ -205,8 +205,8 @@ talker 以 Q8_0 运行，加载时转换；使用它自己的精度时，每个�
   推理内容。带有录音的提示彼此共用一步，也与正在写的回复共用一步。用户的话之后与目前的思考之后的 delta-net 层状态会保留下来，因此每个分句
   只需读取新增的部分。
 - 每次回复之后，对话会预先读到用户下一轮开始的地方。下一轮到来时，只剩这一轮本身需要读取。
-- 在 Apple GPU 上，这个 thinker 的提示行使用 Metal tensor API 的 INT8 乘积；所有 Qwen 3.5 家族模型的 delta-net 层都使用处理整段提示的
-  kernel。
+- 在 Apple GPU 上，这个 thinker 的提示行使用 Metal tensor API 的 INT8 乘积（`--prompt-products f16` 使其保持浮点）；所有 Qwen 3.5 家族模型的
+  delta-net 层都使用处理整段提示的 kernel。
 - `SophonSpeaker` 在分句写出的同时把它们说出来，与 [4B](sophon-realtime_zh-cn.md#如何运行) 相同。
 
 源码：`Qwen35RuntimeModel.Sophon.cs`；`TensorSharp.Models/Models/Sophon/` 中的 `SophonRealtime*.cs`、`SophonThoughts.cs` 与

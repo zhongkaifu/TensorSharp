@@ -745,6 +745,14 @@ namespace TensorSharp.Cli
                             diffusionProductsFlag = products;
                             break;
                         }
+                    case PromptProductsConfig.Flag:
+                        {
+                            string value = args[++i];
+                            if (!PromptProductsConfig.TryParse(value, out PromptProducts products))
+                                throw new ArgumentException(PromptProductsConfig.Refusal(value));
+                            PromptProductsConfig.Set(products);
+                            break;
+                        }
                     case Nvfp4PromptActivationsConfig.OptionName:
                         {
                             string value = args[++i];
