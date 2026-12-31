@@ -7,15 +7,17 @@
 # TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 """Ask a realtime server spoken questions, each in a conversation of its own, and keep the replies and their times.
 
-usage: spoken-questions.py URL OUT_DIR (CLIP... | --set DIR [--n N] | --tools function-questions.json) [--reference] [--par P] [--repeat R] [--language L] [--tools FILE] [--brief]
+usage: spoken-questions.py URL OUT_DIR (CLIP... | --set DIR [--n N] | --tools function-questions.json) [--reference] [--par P] [--repeat R] [--language L] [--tools FILE] [--before FILE] [--brief]
 
 Every question is streamed in real time, 20 ms of microphone at a time, with a quiet room after it, as a client with a
-microphone does. CLIP is a mono WAV file; --set is a folder with metadata.jsonl and the files it names (Big Bench Audio's
+microphone does. CLIP is a mono WAV file; the session names --language, or the one that a clip's name begins with (zh_, en_), or none. --set is a folder with metadata.jsonl and the files it names (Big Bench Audio's
 layout), of which --n picks the subset that the project's own bba_realtime.py picks. --reference speaks the protocol of the
 project's own gateway, else OpenAI's realtime protocol. --tools gives the model functions: a JSON list as the protocol declares
-them, each with the "result" that every call of it gets (one that names an argument in braces has it filled in).
+them, each with the "result" that every call of it gets (one that names an argument in braces has it filled in; after a function
+without one the question is over).
 function-questions.json has some, and questions for them, which are asked where no others are given: the server's own
-/v1/audio/speech speaks them first, into OUT_DIR/questions. --brief hangs up at the first sound after the question: enough to know when, and how often, the server took it to be over.
+/v1/audio/speech speaks them first, into OUT_DIR/questions. --before is a conversation that each question goes on from: a JSON list of the
+items that the protocol's conversation.item.create takes. --brief hangs up at the first sound after the question: enough to know when, and how often, the server took it to be over.
 
 OUT_DIR gets a WAV for each reply and replies.jsonl, a line for each question:
   first   seconds from the last word of the question to the first sample of the reply that was kept
@@ -32,10 +34,12 @@ import numpy as np, websockets
 ap = argparse.ArgumentParser(); ap.add_argument('url'); ap.add_argument('out'); ap.add_argument('clips', nargs='*')
 ap.add_argument('--set', dest='folder'); ap.add_argument('--n', type=int, default=0); ap.add_argument('--par', type=int, default=1); ap.add_argument('--repeat', type=int, default=1)
 ap.add_argument('--reference', action='store_true'); ap.add_argument('--language'); ap.add_argument('--session', default='{}', help='JSON merged into the session')
-ap.add_argument('--timeout', type=float, default=240); ap.add_argument('--tools'); ap.add_argument('--brief', action='store_true')
+ap.add_argument('--timeout', type=float, default=240); ap.add_argument('--tools'); ap.add_argument('--before'); ap.add_argument('--brief', action='store_true')
 A = ap.parse_args(); RATE, STEP = 16000, 320; TOOLS = json.load(open(A.tools, encoding='utf-8')) if A.tools else []
+BEFORE = json.load(open(A.before, encoding='utf-8')) if A.before else []
 QUESTIONS = TOOLS['questions'] if isinstance(TOOLS, dict) else []
 if isinstance(TOOLS, dict): TOOLS = TOOLS['functions']
+SILENT = [tool['name'] for tool in TOOLS if 'result' not in tool]
 
 def read(path):
     if path.endswith('.wav'):
@@ -92,10 +96,12 @@ def frame(x):
 
 async def ask(q, turn):
     a = read(q['path']); said = last_word(a); a = np.pad(a, (0, -len(a) % STEP)); rng = np.random.default_rng(turn)
-    language = A.language or ('en' if q['id'].startswith(('bba_', 'en')) else 'zh')
+    language = A.language or next((code for code, names in dict(en=('bba_', 'en_'), zh=('zh_',)).items() if q['id'].startswith(names)), None)
     text, thought, sound, times, events, ended = '', '', [], [], [], None; begun, broken = 0, 0.0; calls, due, told = [], [], None
     async with websockets.connect(A.url, max_size=None, additional_headers=dict(Authorization='Bearer none')) as ws:
-        await ws.send(json.dumps(dict(type='session.update', session=session(language)))); t0 = time.monotonic()
+        await ws.send(json.dumps(dict(type='session.update', session=session(language))))
+        for item in BEFORE: await ws.send(json.dumps(dict(type='conversation.item.create', item=item)))
+        t0 = time.monotonic()
         async def listen():
             nonlocal text, thought, sound, times, begun, broken, ended, due, told
             async for m in ws:
@@ -109,7 +115,8 @@ async def ask(q, turn):
                 elif kind in ('response.output_text.delta', 'response.output_audio_transcript.delta'): text += e.get('delta') or ''
                 elif kind == 'thought.delta': thought += e.get('delta') or ''
                 elif kind == 'response.output_item.done' and e['item'].get('type') == 'function_call':
-                    call = e['item']; calls.append(dict(name=call['name'], arguments=call['arguments'], at=round(t - said, 2))); due.append(call)
+                    call = e['item']; calls.append(dict(name=call['name'], arguments=call['arguments'], at=round(t - said, 2)))
+                    if call['name'] not in SILENT: due.append(call)
                 elif kind == 'error': events.append((round(t - said, 2), 'error', str(e.get('error'))[:200]))
                 if kind in ('response.created', 'response.done'):
                     status = (e.get('response') or {}).get('status'); events.append((round(t - said, 2), kind, status))

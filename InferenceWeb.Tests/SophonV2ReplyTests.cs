@@ -41,12 +41,21 @@ public sealed partial class SophonV2ReplyTests(SophonV2SyntheticCompanion files,
     private const int MostSaid = 60;
 
     /// <summary>The toy's thoughts would never end by themselves, nor would its replies.</summary>
-    private sealed class Thinker(string path, BackendType backend) : Qwen35RuntimeModel(path, backend), ISpokenThoughtModel
+    private sealed class Thinker(string path, BackendType backend, Func<string, string> heard) : Qwen35RuntimeModel(path, backend), ISpokenThoughtModel
     {
         SpokenThoughtPolicy ISpokenThoughtModel.SpokenThought => Sophon.Ear == null ? null : SophonThoughts.Policy with
         {
             MostThought = 40, ConclusionTokens = 6, ClauseTokens = 24, MostClauses = 4, MostCharacters = MostSaid, HoldSeconds = 0.5, EndSeconds = 0.5,
+            Heard = heard ?? SophonThoughts.Policy.Heard,
         };
+
+        /// <summary>How often somebody was about to encode something.</summary>
+        public int Encodes;
+
+        public override object MediaPreparationLock
+        {
+            get { Interlocked.Increment(ref Encodes); return base.MediaPreparationLock; }
+        }
     }
 
     /// <summary>What the host notes about each request, by its kind: "speaks", "thinks", "turn", "reads ahead", ...</summary>
@@ -74,9 +83,9 @@ public sealed partial class SophonV2ReplyTests(SophonV2SyntheticCompanion files,
         private static partial Regex Request();
     }
 
-    private (ModelService Service, HostedRealtimeModel Model) Host(BackendType backend = BackendType.Cpu)
+    private (ModelService Service, HostedRealtimeModel Model) Host(BackendType backend = BackendType.Cpu, Func<string, string> heard = null)
     {
-        var service = new ModelService(_log, (path, _, _, _) => new Thinker(path, backend));
+        var service = new ModelService(_log, (path, _, _, _) => new Thinker(path, backend, heard));
         service.LoadModel(files.Thinker, files.Ear, "cpu");
         Assert.True(service.HasSpeechOutput, service.SpeechOutputModel?.SpeechOutputUnavailableReason);
         return (service, new HostedRealtimeModel(service, EmbeddingEndpointTests.Options(embeddings: false), _log));
@@ -158,6 +167,50 @@ public sealed partial class SophonV2ReplyTests(SophonV2SyntheticCompanion files,
         }
     }
 
+    /// <summary>The thought reads what the user has said beside the sound of it. Each turn is written down once, for the client too, and stays so.</summary>
+    [Fact]
+    public async Task AThoughtReadsWhatTheUserHasSaid()
+    {
+        var read = new ConcurrentQueue<string>();
+        (ModelService service, HostedRealtimeModel model) = Host(heard: words =>
+        {
+            read.Enqueue(words);
+            return "(said)";
+        });
+        using (service)
+        await using (model)
+        {
+            async Task<string> Transcript(ChatMessage turn)
+            {
+                var words = new StringBuilder();
+                await foreach (string piece in model.TranscribeAsync(turn.AudioPaths[0], new RealtimeTranscription("en"), CancellationToken.None)) words.Append(piece);
+                return words.ToString().Trim();
+            }
+            var (history, said) = (new List<ChatMessage>(), new List<string>());
+            int before = 0;
+            for (int turn = 0; turn < 3; turn++)
+            {
+                _log.Clear();
+                history.Add(Spoken(1.6, 20 + turn));
+                // (Whichever wants the words first.)
+                Task<string> transcript = turn == 1 ? Transcript(history[^1]) : null;
+                (string words, _, _) = await Hear(model, new RealtimeReplyRequest { History = history, Speaks = true });
+                said.Add(await (transcript ?? Transcript(history[^1])));
+                history.Add(new ChatMessage { Role = "assistant", Content = words });
+                int prompt = Assert.Single(_log.Requests("thinks")).Prompt;
+                await model.ReadAheadAsync(new RealtimeReplyRequest { History = history, Speaks = true }, CancellationToken.None);
+                Assert.Single(_log.Requests("heard"));
+                Assert.NotEqual("", said[^1]);
+                Assert.Equal(said.Concat(said).Order(StringComparer.Ordinal), read.Order(StringComparer.Ordinal));
+                read.Clear();
+                // What was read ahead of a turn stays as it was.
+                Assert.All(_log.Requests("thinks"), request => Assert.True(request.Reused >= before, $"{request}, {before} read ahead"));
+                before = _log.Requests("reads ahead").Max(request => request.Prompt) - 1;
+                Assert.True(before > prompt);
+            }
+        }
+    }
+
     /// <summary>A picture the user shows is there for the thought and for every clause of the reply, and it is read once: by what is read ahead of
     /// the question about it, and not again for the turns that follow.</summary>
     [Fact]
@@ -219,7 +272,7 @@ public sealed partial class SophonV2ReplyTests(SophonV2SyntheticCompanion files,
     }
 
     /// <summary>A reply that may call functions is written from a conversation that begins with them, the question about the user's turn stands in
-    /// one that does not: both are read before the turn comes, the first one's functions too.</summary>
+    /// one that does not, and it may want to think: all of that is read before the turn comes, the first one's functions too.</summary>
     [Fact]
     public async Task AConversationWithFunctionsIsReadAhead()
     {
@@ -235,18 +288,142 @@ public sealed partial class SophonV2ReplyTests(SophonV2SyntheticCompanion files,
                 _log.Clear();
                 await model.ReadAheadAsync(request, CancellationToken.None);
                 (int Prompt, int Reused)[] ahead = _log.Requests("reads ahead");
-                Assert.Equal(2, ahead.Length);
-                int plain = ahead.Min(read => read.Prompt), calling = ahead.Max(read => read.Prompt);
-                Assert.True(calling > plain + 100, $"{calling} and {plain} tokens");
+                Assert.Equal(3, ahead.Select(read => read.Prompt).Distinct().Count());
                 Assert.All(ahead, read => Assert.True(turn == 0 || read.Reused > 0, $"{read}"));
 
                 history.Add(Spoken(1.6, 6 + turn));
                 await model.JudgeTurnAsync(history[^1].AudioPaths[0], null, null, request, CancellationToken.None);
-                Assert.Equal(plain - 1, Assert.Single(_log.Requests("turn")).Reused);
+                int asked = Assert.Single(_log.Requests("turn")).Reused;
                 (string words, _, ChatStreamUpdate end) = await Hear(model, request);
-                Assert.Equal(calling - 1, end.KvCacheReusedTokens);
+                // (The third is the thought's, which the toy never asks for.)
+                Assert.True(end.KvCacheReusedTokens > asked + 100, $"{end.KvCacheReusedTokens} and {asked} tokens");
+                Assert.All(new[] { asked, end.KvCacheReusedTokens }, reused => Assert.Contains(ahead, read => read.Prompt - 1 == reused));
+                // The user went on speaking: a reply to all of it starts from the same place.
+                history[^1] = Spoken(2.4, 6 + turn);
+                (words, _, ChatStreamUpdate again) = await Hear(model, request);
+                Assert.Equal(end.KvCacheReusedTokens, again.KvCacheReusedTokens);
                 history.Add(new ChatMessage { Role = "assistant", Content = words });
             }
+        }
+    }
+
+    /// <summary>What is read for the turns to come stands behind what the user waits for now, and before the requests of others.</summary>
+    [Fact]
+    public async Task WhatIsReadAheadGivesWayToAReply()
+    {
+        (ModelService service, HostedRealtimeModel model) = Host();
+        using (service)
+        await using (model)
+        {
+            var ranks = new ConcurrentDictionary<string, int>();
+            service.EngineHost.TryGetEngine().ScheduledForTests = step =>
+            {
+                foreach (ScheduledSequenceWork work in step.ScheduledWork) ranks[Regex.Replace(work.Sequence.RequestId, "-[0-9a-f]+$", "")] = work.Sequence.Priority;
+            };
+            var request = new RealtimeReplyRequest { History = [Spoken(1.6, 9)], Speaks = true };
+            await model.ReadAheadAsync(request, CancellationToken.None);
+            await model.JudgeTurnAsync(request.History[0].AudioPaths[0], null, null, request, CancellationToken.None);
+            await model.LanguageOfTurnAsync(request.History[0].AudioPaths[0], CancellationToken.None);
+            await Hear(model, request);
+            Assert.True(ranks.Remove("reads-ahead", out int ahead));
+            Assert.True(ahead > 0);
+            Assert.Superset(new HashSet<string> { "turn", "language", "speaks", "thinks" }, ranks.Keys.ToHashSet());
+            Assert.All(ranks, rank => Assert.True(rank.Value > ahead, rank.ToString()));
+        }
+    }
+
+    private static readonly string CallRules = string.Concat(Enumerable.Range(1, 60).Select(rule => $"{rule}. Say it in a sentence.\n"));
+
+    /// <summary>A call whose instructions say when it began, those for its thought too.</summary>
+    private static RealtimeReplyRequest CallAt(string time) => new()
+    {
+        History = [new ChatMessage { Role = "system", Content = CallRules + "The call began at " + time }],
+        ReasoningInstructions = "The call began at " + time,
+        Tools = [new ToolFunction { Name = "ask_agent", Description = "Have the agent of the chat do something for the user.", Parameters = [] }],
+        Speaks = true,
+    };
+
+    /// <summary>How much each call found of what it begins with, for the request that speaks, the one that calls functions and the one that thinks: their
+    /// prompts are as long in every call.</summary>
+    private (int Prompt, int[] Reused)[] CallsRead()
+        => _log.Requests("reads ahead").GroupBy(read => read.Prompt).Select(line => (line.Key, line.Select(read => read.Reused).ToArray())).ToArray();
+
+    /// <summary>The instructions of calls end in when each began. All after the second start from where the first two parted, or all after what was
+    /// read before them as one of two.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WhatTheInstructionsOfCallsHaveInCommonIsReadOnce(bool isPrepared)
+    {
+        (ModelService service, HostedRealtimeModel first) = Host();
+        using (service)
+        await using (first)
+        {
+            bool another = isPrepared;
+            foreach (string time in Enumerable.Range(9, 9).Select(hour => $"{hour:00}:10"))
+            {
+                await using var call = new HostedRealtimeModel(service, EmbeddingEndpointTests.Options(embeddings: false), _log);
+                await call.ReadAheadAsync(CallAt(time), another ? CallAt("08:00") : null, CancellationToken.None);
+                another = false;
+            }
+            (int Prompt, int[] Reused)[] lines = CallsRead();
+            Assert.Equal(3, lines.Length);
+            Assert.All(lines, line =>
+            {
+                Assert.Equal(9, line.Reused.Length);
+                Assert.InRange(line.Reused[0], 0, line.Prompt / 2);
+                Assert.All(line.Reused.Skip(isPrepared ? 1 : 2), reused => Assert.InRange(reused, line.Prompt - 100, line.Prompt - 1));
+            });
+        }
+    }
+
+    /// <summary>What calls begin with has its files from when they were prepared: the first one after a restart reads only what is its own. The files are
+    /// not in the way of the chats'.</summary>
+    [Fact]
+    public async Task WhatTheInstructionsOfCallsHaveInCommonOutlivesTheHost()
+    {
+        string kept = Path.Combine(_clips, "prefixes");
+        foreach (bool restarted in new[] { false, true })
+        {
+            _log.Clear();
+            var store = new PrefixCheckpointFileStore(kept);
+            (ModelService service, HostedRealtimeModel model) = Host();
+            using (service)
+            await using (model)
+            {
+                service.EngineHost.PrefixCheckpointStore = store;
+                await model.ReadAheadAsync(CallAt(restarted ? "23:50" : "09:10"), restarted ? null : CallAt("08:00"), CancellationToken.None);
+                service.EngineHost.TryGetEngine().FlushPrefixCheckpointSaves();
+            }
+            Assert.Equal(PrefixCheckpointFileStore.MaxFilesPerModel + PrefixCheckpointFileStore.LiveFilesPerModel, store.MaxFiles);
+            Assert.Equal(3, Directory.GetFiles(kept, "*.ckpt").Length);
+            (int Prompt, int[] Reused)[] lines = CallsRead();
+            Assert.Equal(3, lines.Length);
+            Assert.All(lines, line => Assert.InRange(Assert.Single(line.Reused), restarted ? line.Prompt - 100 : 0, restarted ? line.Prompt - 1 : line.Prompt / 2));
+        }
+    }
+
+    /// <summary>An app that has left the screen may not use the GPU, not for the encoder either, and goes on when it is back.</summary>
+    [Fact]
+    public async Task NothingIsEncodedWhileTheDeviceIsAway()
+    {
+        (ModelService service, HostedRealtimeModel model) = Host();
+        using (service)
+        await using (model)
+        {
+            var (thinker, gate) = ((Thinker)service.Model, new ComputeGate());
+            Assert.NotNull(service.EngineHost.TryGetEngine());
+            service.EngineHost.ComputeGate = gate;
+            var request = new RealtimeReplyRequest { History = [Spoken(3.2, 1)], Speaks = true };
+            gate.Close();
+            int before = thinker.Encodes;
+            Task judging = model.JudgeTurnAsync(request.History[0].AudioPaths[0], null, null, request, CancellationToken.None), hearing = Hear(model, request),
+                reading = model.ReadAheadAsync(request, CancellationToken.None);
+            await Task.Delay(300);
+            Assert.Equal(before, thinker.Encodes);
+            gate.Open();
+            await Task.WhenAll(judging, hearing, reading).WaitAsync(TimeSpan.FromMinutes(2));
+            Assert.InRange(thinker.Encodes, before + 3, int.MaxValue);
         }
     }
 
@@ -270,12 +447,12 @@ public sealed partial class SophonV2ReplyTests(SophonV2SyntheticCompanion files,
             PrefixTree tree = engine.RadixCache.Tree;
             int[] Left() => tree.PayloadKeys.Select(key => tree.TryGetNodeByKey(key, out RadixNode node) ? node.ScopeIx : 0).Where(scope => scope != 0)
                 .GroupBy(scope => scope).Select(states => states.Count()).ToArray();
-            int[] both = Left();
-            Assert.Equal(2, both.Length);
+            // (The requests that speak and those that think have a scope each.)
+            Assert.Equal(4, Left().Length);
 
             await first.DisposeAsync();
             await engine.WhenStepSettledAsync();
-            Assert.Contains(Assert.Single(Left()), both);
+            Assert.Equal(2, Left().Length);
 
             // The other one goes on from where it was, and what they share is there for the next.
             (int Prompt, int Reused)[] conversation = _log.Requests("reads ahead").TakeLast(2).ToArray();

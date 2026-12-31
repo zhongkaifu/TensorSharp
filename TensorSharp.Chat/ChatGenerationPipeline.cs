@@ -318,9 +318,15 @@ namespace TensorSharp.Server
         /// from its beginning.</summary>
         public string ReplyPrefix { get; set; }
 
-        /// <summary>A reply in a live conversation: it is begun before it is sure that the user has said it all, and stops where they
+        /// <summary>A request of a live conversation: a reply is begun before it is sure that the user has said it all, and stops where they
         /// speak over it. That one is dropped is no trouble to log as such.</summary>
         public bool IsLive { get; set; }
+
+        /// <summary>Somebody waits for this many first tokens (<see cref="SequenceState.UrgentTokens"/>).</summary>
+        public int UrgentTokens { get; set; }
+
+        /// <summary>Or for the next one, whenever this says so (<see cref="SequenceState.IsWaitedFor"/>).</summary>
+        public Func<bool> IsWaitedFor { get; set; }
 
         /// <summary>The LoRA adapter the request resolved (<c>ModelService.TryResolveLora</c>),
         /// or null for the base model. Every generation of the turn, including skill-loop
@@ -541,7 +547,7 @@ namespace TensorSharp.Server
             }
             // Until this request is submitted, an idle engine holds the step that would start the requests already submitted
             // (at most a few milliseconds), so requests sent together prefill together (InferenceEngine.BeginPreparation).
-            using var preparing = new PreparationHold(engine);
+            using var preparing = new PreparationHold(engine, turnContext?.IsLive == true);
             var enginePoolStats = engine.PoolStats;
             long engineCapacityLong = (long)enginePoolStats.totalBlocks * enginePoolStats.blockSize;
             int engineContextLimit = (int)Math.Min(int.MaxValue, engineCapacityLong);
@@ -739,6 +745,7 @@ namespace TensorSharp.Server
                 //
                 // A model whose encoder has a device stream of its own names a separate lock
                 // (ModelBase.MediaPreparationLock): preparation then runs beside engine steps.
+                await MayEncodeAsync(model, cancellationToken).ConfigureAwait(false);
                 object preparationLock = model.MediaPreparationLock;
                 mediaPreparation = MediaPreparationRecord.Begin(renderHistory);
                 GpuLockWaiters.Enter(preparationLock);
@@ -957,6 +964,12 @@ namespace TensorSharp.Server
                 QuestionTokens = QuestionTokensOf(model.Tokenizer, renderHistory, inputTokens),
                 AnswerOpensUnseen = ChatProtocolRegistry.For(arch)?.ReplyOpensUnseen(enableThinking, recordedSuffix) == true,
                 SuppressedTokens = NeverClosesAgain(model, model.Tokenizer, inputTokens),
+                IsLive = turnContext.IsLive,
+                // (A user who goes on speaking has their reply begun again, from what was before their words.)
+                KeptPrefixTokens = turnContext.IsLive && mediaSpans is { Count: > 0 } ? mediaSpans[^1].Start : 0,
+                Priority = turnContext.IsLive ? LivePriority : 0,
+                UrgentTokens = turnContext.UrgentTokens,
+                IsWaitedFor = turnContext.IsWaitedFor,
             };
             RecordPromptRender(requestTelemetry, renderStartUtc, seq.SubmittedAt, mediaPreparation);
             // Lets the engine link its optional per-step spans to this request. Never a parent
@@ -1394,8 +1407,14 @@ namespace TensorSharp.Server
         /// default 512 frames). Updates carry each frame's PCM as it is decoded, then the codec's tail, then a terminal
         /// update (prompt tokens, frames, timings, the finish reason).
         /// </summary>
-        public async IAsyncEnumerable<ChatStreamUpdate> SpeechSynthesisStreamAsync(string text,
-            TensorSharp.Models.Audio.SpeechSynthesisOptions options, [EnumeratorCancellation] CancellationToken cancellationToken)
+        public IAsyncEnumerable<ChatStreamUpdate> SpeechSynthesisStreamAsync(string text,
+            TensorSharp.Models.Audio.SpeechSynthesisOptions options, CancellationToken cancellationToken)
+            => SpeechSynthesisStreamAsync(text, options, isWaitedFor: null, cancellationToken);
+
+        /// <param name="isWaitedFor">Of a live conversation's reply (<see cref="LivePriority"/>): whether its listener waits for the speech
+        /// (<see cref="SequenceState.IsWaitedFor"/>). Else null.</param>
+        private async IAsyncEnumerable<ChatStreamUpdate> SpeechSynthesisStreamAsync(string text,
+            TensorSharp.Models.Audio.SpeechSynthesisOptions options, Func<bool> isWaitedFor, [EnumeratorCancellation] CancellationToken cancellationToken)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(text);
             options ??= new TensorSharp.Models.Audio.SpeechSynthesisOptions();
@@ -1434,6 +1453,8 @@ namespace TensorSharp.Server
                 cacheBreakpoints: Array.Empty<int>())
             {
                 StepDriver = driver,
+                Priority = isWaitedFor != null ? LivePriority : 0,
+                IsWaitedFor = isWaitedFor,
             };
             InferenceRequestHandle handle;
             try
@@ -2594,6 +2615,10 @@ namespace TensorSharp.Server
             return common < sharedPrefixTokens ? new[] { common } : Array.Empty<int>();
         }
 
+        /// <summary>What a request brings is encoded before the engine sees it: like the engine's steps, that waits until the host has the device
+        /// (<see cref="ModelBase.ComputeGate"/>).</summary>
+        private static Task MayEncodeAsync(ModelBase model, CancellationToken cancellationToken) => model.ComputeGate?.WaitAsync(cancellationToken) ?? Task.CompletedTask;
+
         /// <summary>
         /// How many leading tokens of this request's shared prefix the shared prefix of another recent request has too, where
         /// the two part before their ends: conversations whose system texts differ (a date, a working directory, another task)
@@ -2612,15 +2637,7 @@ namespace TensorSharp.Server
             List<int>[] recent;
             lock (cache.Gate)
                 recent = cache.Renders.Values.ToArray();
-            int longest = 0;
-            foreach (List<int> other in recent)
-            {
-                int same = 0, limit = Math.Min(other.Count, sharedPrefixTokens);
-                while (same < limit && other[same] == promptTokens[same]) same++;
-                if (same < sharedPrefixTokens) longest = Math.Max(longest, same);
-            }
-            longest -= longest % SequenceState.RelatedPrefixStep;
-            return longest >= SequenceState.MinRelatedPrefixTokens ? longest : 0;
+            return recent.Select(other => SequenceState.RelatedPrefix(promptTokens, other, sharedPrefixTokens)).DefaultIfEmpty().Max();
         }
 
         /// <summary>

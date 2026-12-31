@@ -89,6 +89,37 @@ public sealed class ReplySpeakerLeadCapTests
     }
 
     [Fact]
+    public async Task TheVoiceRunsShortWhereItsListenerHasNextToNothingLeftToHear()
+    {
+        double now = 0;
+        var calls = new List<int>();
+        using var speaker = new ReplySpeaker((piece, index, ct) => FiveSeconds(piece, index, calls, ct),
+            new SpeechTextSegmenter(firstPieceMinChars: 0), CancellationToken.None, null, () => now);
+        Assert.True(speaker.RunsShort); // (There is nothing to hear yet.)
+        speaker.Say("The first sentence. The");
+        await Until(() => speaker.Samples == 5 * 24000, "the first piece spoken");
+        Assert.False(speaker.RunsShort);
+        now = 4500;
+        Assert.False(speaker.RunsShort);
+        now = 4700;
+        Assert.True(speaker.RunsShort);
+        now = 10_900;
+        Assert.True(speaker.RunsShort);
+        // Nobody waits word for word any more where none has come for so long.
+        now = 11_100;
+        Assert.False(speaker.RunsShort);
+        now = 20_000;
+        Assert.False(speaker.RunsShort);
+        speaker.Say(" second sentence. The third");
+        await Until(() => speaker.Samples == 10 * 24000, "the second piece spoken");
+        Assert.False(speaker.RunsShort);
+        now = 24_700;
+        Assert.True(speaker.RunsShort);
+        speaker.Complete();
+        await speaker.Completion.WaitAsync(Patience);
+    }
+
+    [Fact]
     public void TheWebChatCapsItsSpeechAtThreeSeconds()
     {
         Assert.Equal(3.0, ReplySpeaker.DefaultMaxLeadSeconds);

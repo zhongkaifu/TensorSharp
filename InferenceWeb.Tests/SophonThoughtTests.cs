@@ -13,6 +13,7 @@ using System.Text;
 using TensorSharp;
 using TensorSharp.Models.Audio;
 using TensorSharp.Models.Sophon;
+using TensorSharp.Server.Realtime;
 using TensorSharp.Runtime;
 using Xunit;
 
@@ -25,17 +26,62 @@ public sealed class SophonThoughtTests
 
     private static readonly int[][] s_letters = { new[] { 1, 11 }, new[] { 2 }, new[] { 3 }, new[] { 4 } };
 
+    /// <summary>Two numbers with an operator between them: what follows is their result. Null: the text's end may still become that.</summary>
+    [Theory]
+    [InlineData("327加48等于375。", true)]
+    [InlineData("327 乘以 48", true)]
+    [InlineData("三百二十七乘四十八", true)]
+    [InlineData("23 times 17 is 391.", true)]
+    [InlineData("Sure, 23 Multiplied by 17", true)]
+    [InlineData("Twenty plus five", true)]
+    [InlineData("1,500 + 2.5", true)]
+    [InlineData("12 / 4", true)]
+    [InlineData("12÷4", true)]
+    [InlineData("327", null)]
+    [InlineData("327 ", null)]
+    [InlineData("327 t", null)]
+    [InlineData("327 multiplied", null)]
+    [InlineData("327加", null)]
+    [InlineData("327 加上 ", null)]
+    [InlineData(" “327", null)]
+    [InlineData("Sure, 327", false)]
+    [InlineData("Sure, 327 ", false)]
+    [InlineData("Sure, 327 times", null)]
+    [InlineData("Sure, 327 times 48", true)]
+    [InlineData("It is Thursday, December 31st, 2026", false)]
+    [InlineData("It's 9", false)]
+    [InlineData("I'll put the three", false)]
+    [InlineData("我来帮你写一", false)]
+    [InlineData("It's 9:44 PM on the 30th,", false)]
+    [InlineData("今天是2026年12月30日，", false)]
+    [InlineData("一起加油，", false)]
+    [InlineData("It takes 10-15 minutes, ", false)]
+    [InlineData("They are open 24/7 for you.", false)]
+    [InlineData("I have told you 3 times already.", false)]
+    [InlineData("There are three files in it.", false)]
+    [InlineData("", false)]
+    public void ASumIsToldFromItsTerms(string text, bool? worksOut) => Assert.Equal(worksOut, Policy.WorksOut(text));
+
     /// <summary>The project's prompts (prompts/system.txt and prompts/about.txt), byte for byte.</summary>
     [Fact]
     public void ThePromptsAreTheProjects()
     {
         static string Hash(string text) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
         Assert.Equal("ec0cd9ab1e667dae3a030bce78db42a2c0ff2af876810e6eefdf4da79e0ef4e1", Hash(SophonPrompts.SystemV2));
+        Assert.Equal(SophonPrompts.SystemV2, Policy.SystemPrompt);
+        // (Nothing has to tell a conclusion apart in a reply that is written after its thought: it is all in the user's language.)
+        Assert.Contains($"say it right away as \"{Policy.Concludes}\" followed by the option letter or word.", SophonPrompts.SystemV2, StringComparison.Ordinal);
+        Assert.Contains("tell the user right away, in their own language, what the answer is: the option letter or word.", SophonPrompts.WrittenV2, StringComparison.Ordinal);
+        Assert.DoesNotContain(Policy.Concludes, SophonPrompts.WrittenV2, StringComparison.Ordinal);
         Assert.Equal("4e810e542bef7577eda3c3365d3843e8224a1518a39ee213c455159706ee8555", Hash(Policy.Facts));
-        Assert.Equal(SophonPrompts.SystemV2, SophonRelease.V2.System("zh"));
-        Assert.Equal(SophonPrompts.SystemV2, SophonRelease.V2.System(null));
+        Assert.Equal(SophonPrompts.WrittenV2, SophonRelease.V2.System("zh"));
+        Assert.Equal(SophonPrompts.WrittenV2, SophonRelease.V2.System(null));
+        Assert.Equal("en", SpokenLanguage.Of(SophonPrompts.SystemV2));   // (what a first turn's language is compared with where a client adds its own)
         Assert.StartsWith("You are Sophon", SophonRelease.V2.Assistant, StringComparison.Ordinal);
         Assert.Null(SophonRelease.Flash.Assistant);
+        // It follows its user by itself, but not under a client's instructions.
+        Assert.Null(SophonRelease.V2.LanguageChange("zh", false));
+        Assert.StartsWith("（用户现在说的是中文。", SophonRelease.V2.LanguageChange("zh", true), StringComparison.Ordinal);
         // The first release does not think while it speaks.
         Assert.Null(SophonRelease.Flash.Thought);
     }
@@ -87,6 +133,82 @@ public sealed class SophonThoughtTests
         int at = Policy.Conclusion(text);
         if (conclusion == null) Assert.Equal(-1, at);
         else Assert.StartsWith(conclusion, text[at..].TrimStart(), StringComparison.Ordinal);
+    }
+
+    /// <summary>A conclusion in the words of another language is one as well: a reply that goes on has said it.</summary>
+    [Theory]
+    [InlineData("zh")]
+    [InlineData("de")]
+    [InlineData("es")]
+    [InlineData("fr")]
+    [InlineData("it")]
+    [InlineData("pt")]
+    [InlineData("ja")]
+    [InlineData("ko")]
+    [InlineData("ru")]
+    public void WhatAnotherLanguageConcludesWithIsRecognized(string language)
+    {
+        Assert.NotEqual(-1, Policy.Conclusion($"… {Policy.ConcludesIn(language)} B"));
+        Assert.NotEqual(-1, Policy.Conclusion(Policy.Concludes + " B"));
+        Assert.Contains(Policy.ConcludesIn(language), Policy.Answers);
+        Assert.Contains(Policy.Concludes, Policy.Answers);
+        Assert.Null(Policy.ConcludesIn("en"));
+    }
+
+    [Theory]
+    [InlineData("I'll work that out for you. It will be", "I'll work that out for you.")]
+    [InlineData("Let me count them, one by one", "Let me count them,")]
+    [InlineData("I'll work that out for you", "")]
+    [InlineData("I'll work out 1,250 over 2.5. That", "I'll work out 1,250 over 2.5.")]
+    [InlineData("I'll count from 6:45", "")]
+    [InlineData("我来算一下到6:45还有多久。还", "我来算一下到6:45还有多久。")]
+    [InlineData("I'll work on that file.", "")]
+    [InlineData("Let me look at the counter.", "")]
+    [InlineData("I think that it rains.", "")]
+    [InlineData("好的，我来算一下。所以", "好的，我来算一下。")]
+    [InlineData("让我仔细梳理一下这个逻辑关系。", "让我仔细梳理一下这个逻辑关系。")]
+    [InlineData("我来数一下，", "我来数一下，")]
+    [InlineData("我来处理一下。", "")]
+    [InlineData("我去查一下数据。", "")]
+    [InlineData("", "")]
+    public void WhoSaysThatItThinksMust(string text, string said) => Assert.Equal(said, text[..Policy.SaysItThinks(text)]);
+
+    /// <summary>Whatever a model says over and over, looking through it takes no time to speak of.</summary>
+    [Fact]
+    public async Task RepeatedWordsTakeNoLongerThanOthers()
+    {
+        string[] texts = [.. new[] { "当然可以", "当然可以，", "好的，没问题，", "明白了", "sure, of course, ", "all right, ", "I'll work ", "我来算一下，", "3, " }
+            .Select(words => string.Concat(Enumerable.Repeat(words, 100)))];
+        await Task.Run(() =>
+        {
+            foreach (string text in texts)
+            {
+                Assert.InRange(Policy.Announces(text), 0, text.Length);
+                Assert.InRange(Policy.SaysItThinks(text), 0, text.Length);
+                Assert.NotNull(Policy.Remembered(text));
+            }
+        }).WaitAsync(RealtimeTalk.Patience);
+    }
+
+    /// <summary>What its server had a reply say while it thought is not among the model's own words when it reads that later.</summary>
+    [Theory]
+    [InlineData("I'll work that out for you.   I'm still thinking. Bear with me. So the answer is Friday.", "I'll work that out for you. So the answer is Friday.")]
+    [InlineData("我来算一下。  我还在想。  所以答案是15696。", "我来算一下。  所以答案是15696。")]
+    [InlineData("我来算一下。我还在想。请再等一下。还需要一点时间。", "我来算一下。")]
+    [InlineData("  It is  a quarter past eight. ", "  It is  a quarter past eight. ")]
+    [InlineData(" I'm still thinking.", " I'm still thinking.")]
+    [InlineData("", "")]
+    public void AReplyIsRememberedWithoutItsWaiting(string said, string remembered)
+    {
+        Assert.Equal(remembered, Policy.Remembered(said));
+        var history = new List<ChatMessage>
+        {
+            new() { Role = "user", Content = said }, new() { Role = "assistant", Content = said, ToolCalls = [new ToolCall { Name = "look_up" }] }, new() { Role = "assistant" },
+        };
+        List<ChatMessage> read = HostedRealtimeModel.Remembered(history, Policy.Remembered);
+        Assert.Equal((said, remembered, "", "look_up"), (read[0].Content, read[1].Content, read[2].Content, Assert.Single(read[1].ToolCalls).Name));
+        Assert.Equal(said, history[1].Content);
+        Assert.Equal(said == remembered, ReferenceEquals(history[1], read[1]));
     }
 
     [Theory]

@@ -6,12 +6,14 @@
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Channels;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using TensorSharp.Models;
 using TensorSharp.Models.Audio;
+using TensorSharp.Models.Sophon;
 using TensorSharp.Models.Lfm3;
 using TensorSharp.Runtime.Scheduling;
 using TensorSharp.Runtime.Speculative;
@@ -49,6 +51,8 @@ public sealed class LiveReplyTests : IDisposable
         }
 
         public string Script { get; init; } = "";
+        /// <summary>What it writes, where that depends on the prompt: given all of that and what stands after its '»', the whole of the latter.</summary>
+        public Func<string, string, string> Writes { get; init; }
         public bool Loaded { get; init; } = true;
         /// <summary>It has a prompt for spoken conversations.</summary>
         public bool Prompted { get; init; }
@@ -63,8 +67,18 @@ public sealed class LiveReplyTests : IDisposable
         public override bool SupportsCrossSequenceKvReuse => false;
         public override string KVStateFingerprint => "live-reply";
         public override long ComputeKVBlockByteSize(int tokenCount) => 4L * tokenCount;
-        public override bool TryExtractKVBlock(int start, int count, Span<byte> destination) => true;
-        public override bool TryInjectKVBlock(int start, int count, ReadOnlySpan<byte> source) => true;
+        public override bool TryExtractKVBlock(int start, int count, Span<byte> destination)
+        {
+            MemoryMarshal.Cast<char, byte>(_fed.ToString(start, count).AsSpan()).CopyTo(destination);
+            return true;
+        }
+
+        public override bool TryInjectKVBlock(int start, int count, ReadOnlySpan<byte> source)
+        {
+            _fed.Length = start;
+            _fed.Append(MemoryMarshal.Cast<byte, char>(source)[..count]);
+            return true;
+        }
 
         protected override float[] ForwardCore(int[] tokens)
         {
@@ -73,7 +87,8 @@ public sealed class LiveReplyTests : IDisposable
             if (tokens.Length > 1) Prompts.Enqueue(text);
             var logits = new float[0x10000];
             logits[CharTokenizer.End] = 5;
-            logits[said.Length < Script.Length && Script.StartsWith(said, StringComparison.Ordinal) ? Script[said.Length] : CharTokenizer.End] = 10;
+            string script = Writes?.Invoke(text, said) ?? Script;
+            logits[said.Length < script.Length && script.StartsWith(said, StringComparison.Ordinal) ? script[said.Length] : CharTokenizer.End] = 10;
             return logits;
         }
 
@@ -90,7 +105,7 @@ public sealed class LiveReplyTests : IDisposable
         public SpeechReplyDriver CreateSpeechDriver(IReadOnlyList<int> promptTokens, SpeechReplyOptions options) => throw new NotSupportedException();
         public SpeechReplyPath SpeechReplyPathFor(string language) => SpeechReplyPath.Streamed;
         public string SpokenReplySystemPrompt(string language) => Prompted ? $"Speak {language ?? "as I do"}." : null;
-        public string LanguageChangeNote(string language) => $"(the {language})";
+        public string LanguageChangeNote(string language, bool instructed) => $"(the {language})";
         public string SpeechLanguageOf(string text, string preferred) => Prompted ? Lfm3SpeechPrompt.SpeechLanguageOf(text, preferred) : preferred;
 
         public ISpokenText SpeakText(SpeechReplyOptions options)
@@ -123,7 +138,8 @@ public sealed class LiveReplyTests : IDisposable
         }
 
         public void Retract(string text) { lock (_text) _text.Append("<-").Append(text); }
-        public void EndPassage() { lock (_text) _text.Append('|'); }
+        // (One that has ended does not end again.)
+        public void EndPassage() { lock (_text) if (_text is { Length: > 0 } && _text[^1] != '|') _text.Append('|'); }
         public void Complete() => _audio.Writer.TryComplete();
         public bool IsWaiting => true;
         public void Dispose() => _audio.Writer.TryComplete();
@@ -132,20 +148,21 @@ public sealed class LiveReplyTests : IDisposable
     private sealed class CharTokenizer(bool reasons = false) : ITokenizer
     {
         public const int End = 1;
-        public const char Open = '\u0002', Close = '\u0003';
+        public const char Open = '\u0002', Close = '\u0003', Call = '\u0004';
 
         public string[] Vocab { get; } = Enumerable.Range(0, 0x10000).Select(i => i switch
         {
             End => "<|im_end|>",
             Open when reasons => "<think>",
             Close when reasons => "</think>",
+            Call when reasons => "<tool_call>",
             _ => ((char)i).ToString(),
         }).ToArray();
         public int VocabSize => 0x10000;
         public int BosTokenId => -1;
         public int[] EosTokenIds => new[] { End };
         public bool IsEos(int id) => id == End;
-        public int LookupToken(string token) => reasons && token is "<think>" or "</think>" ? Array.IndexOf(Vocab, token) : -1;
+        public int LookupToken(string token) => reasons && token is "<think>" or "</think>" or "<tool_call>" ? Array.IndexOf(Vocab, token) : -1;
         public List<int> Encode(string text, bool addSpecial = true) => text.Select(c => (int)c).ToList();
         public string Decode(List<int> tokens) => string.Concat(tokens.Select(id => Vocab[id]));
         public void AppendTokenBytes(int token, List<byte> bytes) => bytes.AddRange(Encoding.UTF8.GetBytes(Vocab[token]));
@@ -160,14 +177,14 @@ public sealed class LiveReplyTests : IDisposable
 
     private async Task<(ScriptedSpeaker Model, List<ChatStreamUpdate> Updates)> Reply(RealtimeReplyRequest request, string script, string architecture = "qwen3", bool speaks = true,
         string template = null, SpeechReplyOptions spoken = null, Func<string, CancellationToken, Task<string>> languageOf = null, ILogger log = null,
-        SpokenThoughtPolicy thought = null)
+        SpokenThoughtPolicy thought = null, Func<string, string, string> writes = null)
     {
         ScriptedSpeaker model = null;
         using var lifecycle = new ModelLifecycleService(NullLogger.Instance, (path, backend, tp, draft) =>
         {
             model = new ScriptedSpeaker(path, architecture)
             {
-                Script = script, Loaded = speaks, Prompted = spoken != null, SpokenThought = thought, Reasons = template?.Contains(CharTokenizer.Close) == true,
+                Script = script, Writes = writes, Loaded = speaks, Prompted = spoken != null, SpokenThought = thought, Reasons = template?.Contains(CharTokenizer.Close) == true,
             };
             model.Config.ChatTemplate = template;
             return model;
@@ -177,7 +194,7 @@ public sealed class LiveReplyTests : IDisposable
         {
             SchedulerConfigOverride = new SchedulerConfig
             {
-                BlockSize = 2, NumBlocks = 512, MaxNumRunningSequences = 2, MaxNumBatchedTokens = 256, MaxPrefillChunkSize = 256, SoloPrefillChunkSize = 256,
+                BlockSize = 2, NumBlocks = 2048, MaxNumRunningSequences = 2, MaxNumBatchedTokens = 256, MaxPrefillChunkSize = 256, SoloPrefillChunkSize = 256,
                 EnablePrefixCaching = false, Speculation = SpeculationOptions.Disabled,
             },
         };
@@ -242,7 +259,7 @@ public sealed class LiveReplyTests : IDisposable
         var (model, updates) = await Reply(new RealtimeReplyRequest { History = Ask("Weather?"), Speaks = true, Tools = Weather }, "Let me check." + WeatherCall);
         Assert.StartsWith("[get_weather]", Assert.Single(model.Prompts));
         Assert.Equal("Let me check.", Words(updates));
-        Assert.Equal("Let me check.||", Assert.Single(model.Spoken).Text);
+        Assert.Equal("Let me check.|", Assert.Single(model.Spoken).Text);
         ToolCall made = Assert.Single(updates.SelectMany(update => update.ParsedToolCalls ?? new List<ToolCall>()));
         Assert.Equal("get_weather", made.Name);
         Assert.Equal("Paris", made.Arguments["city"].ToString());
@@ -255,9 +272,9 @@ public sealed class LiveReplyTests : IDisposable
     private const string WeatherCall = "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>";
 
     [Theory]
-    [InlineData("", true, "zh: one moment.|<call>|")]
-    [InlineData("\n", true, "zh: one moment.|<call>|")]
-    [InlineData("Let me see.", true, "Let me see.|<call>|")]
+    [InlineData("", true, "zh: one moment.|<call>")]
+    [InlineData("\n", true, "zh: one moment.|<call>")]
+    [InlineData("Let me see.", true, "Let me see.|<call>")]
     [InlineData("", false, "<call>")]
     public async Task AUserIsToldThatAFunctionIsCalledBeforeTheCallIsWritten(string before, bool speaks, string expected)
     {
@@ -271,6 +288,320 @@ public sealed class LiveReplyTests : IDisposable
         // The passage ends with the words, not with the call.
         if (speaks) Assert.Equal(expected.Replace("<call>", ""), Assert.Single(model.Spoken).Text.Trim('\n'));
         Assert.Single(updates.SelectMany(update => update.ParsedToolCalls ?? new List<ToolCall>()));
+    }
+
+    /// <summary>A reply that may call functions is written without a thought until its model asks for one, with a function that nobody else hears of:
+    /// then a request thinks about what the user said, and the reply goes on from its words once there is a thought.</summary>
+    [Theory]
+    [InlineData(true, "")]
+    [InlineData(true, "Let me think.")]
+    [InlineData(false, "Let me think.")]
+    public async Task AReplyThatMayCallFunctionsThinksWhenItsModelWantsTo(bool speaks, string before)
+    {
+        string open = CharTokenizer.Open.ToString(), close = CharTokenizer.Close.ToString();
+        string template = "{%- if tools %}[{% for tool in tools %}{{- tool.function.name + ',' }}{%- endfor %}]{%- endif %}{%- for message in messages %}{{- message.role + ':' + message.content + ';' }}"
+            + "{%- endfor %}{%- if add_generation_prompt %}{{- '»" + open + "\\n' }}{%- if not enable_thinking %}{{- '\\n" + close + "\\n\\n' }}{%- endif %}{%- endif %}";
+        SpokenThoughtPolicy policy = SophonThoughts.Policy with
+        {
+            Opening = open + "\n", Closing = "\n" + close + "\n\n", ClosingToken = close, Facts = "Facts.", CallNotice = _ => "(A function is called.)",
+        };
+        const string thought = "Thirty-two rows of ten and a half dozen more make 326.";
+        string Writes(string prompt, string said)
+        {
+            int closed = said.IndexOf(CharTokenizer.Close);
+            if (closed < 0) return open + "\n" + thought + "\n" + close;
+            while (++closed < said.Length && said[closed] == '\n') { }
+            string so = said[..closed];
+            return prompt.StartsWith("[get_weather,think,]", StringComparison.Ordinal) ? so + before + "<tool_call>\n{\"name\": \"think\", \"arguments\": {}}\n</tool_call>"
+                : so + (before.Length > 0 ? before : "Let me count.") + (said.Contains(thought + "\n" + close) ? " There are 326 of them." : "");
+        }
+        // What the thought is told of the conversation, where there is something.
+        string told = speaks ? null : " It is noon.\n";
+        var (model, updates) = await Reply(new RealtimeReplyRequest { History = Ask("How many?"), Speaks = speaks, Tools = Weather, LikelyLanguage = "en", ReasoningInstructions = told },
+            "", "qwen35", template: template, thought: policy, writes: Writes);
+
+        string first = before.Length > 0 ? before : "Let me count.";
+        Assert.Equal(first + " There are 326 of them.", Words(updates));
+        Assert.DoesNotContain(updates, update => update.ParsedToolCalls is { Count: > 0 });
+        Assert.Single(updates, update => update.Done);
+        // (With the white space around it.)
+        Assert.InRange(updates[^1].ReasoningTokens, thought.Length, thought.Length + 2);
+        // What thinks and what speaks from the thought know nothing of functions.
+        Assert.Contains(model.Prompts, prompt => prompt.TrimEnd('\n') == $"system:Facts.{(told == null ? "" : "\n\nIt is noon.")};user:How many?;»{open}");
+        Assert.Contains($"user:How many?;»{open}\n[think-level: 1]\n{thought}\n{close}\n\n{first}", model.Prompts);
+        // One that has said something is heard to the end of that. One that has not says first that it thinks.
+        if (before.Length == 0) Assert.Contains($"user:How many?;»{open}\n[think-level: 1]\n{close}\n\nLet me", model.Prompts);
+        else if (speaks) Assert.StartsWith(before + "|", Assert.Single(model.Spoken).Text);
+    }
+
+    /// <summary>What has been thought about may still have to be done: where the model would call a function then, the reply goes on as one that can. It does not
+    /// think again.</summary>
+    [Theory]
+    [InlineData(true, " That makes two days.", "get_weather", "Let me count. That makes two days.", 1)]
+    [InlineData(false, " That makes two days.", "get_weather", "Let me count. That makes two days.", 1)]
+    [InlineData(true, "", "get_weather", "Let me count.", 1)]
+    [InlineData(false, "", "get_weather", "Let me count.", 1)]
+    [InlineData(true, " That makes two days.", "think", "Let me count. That makes two days.", 0)]
+    public async Task WhatWasThoughtAboutMayStillCallAFunction(bool speaks, string answer, string function, string expected, int calls)
+    {
+        string open = CharTokenizer.Open.ToString(), close = CharTokenizer.Close.ToString();
+        string template = "{%- if tools %}[{% for tool in tools %}{{- tool.function.name + ',' }}{%- endfor %}]{%- endif %}{%- for message in messages %}{{- message.role + ':' + message.content + ';' }}"
+            + "{%- endfor %}{%- if add_generation_prompt %}{{- '»" + open + "\\n' }}{%- if not enable_thinking %}{{- '\\n" + close + "\\n\\n' }}{%- endif %}{%- endif %}";
+        SpokenThoughtPolicy policy = SophonThoughts.Policy with
+        {
+            Opening = open + "\n", Closing = "\n" + close + "\n\n", ClosingToken = close, Facts = "Facts.", CallNotice = _ => "(A function is called.)",
+        };
+        const string thought = "Today is the thirtieth.", first = "Let me count.";
+        static string Call(string name) => CharTokenizer.Call + "\n{\"name\": \"" + name + "\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>";
+        bool hasThought = false;
+        string Writes(string prompt, string said)
+        {
+            int closed = said.IndexOf(CharTokenizer.Close);
+            if (closed < 0) return open + "\n" + thought + "\n" + close;
+            while (++closed < said.Length && said[closed] == '\n') { }
+            string so = said[..closed];
+            if (prompt.StartsWith("[get_weather,think,]", StringComparison.Ordinal)) return so + first + (hasThought ? answer + Call(function) : Call("think"));
+            // One that knows the thought would call the function.
+            if (!said.Contains(thought + "\n" + close, StringComparison.Ordinal)) return so + first;
+            hasThought = true;
+            return so + first + answer + Call(function);
+        }
+        var (model, updates) = await Reply(new RealtimeReplyRequest { History = Ask("How many?"), Speaks = speaks, Tools = Weather, LikelyLanguage = "en" }, "", "qwen35",
+            template: template, thought: policy, writes: Writes);
+
+        Assert.Equal(expected, Words(updates));
+        Assert.Equal(Enumerable.Repeat("get_weather", calls), updates.SelectMany(update => update.ParsedToolCalls ?? new List<ToolCall>()).Select(call => call.Name));
+        Assert.Single(updates, update => update.Done);
+        Assert.InRange(updates[^1].ReasoningTokens, thought.Length, thought.Length + 2);
+        if (speaks) Assert.DoesNotContain("tool_call", Assert.Single(model.Spoken).Text);
+    }
+
+    [Fact]
+    public async Task WhatACallBringsComesBeforeAThought()
+    {
+        static ToolCall Call(string name) => new() { Name = name, Arguments = new() };
+        static async IAsyncEnumerable<ChatStreamUpdate> Told(params ChatStreamUpdate[] updates)
+        {
+            foreach (ChatStreamUpdate update in updates) yield return update;
+            await Task.CompletedTask;
+        }
+        static ChatStreamUpdate Calls(params string[] names) => ChatStreamUpdate.Parsed(null, null, names.Select(Call).ToList());
+        async Task<string> All(params ChatStreamUpdate[] updates)
+        {
+            var told = new StringBuilder();
+            await foreach (ChatStreamUpdate update in ChatGenerationPipeline.UntilItThinksAsync(Told(updates), new SpokenThoughtPolicy { ThinkFunction = new ToolFunction { Name = "think" } },
+                new RealtimeReplyRequest { History = Ask("What?") }, said => Told(ChatStreamUpdate.Parsed($"(thinks after '{said}')", null, null)), CancellationToken.None))
+                told.Append(update.Piece).AppendJoin("", (update.ParsedToolCalls ?? Array.Empty<ToolCall>()).Select(call => $"<{call.Name}>"));
+            return told.ToString();
+        }
+        ChatStreamUpdate Says(string words) => ChatStreamUpdate.Parsed(words, null, null);
+
+        Assert.Equal("Well, so.(thinks after 'Well, so.')", await All(Says("Well,"), Says(" so."), Calls("think"), Says("never said")));
+        Assert.Equal("(thinks after '')", await All(Calls("think", "look_up")));
+        Assert.Equal("Well.<look_up> There.", await All(Says("Well."), Calls("look_up", "think"), Says(" There.")));
+        Assert.Equal("Well.<look_up>", await All(Says("Well."), Calls("look_up"), Calls("think")));
+        Assert.Equal("Well.", await All(Says("Well.")));
+
+        // The client's own function of that name is the client's.
+        var policy = new SpokenThoughtPolicy { ThinkFunction = new ToolFunction { Name = "think" } };
+        Assert.Equal(new[] { "get_weather", "think" }, ChatGenerationPipeline.FunctionsOf(Weather, policy).Select(tool => tool.Name));
+        Assert.Single(Weather);
+        var own = new List<ToolFunction> { new() { Name = "think" } };
+        Assert.Same(own, ChatGenerationPipeline.FunctionsOf(own, policy));
+        Assert.Same(Weather, ChatGenerationPipeline.FunctionsOf(Weather, new SpokenThoughtPolicy()));
+        Assert.Same(Weather, ChatGenerationPipeline.FunctionsOf(Weather, null));
+    }
+
+    /// <summary>A reply that goes on and on after its first sentence explains something: it is thought about from there on, though its model has not
+    /// asked for that. What it said after that sentence nobody has heard.</summary>
+    [Theory]
+    // It ends soon, or was a word ahead of a call.
+    [InlineData("user", null, "It is a quarter past eight now.| Shall I| go on?", "It is a quarter past eight now. Shall I go on?")]
+    [InlineData("user", null, "I will do that for you.| It takes a while.|<look_up>", "I will do that for you. It takes a while.<look_up>")]
+    [InlineData("user", null, "On it. I will fill in three apples and the name, submit the order,| then tell you its number.|<look_up>",
+        "On it. I will fill in three apples and the name, submit the order, then tell you its number.<look_up>")]
+    // It explains.
+    [InlineData("user", null, "Let us trace the chain of statements.| If the last one tells the truth, then the one before him lies,| which means that the one before that tells the truth as well, and so the| first one does.| So yes.",
+        "Let us trace the chain of statements.(thinks after 'Let us trace the chain of statements.')")]
+    [InlineData("user", null, "我们一步一步来看这个问题吧。|如果最后一个人说的是真话，|那么前面那个人说的就是假话，|所以第一个人说的也是假话，因此答案就是，|是的。",
+        "我们一步一步来看这个问题吧。(thinks after '我们一步一步来看这个问题吧。')")]
+    // It goes on after the user has hummed: from a sentence, and from an explanation.
+    [InlineData("user", "Let us trace the chain of statements.", " If the last one tells the truth, then the one before him lies,| which means that the one before that tells the truth as well, and so the| first one does.| So yes.", "(thinks after '')")]
+    [InlineData("user", "Let us trace the chain of statements. If the last one tells the truth, then the one before him lies, which means that the one before that tells the truth, and so the first", " one does.", "(thinks after '')")]
+    // What came of a function is told as it is.
+    [InlineData("tool", null, "Here is what I have found out for you.| It rains in the morning, and in the| afternoon the sun comes out,| with some wind from the west.",
+        "Here is what I have found out for you. It rains in the morning, and in the afternoon the sun comes out, with some wind from the west.")]
+    public async Task AnExplanationIsThoughtAboutThoughItsModelDidNotAsk(string role, string before, string pieces, string expected)
+    {
+        static async IAsyncEnumerable<ChatStreamUpdate> Told(IEnumerable<ChatStreamUpdate> updates)
+        {
+            foreach (ChatStreamUpdate update in updates) yield return update;
+            await Task.CompletedTask;
+        }
+        var request = new RealtimeReplyRequest { History = [.. Ask("Is it so?"), new ChatMessage { Role = role, Content = "It is so." }], Said = before };
+        IEnumerable<ChatStreamUpdate> reply = pieces.Split('|').Select(piece => piece[0] == '<'
+            ? ChatStreamUpdate.Parsed(null, null, [new ToolCall { Name = piece.Trim('<', '>'), Arguments = new() }]) : ChatStreamUpdate.Parsed(piece, null, null))
+            .Append(new ChatStreamUpdate("", true, 1, 1, 0, 0, 0, 0, "eos"));
+        var told = new StringBuilder();
+        int ends = 0;
+        await foreach (ChatStreamUpdate update in ChatGenerationPipeline.UntilItThinksAsync(Told(reply), SophonThoughts.Policy, request,
+            said => Told([ChatStreamUpdate.Parsed($"(thinks after '{said}')", null, null), new ChatStreamUpdate("", true, 1, 1, 0, 0, 0, 0, "eos")]), CancellationToken.None))
+        {
+            told.Append(update.Piece).AppendJoin("", (update.ParsedToolCalls ?? Array.Empty<ToolCall>()).Select(call => $"<{call.Name}>"));
+            if (update.Done) ends++;
+        }
+        Assert.Equal(expected, told.ToString());
+        Assert.Equal(1, ends);
+    }
+
+    /// <summary>Speech is made of a word once the next one is known. Where the words after a sentence wait it is told that nothing follows, or it would stand still in
+    /// the middle of the last one.</summary>
+    [Theory]
+    [InlineData("It| is| a| quarter| past| eight| now|.| Shall| I| go| on|?", "It is a quarter past eight now.| Shall I go on?")]
+    [InlineData("It| is| a| quarter| past| eight| now|.", "It is a quarter past eight now.")]
+    [InlineData("为什么|电脑|从来|不会|感冒|？|因为它|有太多|窗口|了|。", "为什么电脑从来不会感冒？|因为它有太多窗口了。")]
+    // (That is no sentence's end.)
+    [InlineData("The| ratio| that| you| want| is| 3|.|14|159|,| or| so|.| Is| that| enough|?", "The ratio that you want is 3.14159, or so.| Is that enough?")]
+    [InlineData("I| will| do| that| for| you|.| It| takes| a| while|.|<look_up>", "I will do that for you.| It takes a while.<look_up>")]
+    [InlineData("On| it|.| Now| I| have| to| look| up| what| it| costs|.|\n\n|<look_up>", "On it. Now I have to look up what it costs.|\n\n<look_up>")]
+    // It is thought about from there on.
+    [InlineData("我们一步|一步来看|这个问题吧|。|如果最后一个人说的是真话，|那么前面那个人说的就是假话，|所以第一个人说的也是假话，因此答案就是，|是的。",
+        "我们一步一步来看这个问题吧。|(thinks after '我们一步一步来看这个问题吧。')")]
+    public async Task ASentenceIsSaidToItsEndWhereTheNextOneWaits(string pieces, string expected)
+    {
+        async IAsyncEnumerable<ChatStreamUpdate> Told(IEnumerable<ChatStreamUpdate> updates)
+        {
+            foreach (ChatStreamUpdate update in updates) yield return update;
+            await Task.CompletedTask;
+        }
+        IEnumerable<ChatStreamUpdate> reply = pieces.Split('|').Select(piece => piece[0] == '<'
+            ? ChatStreamUpdate.Parsed(null, null, [new ToolCall { Name = piece.Trim('<', '>'), Arguments = new() }]) : ChatStreamUpdate.Parsed(piece, null, null))
+            .Append(new ChatStreamUpdate("", true, 1, 1, 0, 0, 0, 0, "eos"));
+        var told = new StringBuilder();
+        await foreach (ChatStreamUpdate update in ChatGenerationPipeline.UntilItThinksAsync(Told(reply), SophonThoughts.Policy, new RealtimeReplyRequest { History = Ask("Is it so?") },
+            said => Told([ChatStreamUpdate.Parsed($"(thinks after '{said}')", null, null), new ChatStreamUpdate("", true, 1, 1, 0, 0, 0, 0, "eos")]), CancellationToken.None,
+            () => told.Append('|')))
+            told.Append(update.Piece).AppendJoin("", (update.ParsedToolCalls ?? Array.Empty<ToolCall>()).Select(call => $"<{call.Name}>"));
+        Assert.Equal(expected, told.ToString());
+    }
+
+    /// <summary>Those that waited are given once a call opens: they do not answer. A guess that is all it has said waits until the function has its name: that may be the
+    /// one with which it thinks.</summary>
+    [Theory]
+    [InlineData("It| is| done|,| all| three| files|.|<...>", "It is done, all three files.|")]
+    [InlineData("Three| files|.|<...>", "")]
+    [InlineData("Three| files|.|<...>|<look_up...>", "Three files.")]
+    public async Task WordsThatWaitedAreGivenOnceACallOpens(string pieces, string expected)
+    {
+        async IAsyncEnumerable<ChatStreamUpdate> Told()
+        {
+            foreach (string piece in pieces.Split('|'))
+                yield return piece[0] == '<' ? ChatStreamUpdate.ToolProgress("writing", piece == "<...>" ? null : piece.Trim('<', '>', '.')) : ChatStreamUpdate.Parsed(piece, null, null);
+            await Task.CompletedTask;
+        }
+        var told = new StringBuilder();
+        await foreach (ChatStreamUpdate update in ChatGenerationPipeline.UntilItThinksAsync(Told(), SophonThoughts.Policy, new RealtimeReplyRequest { History = Ask(""), TurnSeconds = 9 },
+            said => throw new InvalidOperationException(said), CancellationToken.None, () => told.Append('|')))
+            told.Append(update.Piece);
+        Assert.Equal(expected.TrimEnd('|'), told.ToString());
+    }
+
+    /// <summary>So are the words before a call once it opens: which function it calls takes its model a while to write.</summary>
+    [Fact]
+    public async Task TheWordsBeforeACallAreSaidToTheirEndOnceItOpens()
+    {
+        string[] pieces = { "Let", " me", " see.", "<tool_call>", "\n{\"name\": \"", "get_weather", "\", \"arguments\": {}}\n</tool_call>" };
+        var told = new StringBuilder();
+        async IAsyncEnumerable<ChatStreamUpdate> Written()
+        {
+            foreach (string piece in pieces)
+            {
+                told.Append($"({Array.IndexOf(pieces, piece)})");
+                yield return ChatStreamUpdate.Text(piece);
+            }
+            await Task.CompletedTask;
+            yield return new ChatStreamUpdate("", true, 1, 1, 0, 0, 0, 0, "eos");
+        }
+        await foreach (ChatStreamUpdate update in ChatGenerationPipeline.TellCallsApartAsync(Written(), "qwen35", Weather, CancellationToken.None, () => told.Append('|')))
+            told.Append(update.Piece).AppendJoin("", (update.ParsedToolCalls ?? Array.Empty<ToolCall>()).Select(call => $"<{call.Name}>"));
+        Assert.StartsWith("(0)Let(1) me(2) see.(3)|(4)(5)", told.ToString());
+        Assert.Contains("(6)<get_weather>", told.ToString());
+    }
+
+    /// <summary>What an answer to a long question concludes in its first sentence, and the result of any sum, is a guess where its model has not thought about it. The
+    /// words ahead of a call are none.</summary>
+    [Theory]
+    // It took long to ask.
+    [InlineData(9, "You| have| 5| musical| instruments|.", "(thinks after '')")]
+    [InlineData(9, "No|,| you| end| up| elsewhere|.| Is| there| more|?", "(thinks after '')")]
+    [InlineData(9, "Looking| at| your| list|,| you| have| 5|.", "Looking at your list, you(thinks after 'Looking at your list, you')")]
+    [InlineData(9, "I| like| them| all|,| and| the| violin| most|.", "I like them all, and the violin most.")]
+    [InlineData(9, "I| will| put| three| files| in| it|.|<...>|<look_up>", "I will put three files in it.<look_up>")]
+    [InlineData(9, "I| will| count| those| seven| things| for| you|.|<think>", "I will count those seven things for you.(thinks after 'I will count those seven things for you.')")]
+    [InlineData(9, "Seven|.|<think>", "(thinks after '')")]
+    [InlineData(9, "Seven|.|<...>|<look_up>", "Seven.<look_up>")]
+    // (What it is about to do is no conclusion. What it says after that may be one.)
+    [InlineData(9, "I|'ll| put| the| three| files| in| it|.", "I'll put the three files in it.")]
+    [InlineData(9, "On| it|.| I| will| fill| in| three| apples| and| the| name|.", "On it. I will fill in three apples and the name.")]
+    [InlineData(9, "我来|介绍|一下|这|三个|数|。", "我来介绍一下这三个数。")]
+    [InlineData(9, "我来|算|一下|，|一共|三个|。", "我来算一下，(thinks after '我来算一下，')")]
+    [InlineData(9, "I| think| it| is| three|.", "I think it(thinks after 'I think it')")]
+    // It did not.
+    [InlineData(3, "You| have| 5| musical| instruments|.", "You have 5 musical instruments.")]
+    [InlineData(3, "It's| 9|:44| PM|.", "It's 9:44 PM.")]
+    [InlineData(3, "327|加|48|等于|375|。", "(thinks after '')")]
+    [InlineData(3, "Sure|,| 23| times| 17| is| 391|.", "Sure, 23(thinks after 'Sure, 23')")]
+    [InlineData(3, "I| told| you| 3| times| already|.", "I told you 3 times already.")]
+    // It says that it has worked it out.
+    [InlineData(3, "I'll| work| that| out| for| you|.| I'm| still| thinking|.| So| the| answer| is| Friday|.", "I'll work that out for you.(thinks after 'I'll work that out for you.')")]
+    [InlineData(3, "我来|算一下|。|  所以|答案|是|43|天|。", "我来算一下。(thinks after '我来算一下。')")]
+    [InlineData(3, "So| the| answer| is| 43| days|.", "(thinks after '')")]
+    [InlineData(3, "So| the| answers| are| in| the| file|.", "So the answers are in the file.")]
+    // It says that it works it out, and then does not.
+    [InlineData(3, "I'll| work| that| out| for| you|.| It| will| be| in| February|.", "I'll work that out for you.(thinks after 'I'll work that out for you.')")]
+    [InlineData(3, "Sure|,| let| me| think|.| It| rains|.", "Sure, let me think.(thinks after 'Sure, let me think.')")]
+    [InlineData(3, "我来|算一下|。| 离|那天|还有|四十三天|。", "我来算一下。(thinks after '我来算一下。')")]
+    [InlineData(3, "我来|算|一下|这|三个|数|。", "我来算一下这三个数。(thinks after '我来算一下这三个数。')")]
+    [InlineData(3, "I'll| work| out| 1|,|250| over| 2|.|5|.| 480|.", "I'll work out 1,250 over 2.5.(thinks after 'I'll work out 1,250 over 2.5.')")]
+    [InlineData(3, "I'll| work| that| out| for| you|.|\n\n|<look_up>", "I'll work that out for you.\n\n<look_up>")]
+    [InlineData(3, "I'll| work| that| out| for| you|.|<think>", "I'll work that out for you.(thinks after 'I'll work that out for you.')")]
+    [InlineData(3, "我来|处理|一下|。| 请|稍等|。|<look_up>", "我来处理一下。 请稍等。<look_up>")]
+    [InlineData(3, "Let| me| tell| you| one|.| Two| men| walk| into| a| bar|.", "Let me tell you one. Two men walk into a bar.")]
+    [InlineData(3, "I| see|.| So| the| answer|er| was| you|.| So| the| answer", "I see. So the answerer was you. So the answer")]
+    [InlineData(3, "There| are| 3", "There are 3")]
+    public async Task AGuessIsThoughtAboutBeforeItIsSaid(double seconds, string pieces, string expected)
+    {
+        static async IAsyncEnumerable<ChatStreamUpdate> Told(IEnumerable<ChatStreamUpdate> updates)
+        {
+            foreach (ChatStreamUpdate update in updates) yield return update;
+            await Task.CompletedTask;
+        }
+        IEnumerable<ChatStreamUpdate> reply = pieces.Split('|').Select(piece => piece == "<...>" ? ChatStreamUpdate.ToolProgress("writing", "look_up")
+            : piece[0] == '<' ? ChatStreamUpdate.Parsed(null, null, [new ToolCall { Name = piece.Trim('<', '>'), Arguments = new() }]) : ChatStreamUpdate.Parsed(piece, null, null))
+            .Append(new ChatStreamUpdate("", true, 1, 1, 0, 0, 0, 0, "eos"));
+        async Task<(string Told, int Ends)> All(RealtimeReplyRequest request)
+        {
+            var told = new StringBuilder();
+            int ends = 0;
+            await foreach (ChatStreamUpdate update in ChatGenerationPipeline.UntilItThinksAsync(Told(reply), SophonThoughts.Policy, request,
+                said => Told([ChatStreamUpdate.Parsed($"(thinks after '{said}')", null, null), new ChatStreamUpdate("", true, 1, 1, 0, 0, 0, 0, "eos")]), CancellationToken.None))
+            {
+                Assert.Null(update.ToolProgressPhase);
+                told.Append(update.Piece).AppendJoin("", (update.ParsedToolCalls ?? Array.Empty<ToolCall>()).Select(call => $"<{call.Name}>"));
+                if (update.Done) ends++;
+            }
+            return (told.ToString(), ends);
+        }
+        Assert.Equal((expected, 1), await All(new RealtimeReplyRequest { History = Ask(""), TurnSeconds = seconds }));
+        // (A note beside it says in which language it is.)
+        List<ChatMessage> noted = Ask(string.Concat(Enumerable.Repeat("The user speaks English now. ", 9)));
+        noted[^1].AudioPaths = ["question.wav"];
+        Assert.Equal((expected, 1), await All(new RealtimeReplyRequest { History = noted, TurnSeconds = seconds }));
+        // What is typed is as long as it would take to say.
+        if (seconds > 6) Assert.Equal((expected, 1), await All(new RealtimeReplyRequest { History = Ask(string.Concat(Enumerable.Repeat("I have a piano, a violin and a drum. ", 4))) }));
+        // What came of a function is told as it is.
+        List<ChatMessage> results = [.. Ask(""), new ChatMessage { Role = "tool", Content = "5" }];
+        if (!pieces.Contains('<')) Assert.Equal((pieces.Replace("|", ""), 1), await All(new RealtimeReplyRequest { History = results, TurnSeconds = seconds }));
     }
 
     [Fact]
@@ -412,7 +743,7 @@ public sealed class LiveReplyTests : IDisposable
         public bool Mute { get; init; }
         public string SpokenReplySystemPrompt(string language) => Prompted ? $"Speak {language ?? "as I do"}." : null;
         public string SpokenReplyToolsPrompt(string language) => Prompted ? $"Call {language ?? "any"}." : null;
-        public string LanguageChangeNote(string language) => $"(the {language})";
+        public string LanguageChangeNote(string language, bool instructed) => $"(the {language})";
 
         public bool HasSpeechOutput => !Mute;
         public string SpeechOutputUnavailableReason => null;
@@ -501,7 +832,7 @@ public sealed class LiveReplyTests : IDisposable
     {
         protected override float[] ForwardCore(int[] tokens) => [];
         protected override void ResetKVCacheCore() { }
-        public (string System, string Text) TranscriptionPrompt(string language) => ("Write.", "");
+        public (string System, string Text) TranscriptionPrompt(string language) => (language == null ? "Write." : $"Write in {language}.", "");
         public IReadOnlyList<string> LanguagesAnsweredFromWords => new[] { "zh", "ja" };
         public IReadOnlyList<string> LanguagesToName => new[] { "zh", "ja" };
     }
@@ -561,6 +892,30 @@ public sealed class LiveReplyTests : IDisposable
             return Languages.TryGetValue(clip, out string language) ? language : throw new IOException("the clip is gone");
         }
 
+        /// <summary>What the reply to something says before that, piece by piece.</summary>
+        public Func<string, string[]> Opening { get; set; } = _ => ["to "];
+
+        /// <summary>The opening of a model that goes on in Chinese unless a note tells it of another language.</summary>
+        public static string[] InChinese(string asked) => asked.Contains("(the ", StringComparison.Ordinal) ? ["to "] : ["四个人的 ", "to "];
+
+        /// <summary>The conversations that were read ahead of the next turn, and those a turn was judged in.</summary>
+        public ConcurrentQueue<string> Ahead { get; } = new();
+
+        internal override Task ReadAheadAsync(ChatSession session, RealtimeReplyRequest conversation, CancellationToken cancellationToken, RealtimeReplyRequest another = null)
+        {
+            Ahead.Enqueue(Text(conversation.History));
+            return Task.CompletedTask;
+        }
+
+        internal override Task<SpokenTurnState> JudgeSpokenTurnAsync(ChatSession session, List<ChatMessage> conversation, string clipPath, CancellationToken cancellationToken)
+        {
+            Ahead.Enqueue(Text(conversation));
+            return Task.FromResult(default(SpokenTurnState));
+        }
+
+        private static string Text(List<ChatMessage> history)
+            => string.Join(" ", history.Select(message => $"{message.Role[0]}:{message.Content}{string.Concat(message.AudioPaths?.Select(clip => $"({Path.GetFileNameWithoutExtension(clip)})") ?? [])}"));
+
         internal override async IAsyncEnumerable<string> WriteDownSpeechAsync(string clipPath, string language, int maxTokens, [EnumeratorCancellation] CancellationToken cancellationToken)
         {
             lock (_gate) Written.Add($"{Path.GetFileNameWithoutExtension(clipPath)}/{language ?? "?"}");
@@ -590,7 +945,7 @@ public sealed class LiveReplyTests : IDisposable
         internal override async IAsyncEnumerable<ChatStreamUpdate> LiveReplyStreamAsync(ChatSession session, RealtimeReplyRequest request, int maxTokens, SamplingConfig sampling,
             [EnumeratorCancellation] CancellationToken cancellationToken)
         {
-            string asked = string.Join(" ", request.History.Select(message => $"{message.Role[0]}:{message.Content}{string.Concat(message.AudioPaths?.Select(clip => $"({Path.GetFileNameWithoutExtension(clip)})") ?? [])}"));
+            string asked = Text(request.History);
             lock (_gate)
             {
                 Requests.Add(request);
@@ -599,7 +954,7 @@ public sealed class LiveReplyTests : IDisposable
             bool whole = false;
             try
             {
-                foreach (string piece in new[] { "to ", asked })
+                foreach (string piece in Opening(asked).Append(asked))
                 {
                     await Task.Yield();
                     cancellationToken.ThrowIfCancellationRequested();
@@ -668,6 +1023,37 @@ public sealed class LiveReplyTests : IDisposable
         }
     }
 
+    /// <summary>What a client tells the model itself stands at the beginning, also where it does so between two turns: chat templates have no place for it there.
+    /// The model's thoughts are told the same, but nothing of how its voice speaks; or what the client names for them.</summary>
+    [Fact]
+    public async Task WhatAClientTellsTheModelStandsAtTheBeginning()
+    {
+        var (host, model) = Hosted(transcribes: false, prompted: true);
+        using (host)
+        await using (model)
+        {
+            static ChatMessage System(string text) => new() { Role = "system", Content = text };
+            const string added = "It rains.\n\nIt is cold.", turns = " u:Hi a:Hello u:And now?";
+            List<ChatMessage> talk = [.. Ask("Hi"), new() { Role = "assistant", Content = "Hello" }, System("It rains."), System("It is cold."), .. Ask("And now?")];
+            List<ChatMessage> instructed = [System("Be brief."), .. talk];
+            foreach ((RealtimeReplyRequest request, string prompt, string told) in new (RealtimeReplyRequest, string, string)[]
+            {
+                (new() { History = Ask("Hi") }, "s:Speak as I do. u:Hi", ""),
+                (new() { History = talk }, $"s:Speak as I do.\n\n{added}{turns}", added),
+                (new() { History = talk, Tools = Weather }, $"s:Speak as I do.\n\nCall any.\n\n{added}{turns}", added),
+                (new() { History = instructed, Tools = Weather }, $"s:Be brief.\n\nCall any.\n\n{added}{turns}", "Be brief.\n\n" + added),
+                (new() { History = instructed, ReasoningInstructions = "It is noon." }, $"s:Be brief.\n\n{added}{turns}", "It is noon.\n\n" + added),
+                (new() { History = [System("Be brief."), .. Ask("Hi")], ReasoningInstructions = "" }, "s:Be brief. u:Hi", ""),
+            })
+            {
+                Assert.Equal("to " + prompt, await Answer(model, request));
+                Assert.Equal(told, host.Requests[^1].ReasoningInstructions);
+                await model.ReadAheadAsync(request, CancellationToken.None);
+                Assert.Equal(prompt, host.Ahead.Last());
+            }
+        }
+    }
+
     /// <summary>Under its own prompt the model is told when the user goes on in another language than it last answered in. Its reply is begun
     /// without waiting for that, and begun again if so.</summary>
     [Theory]
@@ -687,6 +1073,7 @@ public sealed class LiveReplyTests : IDisposable
             };
             const string before = "s:Speak as I do. u:(live-1) a:(live-2) u:";
             host.Languages["live-q"] = "en";
+            host.Opening = Host.InChinese;
             host.Telling = new TaskCompletionSource();
             Task<string> answer = Answer(model, request);
             await Until(() => host.Asked.Count == 1 && host.Told.Count == 1);
@@ -706,6 +1093,9 @@ public sealed class LiveReplyTests : IDisposable
             {
                 host.Languages["live-n"] = language;
                 Assert.Equal($"to {then}", await Answer(model, request));
+                // What the reply says before its model has said anything is in that language as well: it is asked for once.
+                Assert.Equal(language, await host.Requests[^1].LanguageOf(next, CancellationToken.None));
+                model.Forget(next);
             }
             Assert.Empty(log.Lines);
             host.Languages.Clear();
@@ -717,12 +1107,110 @@ public sealed class LiveReplyTests : IDisposable
             // that is named they have no place.
             Assert.Equal($"to {then}", await Answer(model, request with { Said = "Four" }));
             Assert.Equal($"to {before}(the en)(live-q)", await Answer(model, request with { History = request.History.SkipLast(2).ToList(), LastReply = "四个。" }));
-            Assert.Equal($"to {then.Replace("(the en)", "").Replace("as I do.", "zh.")}", await Answer(model, request with { Language = "zh" }));
+            Assert.Equal($"四个人的 to {then.Replace("(the en)", "").Replace("as I do.", "zh.")}", await Answer(model, request with { Language = "zh" }));
             Assert.Equal((8, 1, 4), (host.Asked.Count, host.Stopped.Count, host.Told.Count));
+
+            // Whatever goes on from the conversation reads the same: else the next reply would have to read it all again.
+            await model.ReadAheadAsync(request, CancellationToken.None);
+            await model.JudgeTurnAsync(next, null, null, request, CancellationToken.None);
+            await model.ReadAheadAsync(request with { Language = "zh" }, CancellationToken.None);
+            Assert.Equal(new[] { then, then, then.Replace("(the en)", "").Replace("as I do.", "zh.") }, host.Ahead);
 
             // It goes with its clip.
             model.Forget(clip);
-            Assert.Equal($"to {then.Replace("(the en)", "")}", await Answer(model, request with { Said = "Four" }));
+            Assert.Equal($"四个人的 to {then.Replace("(the en)", "")}", await Answer(model, request with { Said = "Four" }));
+        }
+    }
+
+    /// <summary>A reply that was begun without a note, and has begun in the user's language by itself, is not begun again: neither it nor what goes on from it
+    /// has one then. Its first words are held until they tell.</summary>
+    [Theory]
+    [InlineData("zh", true, "为什么", "电脑从来")]
+    [InlineData("zh", true, "[laughter]", "为什么", "电脑从来")]
+    [InlineData("zh", false, "Why ", "do ")]
+    [InlineData("ja", false, "为什么", "电脑从来")]
+    [InlineData("zh", false, "42", " ")]          // (what follows is English)
+    public async Task AReplyThatBeganInTheirLanguageByItselfIsGiven(string language, bool given, params string[] opening)
+    {
+        var (host, model) = Hosted(transcribes: false, prompted: true);
+        using (host)
+        await using (model)
+        {
+            string clip = Clip(host, "live-q", null);
+            host.Languages["live-q"] = language;
+            host.Opening = _ => opening;
+            var request = new RealtimeReplyRequest
+            {
+                History = new() { new() { Role = "system", Content = "Answer each user in their language." }, Said(clip) }, LastReply = null, Speaks = true, FollowsUser = true,
+            };
+            string note = "(the " + language, answer = await Answer(model, request).WaitAsync(Patience);
+            Assert.StartsWith(string.Concat(opening), answer, StringComparison.Ordinal);
+            Assert.Equal(!given, answer.Contains(note, StringComparison.Ordinal));
+            Assert.Equal((given ? 1 : 2, given ? 0 : 1), (host.Asked.Count, host.Stopped.Count));
+            await model.ReadAheadAsync(request, CancellationToken.None);
+            Assert.Equal(!given, host.Ahead.Last().Contains(note, StringComparison.Ordinal));
+
+            // One that was begun with a note in vain is not kept, whatever it says.
+            model.Forget(clip);
+            Assert.DoesNotContain("(the en", await Answer(model, request with { TurnLanguage = Task.FromResult("en"), LastReply = "四个。" }), StringComparison.Ordinal);
+        }
+    }
+
+    /// <summary>Under a client's instructions that want each user answered in their language, the first turn may already be in another one than those.</summary>
+    [Fact]
+    public async Task AUserWhoBeginsInAnotherLanguageThanTheInstructionsIsFollowed()
+    {
+        var (host, model) = Hosted(transcribes: false, prompted: true);
+        using (host)
+        await using (model)
+        {
+            string clip = Clip(host, "live-q", null);
+            host.Languages["live-q"] = "zh";
+            var request = new RealtimeReplyRequest
+            {
+                History = new() { new() { Role = "system", Content = "Answer each user in their language." }, Said(clip) }, LastReply = null, Speaks = true, FollowsUser = true,
+            };
+            Assert.Contains("(the zh", await Answer(model, request).WaitAsync(Patience), StringComparison.Ordinal);
+            Assert.Equal((2, 1), (host.Asked.Count, host.Told.Count));
+            // Their instructions are none of the model's own that follow the user by themselves.
+            model.Forget(clip);
+            Assert.DoesNotContain("(the zh", await Answer(model, request with { FollowsUser = false }), StringComparison.Ordinal);
+
+            // They began in another language: the reply is begun in it, and once more if the whole turn tells that it was not.
+            Assert.Equal((3, 1), (host.Asked.Count, host.Told.Count));
+            Assert.Contains("(the zh", await Answer(model, request with { TurnLanguage = Task.FromResult("zh") }), StringComparison.Ordinal);
+            Assert.Equal((4, 2), (host.Asked.Count, host.Told.Count));
+            // What the reply says before the model has said anything is in it too, and nobody asks a second time.
+            Assert.Equal("zh", await host.Requests[^1].LanguageOf(clip, CancellationToken.None));
+            Assert.Equal(2, host.Told.Count);
+            Assert.Contains("(the zh", await Answer(model, request with { Said = "Four" }), StringComparison.Ordinal);
+            model.Forget(clip);
+            host.Languages["live-q"] = "en";
+            Assert.DoesNotContain("(the zh", await Answer(model, request with { TurnLanguage = Task.FromResult("zh") }), StringComparison.Ordinal);
+            Assert.Equal((7, 3), (host.Asked.Count, host.Told.Count));
+            Assert.Contains("(the zh", host.Asked[^2], StringComparison.Ordinal);
+            Assert.DoesNotContain("(the zh", await Answer(model, request with { Said = "Four" }), StringComparison.Ordinal);
+            model.Forget(clip);
+            // They go on in the conversation's: that is enough to know.
+            host.Languages["live-q"] = "zh";
+            Assert.DoesNotContain("(the zh", await Answer(model, request with { TurnLanguage = Task.FromResult("en") }), StringComparison.Ordinal);
+            Assert.Equal("en", await host.Requests[^1].LanguageOf(clip, CancellationToken.None));
+            Assert.Equal((9, 3), (host.Asked.Count, host.Told.Count));
+            // Whatever was not told of the beginning is asked of the whole.
+            foreach (Task<string> none in new[] { Task.FromResult<string>(null), Task.FromException<string>(new InvalidOperationException("no memory")) })
+            {
+                int asked = host.Asked.Count, told = host.Told.Count;
+                Assert.Contains("(the zh", await Answer(model, request with { TurnLanguage = none }), StringComparison.Ordinal);
+                Assert.Equal(told + 1, host.Told.Count);
+                Assert.InRange(host.Asked.Count, asked + 1, asked + 2);   // (that may be known before the reply is begun)
+                model.Forget(clip);
+            }
+            // The model asks for it itself where a session offers it, unless nothing comes of it.
+            Assert.Equal("zh", await model.LanguageOfTurnAsync(clip, CancellationToken.None));
+            Assert.True(model.NeedsLanguageAfter(request));
+            Assert.False(model.NeedsLanguageAfter(request with { FollowsUser = false }));
+            Assert.False(model.NeedsLanguageAfter(request with { Language = "en" }));
+            Assert.True(model.NeedsLanguageAfter(new RealtimeReplyRequest { History = new() }));
         }
     }
 
@@ -736,6 +1224,7 @@ public sealed class LiveReplyTests : IDisposable
         await using (model)
         {
             (host.Languages["live-q"], host.Languages["live-n"]) = ("en", "zh");
+            host.Opening = Host.InChinese;
             string back = Clip(host, "live-n", null);
             ChatMessage paris = new() { Role = "assistant", Content = "", AudioPaths = new() { "live-3.wav" } };
             var request = new RealtimeReplyRequest { History = new() { Said(Clip(host, "live-q", null)) }, LastReply = "四个。" };
@@ -756,6 +1245,7 @@ public sealed class LiveReplyTests : IDisposable
             model.Forget(back);
             host.Languages["live-n"] = "en";
             Assert.Equal(changed + " a:(live-3) u:(live-n)", await Answer(model, request with { LastReply = "Four of them." }));
+            model.Forget(back);
             host.Languages["live-n"] = null;
             Assert.Equal(changed + " a:(live-3) u:(live-n)", await Answer(model, request));
         }
@@ -770,6 +1260,7 @@ public sealed class LiveReplyTests : IDisposable
         {
             string clip = Clip(host, "live-r", null);
             host.Languages["live-r"] = "en";
+            host.Opening = Host.InChinese;
             var changed = new RealtimeReplyRequest { History = new() { Said(clip) }, LastReply = "四个。" };
             var instructed = new List<ChatMessage> { new() { Role = "system", Content = "Be brief." }, Said(clip) };
             foreach (RealtimeReplyRequest request in new[]
@@ -781,6 +1272,8 @@ public sealed class LiveReplyTests : IDisposable
             Assert.Empty(host.Told);
             Assert.Empty(host.Stopped);
             Assert.Equal("to s:Speak as I do. u:(the en)(live-r)", await Answer(model, changed));
+            // Nor under a client's instructions, unless it asks for that.
+            Assert.Equal("to s:Be brief. u:(the en)(live-r)", await Answer(model, changed with { History = instructed, FollowsUser = true }));
             // A client's own conversation has the words.
             var own = new RealtimeReplyRequest { History = new() { new() { Role = "assistant", Content = "四个。" }, Said(clip) } };
             Assert.Equal("to s:Speak as I do. a:四个。 u:(the en)(live-r)", await Answer(model, own));
@@ -791,6 +1284,7 @@ public sealed class LiveReplyTests : IDisposable
         await using (writer)
         {
             quiet.Languages["live-t"] = "en";
+            quiet.Opening = Host.InChinese;
             Assert.Empty(writer.Voices);
             Assert.Equal("to s:Speak as I do. u:(the en)(live-t)", await Answer(writer, new RealtimeReplyRequest { History = new() { Said(Clip(quiet, "live-t", null)) }, LastReply = "四个。" }));
         }
@@ -822,6 +1316,9 @@ public sealed class LiveReplyTests : IDisposable
             await Until(() => host.Told.Count == 1);
             stop.Cancel();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => answer);
+            // Whoever else wants to know it does not ask again, until the session gives up the clip.
+            Assert.Equal(0, host.Withdrawn);
+            model.Forget(request.History[0].AudioPaths[0]);
             await Until(() => host.Withdrawn == 1);
             Assert.Empty(log.Lines);
         }

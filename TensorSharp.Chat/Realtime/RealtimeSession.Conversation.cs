@@ -6,9 +6,11 @@
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Threading.Tasks;
 using TensorSharp.Models.Audio;
 using TensorSharp.Models.Lfm3;
 using TensorSharp.Models.Media;
@@ -53,8 +55,13 @@ namespace TensorSharp.Server.Realtime
             /// <summary>The item's own sound (a file).</summary>
             public string Sound;
 
-            /// <summary>How long the user speaks in it.</summary>
+            /// <summary>How long the user speaks in it, and the language it began in, where that was asked (<see cref="Turn.Language"/>).</summary>
             public double Seconds;
+
+            public Task<string> Language;
+
+            /// <summary>What the user's clock showed as they began to say it, or null (<see cref="RealtimeSessionOptions.UserTime"/>).</summary>
+            public DateTimeOffset? Time;
 
             /// <summary>The pictures a message shows (files), or null.</summary>
             public List<string> Pictures;
@@ -96,6 +103,7 @@ namespace TensorSharp.Server.Realtime
             Emit(new RealtimeItemDone(Before(entry), entry.Item));
             // A picture takes the model a second or two to read: what the user says about it comes after that.
             if (entry.Pictures != null) ReadAhead();
+            else if (_soon != null) ReadSoon(AfterOptions);
         }
 
         /// <summary>A client's item as an entry (one of the conversation's, where it only names one).</summary>
@@ -116,6 +124,7 @@ namespace TensorSharp.Server.Realtime
                 entry.Seconds = heard.Length / (double)Rate;
             }
             foreach (RealtimeContent part in item.Content.Where(part => part.Image != null)) (entry.Pictures ??= new()).Add(WritePicture(part.Image));
+            if (item.Role == "user") entry.Time = UsersTime;
             entry.Item = item with { Id = item.Id ?? NewId("item"), Content = item.Content.Select(part => part with { Audio = null, Image = null }).ToArray() };
             return entry;
         }
@@ -196,6 +205,8 @@ namespace TensorSharp.Server.Realtime
             {
                 CutShort(reply, seconds);
                 if (_cut?.Reply == reply) _cut = _cut with { Said = reply.Said };
+                // (What is being read since they began to speak has more of it, or less.)
+                ReadAhead();
             }
             Emit(new RealtimeItemTruncated(itemId, audioEndMs));
         }
@@ -252,10 +263,23 @@ namespace TensorSharp.Server.Realtime
         private static double SecondsToSay(char c) => c is ',' or '.' or '!' or '?' or ';' or ':' or '，' or '。' or '！' or '？' or '；' or '：' or '…' ? 0.38
             : c >= '⺀' ? 0.19 : 0.06;
 
+        /// <summary>What the user's clock showed, and when that was.</summary>
+        private (DateTimeOffset Shown, long At)? _clock;
+
+        private void SetClock(DateTimeOffset? shown) => _clock = shown is { } time ? (time, _time.GetTimestamp()) : null;
+
+        private DateTimeOffset? UsersTime => _clock is { } clock ? clock.Shown + _time.GetElapsedTime(clock.At) : null;
+
+        /// <summary>The time as it stands beside what the user says, or null: it has hardly changed since the model was told last. It has no words, which would be
+        /// in a language.</summary>
+        private static string TimeNote(DateTimeOffset time, DateTimeOffset told)
+            => (time - told).Duration() < TimeSpan.FromMinutes(1) ? null : time.ToString(time.Date == told.Date ? "(HH:mm)" : "(yyyy-MM-dd HH:mm)", CultureInfo.InvariantCulture);
+
         /// <summary>The conversation as the model is given it.</summary>
         private List<ChatMessage> Conversation(IEnumerable<Entry> entries, string instructions)
         {
             var messages = new List<ChatMessage>();
+            DateTimeOffset? told = _clock?.Shown;
             if (!string.IsNullOrWhiteSpace(instructions)) messages.Add(new ChatMessage { Role = "system", Content = instructions });
             Entry[] seen = entries.Where(entry => entry.Item.Status != RealtimeItemStatus.InProgress).ToArray();
             for (int i = 0; i < seen.Length; i++)
@@ -282,6 +306,11 @@ namespace TensorSharp.Server.Realtime
                 string clip = calls ? null : entry.Clip;
                 if (item.Role == "assistant" && clip == null && string.IsNullOrWhiteSpace(entry.Text)) continue;
                 var message = new ChatMessage { Role = item.Role, Content = item.Role == "assistant" && clip != null ? "" : entry.Text ?? "" };
+                if (entry.Time is { } time && told is { } last && (clip != null || message.Content.Length > 0) && TimeNote(time, last) is { } note)
+                {
+                    message.Content = message.Content.Length == 0 ? note : message.Content + "\n" + note;
+                    told = time;
+                }
                 if (clip != null) message.AudioPaths = new List<string> { clip };
                 if (entry.Pictures != null) message.ImagePaths = new List<string>(entry.Pictures);
                 if (!calls) entry.Record?.ApplyTo(message);

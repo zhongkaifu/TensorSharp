@@ -17,16 +17,65 @@ using TensorSharp.Server.Realtime;
 
 namespace InferenceWeb.Tests;
 
-/// <summary>A clock that goes on when the test says so.</summary>
+/// <summary>A clock that goes on when the test says so, and what waits for a time with it.</summary>
 internal sealed class ManualTime : TimeProvider
 {
+    private readonly List<Timer> _timers = new();
     private long _now = TimeSpan.TicksPerHour;
 
     public override long TimestampFrequency => TimeSpan.TicksPerSecond;
 
     public override long GetTimestamp() => Interlocked.Read(ref _now);
 
-    public void Advance(double seconds) => Interlocked.Add(ref _now, (long)Math.Round(seconds * TimeSpan.TicksPerSecond));
+    public void Advance(double seconds)
+    {
+        long now = Interlocked.Add(ref _now, (long)Math.Round(seconds * TimeSpan.TicksPerSecond));
+        Timer[] due;
+        lock (_timers)
+        {
+            due = _timers.Where(timer => timer.Due <= now).ToArray();
+            _timers.RemoveAll(timer => timer.Due <= now);
+        }
+        foreach (Timer timer in due) timer.Fire();
+    }
+
+    /// <summary>One that goes off once, as those of <see cref="Task.Delay(TimeSpan, TimeProvider, CancellationToken)"/> do.</summary>
+    public override ITimer CreateTimer(TimerCallback callback, object state, TimeSpan dueTime, TimeSpan period)
+    {
+        var timer = new Timer(this, () => callback(state));
+        timer.Change(dueTime, period);
+        return timer;
+    }
+
+    private sealed class Timer(ManualTime time, Action fire) : ITimer
+    {
+        public long Due { get; private set; }
+
+        public void Fire() => fire();
+
+        public bool Change(TimeSpan dueTime, TimeSpan period)
+        {
+            lock (time._timers)
+            {
+                time._timers.Remove(this);
+                if (dueTime < TimeSpan.Zero) return true;
+                Due = time.GetTimestamp() + dueTime.Ticks;
+                time._timers.Add(this);
+                return true;
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (time._timers) time._timers.Remove(this);
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            Dispose();
+            return ValueTask.CompletedTask;
+        }
+    }
 }
 
 /// <summary>A model to talk to whose every answer the test gives, when it wants to.</summary>
@@ -81,6 +130,36 @@ internal sealed class ScriptedRealtimeModel : IRealtimeModel
     /// <summary>The next clip to write down.</summary>
     public Task<Clip> NextClip() => Next(_clips.Reader, "the session had nothing to write down");
 
+    /// <summary>The next question about the language the user speaks, where the model wants to know it (<see cref="WantsLanguage"/>).</summary>
+    public Task<LanguageQuestion> NextLanguageQuestion() => Next(_languages.Reader, "the session did not ask for the user's language");
+
+    public bool WantsLanguage { get; set; }
+
+    public bool AskedForLanguage => _languages.Reader.TryPeek(out _);
+
+    private readonly Channel<LanguageQuestion> _languages = Channel.CreateUnbounded<LanguageQuestion>();
+
+    /// <summary>How much of the user's turn a question about its language is about, and in which conversation.</summary>
+    internal sealed record LanguageQuestion(double Seconds, string Clip, RealtimeReplyRequest Conversation)
+    {
+        public TaskCompletionSource<string> Told { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    private RealtimeReplyRequest _before;
+
+    public bool NeedsLanguageAfter(RealtimeReplyRequest conversation)
+    {
+        _before = conversation;
+        return WantsLanguage;
+    }
+
+    public Task<string> LanguageOfTurnAsync(string clip, CancellationToken cancellationToken)
+    {
+        var question = new LanguageQuestion(Seconds(clip), clip, _before);
+        _languages.Writer.TryWrite(question);
+        return question.Told.Task.WaitAsync(cancellationToken);
+    }
+
     /// <summary>The next conversation to read ahead, a line a message as <see cref="Reply.Heard"/> has them.</summary>
     public Task<string[]> NextReadAhead() => Next(_ahead.Reader, "the session had nothing read ahead");
 
@@ -90,6 +169,8 @@ internal sealed class ScriptedRealtimeModel : IRealtimeModel
     public bool AskedForReply => _replies.Reader.TryPeek(out _);
 
     public bool AskedAboutTurn => _questions.Reader.TryPeek(out _);
+
+    public bool AskedToWriteDown => _clips.Reader.TryPeek(out _);
 
     private static async Task<T> Next<T>(ChannelReader<T> from, string missing)
     {
@@ -297,6 +378,14 @@ internal sealed class RealtimeTalk : IAsyncDisposable
 
     /// <summary>Time passes with the microphone off.</summary>
     public void Wait(double seconds) => Time.Advance(seconds);
+
+    /// <summary>The next conversation that is read ahead because the client has told something, and then nothing more for a while.</summary>
+    public async Task<string[]> ReadAhead()
+    {
+        await Settle();
+        Wait(0.5);
+        return await Model.NextReadAhead();
+    }
 
     /// <summary>Audio in the session's input encoding.</summary>
     public byte[] Encoded(double seconds, float level)

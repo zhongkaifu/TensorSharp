@@ -132,10 +132,10 @@ namespace TensorSharp.Models.Audio
             => throw new NotSupportedException("The model does not speak a text while it is written.");
 
         /// <summary>The system prompt of a model made for spoken conversations, for one that has none, or null: a spoken reply's, a live
-        /// conversation's and, whether the replies are spoken or not, that of the hosts' own chats, in place of their skills and tools
-        /// (but see <see cref="AssistantSystemPrompt"/>). <paramref name="language"/> is the one named for the conversation (null: nobody
+        /// conversation's (but see <see cref="SpokenThoughtPolicy.SystemPrompt"/>) and, whether the replies are spoken or not, that of the hosts' own chats, in
+        /// place of their skills and tools (but see <see cref="AssistantSystemPrompt"/>). <paramref name="language"/> is the one named for the conversation (null: nobody
         /// named one).</summary>
-        string SpokenReplySystemPrompt(string language) => null;
+        string? SpokenReplySystemPrompt(string? language) => null;
 
         /// <summary>What such a model has before the host's skills and tools, where it can use them, or null: it has none of them. It says who the
         /// model is, which gives the name of the one it was tuned from without it.</summary>
@@ -148,7 +148,9 @@ namespace TensorSharp.Models.Audio
         /// <summary>What a host puts beside the spoken turn with which a user changed to <paramref name="language"/> (a code), in a
         /// conversation under <see cref="SpokenReplySystemPrompt"/> that names none, or null: the model follows them by itself, or does not
         /// speak it. Its words tell a language themselves (<see cref="SpokenLanguage.Of"/>): a turn that has it is not looked into again.</summary>
-        string LanguageChangeNote(string language) => null;
+        /// <param name="instructed">The conversation is under a client's instructions instead, which want each user answered in their language. It takes more
+        /// to have the model follow then.</param>
+        string LanguageChangeNote(string language, bool instructed = false) => null;
     }
 
     /// <summary>A model that loads its speech decoder from its projector (the mmproj); the host's projector load

@@ -35,14 +35,17 @@ namespace TensorSharp.Models.Audio
 
         private readonly Contest _contest;
         private readonly Predicate<int> _ends;
+        private readonly Action<int> _written;
         private readonly List<int> _tokens = new();
         private bool _over;
 
         /// <param name="ends">The tokens that end what the model writes.</param>
-        public SpeechWritingDriver(Contest contest, Predicate<int> ends)
+        /// <param name="written">Is told each token, on the engine's thread, or null.</param>
+        public SpeechWritingDriver(Contest contest, Predicate<int> ends, Action<int> written = null)
         {
             _contest = contest ?? throw new ArgumentNullException(nameof(contest));
             _ends = ends ?? throw new ArgumentNullException(nameof(ends));
+            _written = written;
         }
 
         /// <summary>What was written, without the token that ended it.</summary>
@@ -73,6 +76,7 @@ namespace TensorSharp.Models.Audio
                 return DriverSlot.Stop();
             }
             _tokens.Add(token);
+            _written?.Invoke(token);
             if (LogLikelihood + _contest.Margin < _contest.Best)
             {
                 _over = true;

@@ -18,6 +18,14 @@ namespace TensorSharp.Server.Realtime
         /// <summary>The system prompt; null for the model's own (<see cref="TensorSharp.Models.Audio.ISpeechOutputModel.SpokenReplySystemPrompt"/>).</summary>
         public string? Instructions { get; init; }
 
+        /// <summary>What the model is told where it thinks about a reply while it speaks (<see cref="TensorSharp.Models.Audio.ISpokenThoughtModel"/>), if that is
+        /// not to be <see cref="Instructions"/>: how to speak and when to call which function only leads a thought astray, but it has to know what day it is.</summary>
+        public string? ReasoningInstructions { get; init; }
+
+        /// <summary>What the user's clock shows, or null: the client does not say. The model then reads the time beside what the user says, where a minute has passed
+        /// since it was told last: its instructions tell only when a conversation began.</summary>
+        public DateTimeOffset? UserTime { get; init; }
+
         /// <summary>Replies are speech with its transcript; else text.</summary>
         public bool Speaks { get; init; } = true;
 
@@ -30,6 +38,10 @@ namespace TensorSharp.Server.Realtime
 
         /// <summary>The conversation's language (a code). Null: the one the model last replied in.</summary>
         public string? Language { get; init; }
+
+        /// <summary>Each reply is to be in the language the user has just spoken: the model is told where they change theirs, for it goes on in the one of the
+        /// conversation. (Under its own prompt, without <see cref="Instructions"/>, it is told anyway.)</summary>
+        public bool FollowsUser { get; init; }
 
         /// <summary>Write down what the user says; null for not.</summary>
         public RealtimeTranscription? Transcription { get; init; }

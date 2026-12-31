@@ -30,7 +30,7 @@ namespace TensorSharp.Models.Sophon
     /// (<see cref="SophonSegments"/>), so a long text is cut, and a passage (<see cref="EndPassage"/>: nothing follows for a while) ends one too.
     /// <para>
     /// The rules are the project's (its thinker-to-talker step and segmenter). They look at the text only, never at how much of
-    /// it has been spoken, so a reply is spoken the same however fast its text comes.
+    /// it has been spoken, so a reply is spoken the same however fast its text comes: but for <see cref="EndBeforeAside"/>, where it would stand still.
     /// </para>
     /// Not thread safe: the speaker's worker owns it.
     /// </summary>
@@ -117,7 +117,15 @@ namespace TensorSharp.Models.Sophon
             kept = kept.EndsWith(text, StringComparison.Ordinal) ? kept[..^text.Length] : "";
             last.Text.Clear().Append(kept);
             _changed = true;
-            if (_passages.Count > 1 || _tokens.Count == 0) return;
+            if (_passages.Count > 1) return;
+            if (SegmentEnded || _tokens.Count == 0)
+            {
+                // Between two segments: the text goes on behind the last one, or anew where that had taken more than is kept.
+                if (BpeTokenizer.NormalizeNfc(Speakable(kept, final: false)).Length >= last.Spoken) return;
+                last.Text.Clear();
+                last.Spoken = 0;
+                return;
+            }
             List<int> ids = TokensOf(last, out _);
             if (ids.Count > _tokens.Count) return;
             last.Text.Clear();
@@ -150,6 +158,23 @@ namespace TensorSharp.Models.Sophon
                 }
             }
             if (_complete) SegmentEnded = true;
+        }
+
+        /// <summary>
+        /// The talker has nothing left to say: where that is because an aside, code or a table is being written, which it does not say, the words before that are a
+        /// segment, spoken to their end. Else the voice would break off within the last of them ("apples ($1.20 each) and pears").
+        /// </summary>
+        public void EndBeforeAside()
+        {
+            if (SegmentEnded || _tokens.Count == 0 || _passages.Count != 1 || _passages[0].Ended) return;
+            Passage passage = _passages[0];
+            string text = passage.Text.ToString();
+            if (Speakable(text + "a", final: false).Length > Speakable(text, final: false).Length) return;
+            List<int> ids = TokensOf(passage, out _);
+            while (ids.Count > _tokens.Count && string.IsNullOrWhiteSpace(Piece(ids[^1]))) ids.RemoveAt(ids.Count - 1);
+            for (int i = _tokens.Count; i < ids.Count; i++) _tokens.Add(ids[i]);
+            passage.Spoken += _decode(ids).Length;
+            SegmentEnded = true;
         }
 
         /// <summary>Go on to the segment after the one that ended.</summary>

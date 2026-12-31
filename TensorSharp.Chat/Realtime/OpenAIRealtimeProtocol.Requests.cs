@@ -4,17 +4,18 @@
 // This file is part of TensorSharp.
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
+#nullable enable
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using TensorSharp.Models.Audio;
 using TensorSharp.Server.Hosting;
-using TensorSharp.Server.Realtime;
 using TensorSharp.Server.RequestParsers;
 
-namespace TensorSharp.Server.ProtocolAdapters;
+namespace TensorSharp.Server.Realtime;
 
 /// <summary>What a client of OpenAI's Realtime protocol sends.</summary>
 internal sealed partial class OpenAIRealtimeProtocol
@@ -155,7 +156,16 @@ internal sealed partial class OpenAIRealtimeProtocol
             options = options with { ForgetsOldTurns = truncation.Value.ValueKind == JsonValueKind.Object || truncation.OneOf("auto", "disabled") == "auto" };
         if (session.Has("prompt", out Field prompt) && !prompt.IsNull) throw prompt.NotHere("Stored prompts are OpenAI's: send the instructions themselves.");
         if (s_sampling.Any(name => session.Has(name, out _))) options = options with { Sampling = Sampling(options.Sampling, session) };
-        Ignore(session, "tracing", "include", "reasoning");
+        if (session.Has("reasoning", out Field reasoning))
+        {
+            // TensorSharp's own: what a thought is told, where that is not to be the instructions.
+            if (reasoning.IsNull || reasoning.Object().Has("instructions", out Field told) && told.IsNull) options = options with { ReasoningInstructions = null };
+            else if (reasoning.Has("instructions", out told)) options = options with { ReasoningInstructions = told.Text() };
+            if (!reasoning.IsNull) Ignore(reasoning, "effort", "summary");
+        }
+        // TensorSharp's own as well.
+        if (session.Has("user_time", out Field time)) options = options with { UserTime = time.IsNull ? null : time.Time() };
+        Ignore(session, "tracing", "include");
 
         // A choice among functions there are none of, once everything is known.
         if (options.ToolChoice is not ("auto" or "none")) RequireTool(options.ToolChoice, options.Tools, $"{session.Name}.tool_choice");
@@ -182,8 +192,13 @@ internal sealed partial class OpenAIRealtimeProtocol
         if (output.Has("format", out Field format)) options = options with { OutputEncoding = Encoding(format) };
         if (output.Has("voice", out Field voice)) options = options with { Voice = Voice(voice) };
         if (output.Has("speed", out Field speed) && !speed.IsNull && speed.Number(0.25, 1.5) != 1) throw speed.NotHere("The model's speech has one speed: 1.");
-        // TensorSharp's own: the language the conversation is in, and how the speech is sampled.
-        if (output.Has("language", out Field language)) options = options with { Language = Language(language) };
+        // TensorSharp's own: the language the conversation is in ("auto": the one the user speaks), and how the speech is sampled.
+        if (output.Has("language", out Field language))
+        {
+            string? named = Language(language);
+            bool follows = string.Equals(named, UsersLanguage, StringComparison.OrdinalIgnoreCase);
+            options = options with { Language = follows ? null : named, FollowsUser = follows };
+        }
         if (output.Has("temperature", out Field temperature)) options = options with { SpeechTemperature = temperature.IsNull ? null : (float)temperature.Number(0, 10) };
         if (output.Has("seed", out Field seed)) options = options with { SpeechSeed = seed.IsNull ? null : (uint)seed.Whole(0, int.MaxValue) };
         return options;
@@ -194,6 +209,9 @@ internal sealed partial class OpenAIRealtimeProtocol
         Ignore(given, "prompt", "delay", "keywords", "languages");
         return new RealtimeTranscription(given.Has("language", out Field language) ? Language(language) : null);
     }
+
+    /// <summary>What stands for the language that the user has just spoken.</summary>
+    private const string UsersLanguage = "auto";
 
     /// <summary>A language the client names. (A form's empty field names none.)</summary>
     private static string? Language(Field given) => given.TextOrNull() is { } code && !string.IsNullOrWhiteSpace(code) ? code : null;
@@ -464,6 +482,10 @@ internal sealed partial class OpenAIRealtimeProtocol
         }
 
         public string? TextOrNull() => IsNull ? null : Text();
+
+        /// <summary>(One at the very end of the calendar could not go on.)</summary>
+        public DateTimeOffset Time() => DateTimeOffset.TryParse(Text(), CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTimeOffset time)
+            && time.Year is > 1 and < 9999 ? time : throw Wrong("a date and time (ISO 8601)");
 
         public string OneOf(params string[] known) => Array.IndexOf(known, Text()) >= 0 ? Text() : throw Unknown(known);
 

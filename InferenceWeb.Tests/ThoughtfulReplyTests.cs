@@ -64,6 +64,9 @@ namespace InferenceWeb.Tests
             public readonly Queue<string> Rests = new();
             public readonly List<(double At, string Kind, string Thought, bool Whole, string Said)> Asked = new();
             public readonly List<(double At, string What)> Voiced = new();
+
+            /// <summary>How often the reply had somebody find out its language.</summary>
+            public int LanguageAsked { get; set; }
             public readonly SpokenThinking Thinking = new();
             public double ClauseSeconds = 0.4;
             public double? ThoughtBegan;
@@ -86,6 +89,12 @@ namespace InferenceWeb.Tests
             /// <summary>The pieces of what comes next ("one| two") at once, or so many seconds apart.</summary>
             public double PieceSeconds;
 
+            /// <summary>So many clauses more, no two alike.</summary>
+            public void GoOnAndOn(int clauses)
+            {
+                for (int i = 0; i < clauses; i++) Clauses.Enqueue(($" and so we look at side {(char)('A' + i / 26)}{(char)('A' + i % 26)} of it,", false));
+            }
+
             /// <summary>What every clause is once those are used up.</summary>
             public string Else;
 
@@ -95,22 +104,28 @@ namespace InferenceWeb.Tests
                 Asked.Add((Clock.Seconds, !thought.IsWhole ? "clause" : mustGoOn ? "goes on" : "rest", thought.Text, thought.IsWhole, said));
                 Clock.Pass(ClauseSeconds);
                 await Task.CompletedTask;
-                (string text, bool ended) = thought.IsWhole ? (Rests.Dequeue(), true) : Clauses.Count == 0 && Else != null ? (Else, false) : Clauses.Dequeue();
+                (string text, bool ended) = thought.IsWhole ? (Rests.Dequeue(), true) : Clauses.Count == 0 && Else != null ? (Else, Else.Length == 0) : Clauses.Dequeue();
+                bool calls = text.EndsWith(Call, StringComparison.Ordinal);
+                if (calls) text = text[..^Call.Length];
                 string[] pieces = text.Split('|', StringSplitOptions.RemoveEmptyEntries);
                 for (int i = 0; i < pieces.Length; i++)
                 {
                     if (i > 0) Clock.Pass(PieceSeconds);
                     yield return new WrittenWords(pieces[i], thought.IsWhole || pieces.Length > 1 ? 1 : Math.Min(mostTokens, 10), false);
                 }
-                if (ended) yield return new WrittenWords("", 0, true);
+                if (ended) yield return new WrittenWords("", 0, true, calls);
             }
+
+            /// <summary>At the end of what comes next: the model would call a function there.</summary>
+            public const string Call = "<call>";
         }
 
-        private static ThoughtfulReply Reply(Model model, out ReplyVoice voice, string said = null, Task released = null, int mostTokens = 1000, string likely = "en")
+        private static ThoughtfulReply Reply(Model model, out ReplyVoice voice, string said = null, Task released = null, int mostTokens = 1000, string likely = "en",
+            bool isSpeaking = false, bool wantsTime = false, bool mayCall = false)
         {
             voice = new ReplyVoice(() => true, () => model.Voiced.Add((model.Clock.Seconds, "|")), s_policy.SecondsOf, released, model.Clock);
-            return new ThoughtfulReply(s_policy, model, voice, said, released, text => text.Any(c => c > 0x2E80) ? "zh" : text.Any(char.IsLetter) ? "en" : null, likely, mostTokens,
-                model.Clock);
+            return new ThoughtfulReply(s_policy, model, voice, said, released, text => text.Any(c => c > 0x2E80) ? "zh" : text.Any(char.IsLetter) ? "en" : null,
+                _ => { model.LanguageAsked++; return Task.FromResult(likely); }, mostTokens, model.Clock, isSpeaking, wantsTime, mayCall);
         }
 
         /// <summary>The reply, spoken at once: a listener hears each word as long as it takes to say.</summary>
@@ -151,6 +166,209 @@ namespace InferenceWeb.Tests
             Assert.Equal(2, model.Asked.Count);
             Assert.Equal(3, reply.ThoughtTokens);
             Assert.False(reply.WasCut);
+        }
+
+        /// <summary>A reply that has just said that it thinks does so at once. It says no such thing again, and nothing of what it would have concluded
+        /// before it knew.</summary>
+        [Fact]
+        public void AReplyThatHasSaidThatItThinksGoesOnFromTheThought()
+        {
+            var model = new Model { Thought = new[] { (0.5, "327"), (1.0, " times 48"), (3.5, " is 15696") }, WholeAfter = 4 };
+            model.Clauses.Enqueue(("Three hundred and twenty-seven times fifty,", false));
+            model.Clauses.Enqueue((" so the answer is 375.", false));
+            model.Rests.Enqueue(" less twice that, is 15696.");
+            ThoughtfulReply reply = Reply(model, out ReplyVoice voice, said: "Let me think about that for a moment.", isSpeaking: true);
+            voice.Say("Let me think about that for a moment.");
+            voice.Add(2.4);
+            Assert.Equal(" less twice that, is 15696.", Speak(model, reply, voice));
+            Assert.Equal(0, model.ThoughtBegan);
+            // (The speech that is there is heard first: the clause knows as much of the thought as there is then.)
+            Assert.Equal(("clause", "327 times 48", "Let me think about that for a moment."), (model.Asked[0].Kind, model.Asked[0].Thought, model.Asked[0].Said));
+            Assert.InRange(model.Asked[0].At, 1.0, 1.4);
+            Assert.Equal(0, reply.Fillers);
+            Assert.Equal("rest", model.Asked[^1].Kind);
+        }
+
+        /// <summary>A reply that has said no more than that it thinks is not over before it has answered, however long the thought is and however often the
+        /// model has nothing to say yet. Its listener hears from it again, but never the same.</summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void AReplyThatHasOnlySaidThatItThinksOwesItsAnswer(bool hasSaidSo)
+        {
+            var model = new Model { Thought = Enumerable.Range(1, 1500).Select(i => (i * 0.03, " so")).ToArray(), WholeAfter = 46, Else = "" };
+            model.Rests.Enqueue(" No, you end up elsewhere.");
+            string first = "I'll work out where you end up after those moves.";
+            ThoughtfulReply reply = Reply(model, out ReplyVoice voice, said: hasSaidSo ? first : null, isSpeaking: hasSaidSo, wantsTime: !hasSaidSo);
+            if (hasSaidSo)
+            {
+                voice.Say(first);
+                voice.Add(3);
+            }
+            Assert.Equal((hasSaidSo ? "" : "Let me") + " I'm still thinking. Bear with me. I need a little longer. No, you end up elsewhere.", Speak(model, reply, voice));
+            Assert.InRange(model.Asked.Count(asked => asked.Kind == "clause"), 3, 6);
+            Assert.False(reply.WasCut);
+
+            // The model gave a whole sentence and has not concluded: the thought has the last word as well.
+            model = new Model { Thought = Enumerable.Range(1, 1500).Select(i => (i * 0.03, " so")).ToArray(), WholeAfter = 46, Else = "" };
+            model.Clauses.Enqueue((" The way back is as long as the way out was.", true));
+            model.Rests.Enqueue(" So you do.");
+            reply = Reply(model, out voice, said: first, isSpeaking: true);
+            Assert.EndsWith(" So you do.", Speak(model, reply, voice));
+        }
+
+        /// <summary>A clause that says again what the reply has said is not said again, however often the model writes it: the reply waits for its thought, and
+        /// says so.</summary>
+        [Fact]
+        public void AReplyThatGoesInCirclesWaitsForItsThought()
+        {
+            var model = new Model { Thought = Enumerable.Range(1, 1000).Select(i => (i * 0.03, " so")).ToArray(), WholeAfter = 32, Else = " The premises don't link cousins to classmates." };
+            model.Clauses.Enqueue(("Let's break down this argument step by step.", false));
+            model.Rests.Enqueue(" So the answer is invalid.");
+            ThoughtfulReply reply = Reply(model, out ReplyVoice voice);
+            Assert.Equal("Let's break down this argument step by step. The premises don't link cousins to classmates. I'm still thinking. Bear with me. I need a little longer. So the answer is invalid.",
+                Speak(model, reply, voice));
+            Assert.InRange(model.Asked.Count(asked => asked.Kind == "clause"), 3, 6);
+            Assert.True(reply.Unsaid >= 1);
+
+            // One that ends on it as well.
+            model = new Model { Thought = model.Thought, WholeAfter = 32 };
+            foreach (bool ends in new[] { false, true, true, true, true, true }) model.Clauses.Enqueue((" The premises don't link cousins to classmates.", ends));
+            model.Rests.Enqueue(" So the answer is invalid.");
+            Assert.EndsWith("classmates. I'm still thinking. Bear with me. I need a little longer. So the answer is invalid.", Speak(model, Reply(model, out voice), voice));
+        }
+
+        /// <summary>A model may answer and then ask for time to think. If its thought comes to the same it has nothing to add, and what it says when it has to
+        /// is its answer again: nobody hears that twice. Whatever is new is said.</summary>
+        [Theory]
+        [InlineData(" There| are three| files in that folder|.", "")]
+        [InlineData("|There are three files in that folder.| They| are empty.", " They are empty.")]
+        [InlineData(" There| are| four files in that folder.", " There are four files in that folder.")]
+        [InlineData(" There| are.", " There are.")]
+        [InlineData(" Three.", " Three.")]
+        public void AnAnswerIsNotGivenTwice(string goesOn, string heard)
+        {
+            var model = new Model { Thought = new[] { (0.2, "Three") }, WholeAfter = 0.4, Else = "" };
+            model.Rests.Enqueue("");
+            model.Rests.Enqueue(goesOn);
+            const string said = "Let me look. There are three files in that folder.";
+            ThoughtfulReply reply = Reply(model, out ReplyVoice voice, said: said, isSpeaking: true);
+            voice.Say(said);
+            voice.Add(3);
+            Assert.Equal(heard, Speak(model, reply, voice));
+            Assert.Equal(("goes on", false), (model.Asked[^1].Kind, reply.WasCut));
+        }
+
+        /// <summary>One that would give its answer again of its own accord is not made to go on: that was the answer to its thought.</summary>
+        [Theory]
+        [InlineData("I'll work that out for you. So the answer is 391.", "\nSo the| answer is 391.", "", 1)]
+        [InlineData("I'll work that out for you. So the answer is 391.", " So the answer is 391.| It is| odd.", " It is odd.", 1)]
+        [InlineData("I'll work that out for you. So the answer is 381.", " Sorry,| the answer is 391.", " Sorry, the answer is 391.", 1)]
+        [InlineData("我来算一下。所以答案是391。", "所以|答案是391。", "", 1)]
+        [InlineData("我来算一下。数字5的英文是", "five|.", "five.", 1)]
+        // It has not answered: then it says so again, or something new when it has to.
+        [InlineData("I'll work that out for you.", " I'll work that| out for you.", " I'll work that out for you.", 1)]
+        [InlineData("I'll work that out for you.", "", " So the answer is 391.", 2)]
+        public void AnAnswerThatTheThoughtComesToIsNotGivenAgain(string said, string goesOn, string heard, int asked)
+        {
+            var model = new Model { Thought = new[] { (0.2, "391") }, WholeAfter = 0.4, Else = "" };
+            model.Rests.Enqueue(goesOn);
+            model.Rests.Enqueue(" So the answer is 391.");
+            ThoughtfulReply reply = Reply(model, out ReplyVoice voice, said: said, isSpeaking: true);
+            voice.Say(said);
+            voice.Add(3);
+            Assert.Equal(heard, Speak(model, reply, voice));
+            Assert.Equal((asked, false), (2 - model.Rests.Count, reply.WasCut));
+        }
+
+        /// <summary>Made to go on after its answer, a reply may go on with its thought, which is often in another language.</summary>
+        [Theory]
+        [InlineData("让我数一下，清单里一共有四个东西。", "\n\nThe| list| has four| items: milk and bread.", "")]
+        [InlineData("让我数一下，清单里一共有四个东西。", " Four|.", "")]
+        [InlineData("让我数一下，清单里一共有四个东西。", " 有牛奶|和面包。", " 有牛奶和面包。")]
+        [InlineData("让我数一下，清单里一共有四个东西。", " 用|的是| Python。", " 用的是 Python。")]
+        [InlineData("Let me count. There are four of them.", " 一共|有四个东西，牛奶和面包。", "")]
+        // It has not answered yet: then it does in any.
+        [InlineData("让我想想。", " The| list| has four| items.", " The list has four items.")]
+        public void AnAnswerIsNotGivenAgainInAnotherLanguage(string said, string goesOn, string heard)
+        {
+            var model = new Model { Thought = new[] { (0.2, "Four") }, WholeAfter = 0.4, Else = "" };
+            model.Rests.Enqueue("");
+            model.Rests.Enqueue(goesOn);
+            ThoughtfulReply reply = Reply(model, out ReplyVoice voice, said: said, isSpeaking: true);
+            voice.Say(said);
+            voice.Add(3);
+            Assert.Equal(heard, Speak(model, reply, voice));
+            Assert.Equal(("goes on", false), (model.Asked[^1].Kind, reply.WasCut));
+        }
+
+        /// <summary>Where the model would call a function it has nothing more to say. Once it has thought, a reply that may call one is told apart: someone else goes
+        /// on, or, if nothing comes of that, the reply does with what it owes.</summary>
+        [Fact]
+        public void AReplyThatWouldCallAFunctionAfterItsThoughtSaysSo()
+        {
+            Model Thinks() => new() { Thought = new[] { (0.2, "Ask") }, WholeAfter = 2, Else = Model.Call };
+            Model model = Thinks();
+            model.Rests.Enqueue(Model.Call);
+            ThoughtfulReply reply = Reply(model, out ReplyVoice voice, likely: "zh", wantsTime: true, mayCall: true);
+            Assert.Equal("让我", Speak(model, reply, voice));
+            Assert.True(reply is { WantsToCall: true, OwesAnswer: true, WasCut: false });
+            model.Rests.Enqueue("想好了。");
+            async Task<string> GoesOn()
+            {
+                string all = "";
+                await foreach (string words in reply.GoOnAsync(CancellationToken.None)) all += words;
+                return all;
+            }
+            Assert.Equal("想好了。", GoesOn().GetAwaiter().GetResult());
+            Assert.Equal(("goes on", "让我"), (model.Asked[^1].Kind, model.Asked[^1].Said));
+            Assert.False(reply.OwesAnswer);
+
+            // It has answered, and wants something done.
+            model = Thinks();
+            model.Rests.Enqueue(" That makes two days.|" + Model.Call);
+            reply = Reply(model, out voice, wantsTime: true, mayCall: true);
+            Assert.EndsWith(" That makes two days.", Speak(model, reply, voice));
+            Assert.True(reply is { WantsToCall: true, OwesAnswer: false });
+
+            // Nobody else goes on: it must say something itself.
+            model = Thinks();
+            model.Rests.Enqueue(Model.Call);
+            model.Rests.Enqueue(" It is two days.");
+            reply = Reply(model, out voice, wantsTime: true);
+            Assert.EndsWith(" It is two days.", Speak(model, reply, voice));
+            Assert.False(reply.WantsToCall);
+        }
+
+        /// <summary>A reply whose model has asked for time says so at once, in the user's language, and goes on with what the model makes of that. It guesses
+        /// nothing before there is a thought.</summary>
+        [Fact]
+        public void AReplyWhoseModelWantsTimeSaysSoAtOnce()
+        {
+            var model = new Model { Thought = new[] { (0.5, "327"), (1.0, "乘以48"), (3.5, "是15696") }, WholeAfter = 4, PieceSeconds = 0.1 };
+            model.Clauses.Enqueue(("算一下|，|先", false));
+            model.Clauses.Enqueue(("等于375。", false));
+            model.Rests.Enqueue("等于|15696。");
+            ThoughtfulReply reply = Reply(model, out ReplyVoice voice, likely: "zh", wantsTime: true);
+            Assert.Equal("让我算一下，等于15696。", Speak(model, reply, voice));
+            Assert.Equal((0, "让我"), model.Voiced[0]);
+            Assert.Equal(("clause", "", "让我"), (model.Asked[0].Kind, model.Asked[0].Thought, model.Asked[0].Said));
+            Assert.Equal((1, 1, 1), (reply.Fillers, reply.Unsaid, model.LanguageAsked));
+            Assert.Equal("rest", model.Asked[^1].Kind);
+        }
+
+        /// <summary>In a language that has no such openings it is a sentence that says so. Where the language is not known, the model writes the first clause.</summary>
+        [Theory]
+        [InlineData("fr", "Un instant, s'il vous plaît. Cela fait 12.")]
+        [InlineData(null, "C'est une belle question sur les pommes, Cela fait 12.")]
+        public void AReplyWhoseModelWantsTimeSaysSoInTheUsersLanguage(string likely, string said)
+        {
+            var model = new Model { Thought = new[] { (0.1, "12") }, WholeAfter = 0.2 };
+            if (likely == null) model.Clauses.Enqueue(("C'est une belle question sur les pommes,", false));
+            model.Rests.Enqueue(" Cela fait 12.");
+            ThoughtfulReply reply = Reply(model, out ReplyVoice voice, likely: likely, wantsTime: true);
+            Assert.Equal(said, Speak(model, reply, voice));
+            Assert.Equal(likely == null ? 0 : 1, reply.Fillers);
         }
 
         /// <summary>The listener waits for the first clause, so it is said while it is written: from its third word on, and not the last word there is,
@@ -200,7 +418,7 @@ namespace InferenceWeb.Tests
             string first = "That is an interesting question about apples and about oranges,", second = " which many people ask themselves on a rainy afternoon,";
             model.Clauses.Enqueue((first, false));
             model.Clauses.Enqueue((second, false));
-            for (int i = 0; i < 40; i++) model.Clauses.Enqueue((" and so we look at it from every side,", false));
+            model.GoOnAndOn(40);
             model.Rests.Enqueue(" and that is it.");
             ThoughtfulReply reply = Reply(model, out ReplyVoice voice);
             Speak(model, reply, voice);
@@ -257,8 +475,8 @@ namespace InferenceWeb.Tests
         /// <summary>What is concluded from half a thought is a guess: it is said only where the thought is stuck or has no end, and whoever hears nothing
         /// for long is told that the reply goes on.</summary>
         [Theory]
-        [InlineData(0, 30, " I'm still thinking. Bear with me.")]
-        [InlineData(0.04, 16, " I'm still thinking.")]
+        [InlineData(0, 30, " I'm still thinking. Bear with me. I need a little longer.")]
+        [InlineData(0.04, 16, " I'm still thinking. Bear with me.")]
         [InlineData(0.01, 4, "")]
         public void AConclusionThatNoThoughtComesForIsSaidInTheEnd(double pace, double held, string told)
         {
@@ -288,7 +506,7 @@ namespace InferenceWeb.Tests
             model.Clauses.Enqueue(("一共有七个苹果，", false));
             model.Rests.Enqueue("一共八个。");
             ThoughtfulReply reply = Reply(model, out ReplyVoice voice, likely: "zh");
-            Assert.Equal("让我们一起数一数篮子里的苹果， 让我再看一遍。我还在想。一共八个。", Speak(model, reply, voice));
+            Assert.Equal("让我们一起数一数篮子里的苹果， 让我再看一遍。我还在想。请再等一下。一共八个。", Speak(model, reply, voice));
             Assert.Equal((1, 2), (reply.Fillers, reply.Unsaid));
         }
 
@@ -384,7 +602,7 @@ namespace InferenceWeb.Tests
             for (int i = 0; i < 2; i++) model.Clauses.Enqueue((" So the answer is no.", true));
             for (int i = 0; i < 2; i++) model.Clauses.Enqueue(("", true));
             ThoughtfulReply concluded = Reply(model, out voice);
-            Assert.Equal("That could be told by the colour of the whole basket, Let me think. I'm still thinking. Bear with me. So the answer is no.",
+            Assert.Equal("That could be told by the colour of the whole basket, Let me think. I'm still thinking. Bear with me. I need a little longer. So the answer is no.",
                 Speak(model, concluded, voice));
         }
 
@@ -428,7 +646,7 @@ namespace InferenceWeb.Tests
             model.Clock.At(2.0, () => released.SetResult());
             model.Clauses.Enqueue(("", true));
             model.Clauses.Enqueue(("Well, what a question that is for a Monday,", false));
-            for (int i = 0; i < 40; i++) model.Clauses.Enqueue((" and so we look at it from every side,", false));
+            model.GoOnAndOn(40);
             model.Rests.Enqueue(" and that is it.");
             ThoughtfulReply reply = Reply(model, out ReplyVoice voice, released: released.Task);
             Assert.StartsWith("Well, what a question that is for a Monday,", Speak(model, reply, voice));
@@ -444,7 +662,7 @@ namespace InferenceWeb.Tests
             model.Clock.At(10, () => released.SetResult());
             string first = "That is an interesting question about apples,";
             model.Clauses.Enqueue((first, false));
-            for (int i = 0; i < 40; i++) model.Clauses.Enqueue((" and so we look at it from every side,", false));
+            model.GoOnAndOn(40);
             model.Rests.Enqueue(" and that is it.");
             ThoughtfulReply reply = Reply(model, out ReplyVoice voice, released: released.Task);
             Speak(model, reply, voice);
@@ -455,7 +673,7 @@ namespace InferenceWeb.Tests
         public void TheMostTokensCutIt()
         {
             var model = new Model { Thought = new[] { (0.2, "Hm") }, WholeAfter = 100 };
-            for (int i = 0; i < 9; i++) model.Clauses.Enqueue(("and so we look at it from every side,", false));
+            model.GoOnAndOn(9);
             ThoughtfulReply reply = Reply(model, out ReplyVoice voice, mostTokens: 25);
             Speak(model, reply, voice);
             Assert.True(reply.WasCut);
@@ -483,7 +701,8 @@ namespace InferenceWeb.Tests
         [Fact]
         public void AReplyOfTooManyClausesIsCut()
         {
-            var model = new Model { Thought = new[] { (0.2, "Hm") }, Else = " and so we look at it," };
+            var model = new Model { Thought = new[] { (0.2, "Hm") } };
+            model.GoOnAndOn(200);
             ThoughtfulReply reply = Reply(model, out ReplyVoice voice, mostTokens: int.MaxValue);
             Speak(model, reply, voice);
             Assert.True(reply.WasCut);
@@ -501,6 +720,21 @@ namespace InferenceWeb.Tests
             model.Rests.Enqueue("一共是八个。");
             ThoughtfulReply reply = Reply(model, out ReplyVoice voice, likely: null);
             Assert.StartsWith("我们一起来数一数篮子里面的苹果， 让我再仔细想一想。", Speak(model, reply, voice));
+            Assert.Equal(0, model.LanguageAsked);
+        }
+
+        /// <summary>One that begins with a number, which it may not say yet, shows no language: somebody is asked for it, once.</summary>
+        [Fact]
+        public void AReplyThatBeginsWithANumberBuysTimeInTheUsersLanguage()
+        {
+            var model = new Model { Thought = new[] { (0.2, "数") }, WholeAfter = 6 };
+            model.Clauses.Enqueue(("327", false));
+            model.Clauses.Enqueue(("算一下。", false));
+            for (int i = 0; i < 40; i++) model.Clauses.Enqueue(("15个，", false));
+            model.Rests.Enqueue("一共是八个。");
+            ThoughtfulReply reply = Reply(model, out ReplyVoice voice, likely: "zh");
+            Assert.StartsWith(" 让我算一下。", Speak(model, reply, voice));
+            Assert.Equal(1, model.LanguageAsked);
         }
 
         [Fact]
@@ -510,7 +744,7 @@ namespace InferenceWeb.Tests
             string first = "That is an interesting question about apples and about oranges and about every fruit,";
             model.Clauses.Enqueue((first, false));
             model.Clauses.Enqueue((" and we look at it from every side.", false));
-            for (int i = 0; i < 40; i++) model.Clauses.Enqueue((" and so we look at it from every side,", false));
+            model.GoOnAndOn(40);
             model.Rests.Enqueue(" and that is it.");
             ThoughtfulReply reply = Reply(model, out ReplyVoice voice);
             Speak(model, reply, voice);
@@ -523,7 +757,7 @@ namespace InferenceWeb.Tests
             model = new Model { ClauseSeconds = 2, Thought = new[] { (0.2, "Hm") }, WholeAfter = 6 };
             model.Clauses.Enqueue(("So, let us look at it,", false));
             model.Clauses.Enqueue((" from this side and then from the other,", false));
-            for (int i = 0; i < 9; i++) model.Clauses.Enqueue((" and so we look at it from every side,", false));
+            model.GoOnAndOn(9);
             model.Rests.Enqueue(" and that is it.");
             reply = Reply(model, out voice);
             Speak(model, reply, voice);

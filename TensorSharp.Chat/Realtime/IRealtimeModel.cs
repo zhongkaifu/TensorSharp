@@ -51,6 +51,13 @@ namespace TensorSharp.Server.Realtime
         /// <summary>Read a conversation that the user's next turn will follow, while nobody waits for it.</summary>
         Task ReadAheadAsync(RealtimeReplyRequest conversation, CancellationToken cancellationToken);
 
+        /// <summary>The reply to the user's next turn in a conversation depends on the language they speak: <see cref="LanguageOfTurnAsync"/> is asked while
+        /// they do.</summary>
+        bool NeedsLanguageAfter(RealtimeReplyRequest conversation) => false;
+
+        /// <summary>The language (a code) in which the user speaks, from how they began, or null: that tells none.</summary>
+        Task<string?> LanguageOfTurnAsync(string clip, CancellationToken cancellationToken) => Task.FromResult<string?>(null);
+
         /// <summary>Whether the user has finished speaking, from their speech so far.</summary>
         /// <param name="within">A reply that has been begun to that speech, or to all but the last of its silence, where the model is to be asked
         /// within its conversation (<see cref="SpokenTurnPolicy.AsksWithReply"/>); null: the question stands by itself.</param>
@@ -74,9 +81,27 @@ namespace TensorSharp.Server.Realtime
         /// <summary>The conversation, the system prompt first where the client gave one.</summary>
         public List<ChatMessage> History { get; init; }
 
+        /// <summary>What the client has told the model itself since the conversation began, where that is not in <see cref="History"/>, or null.</summary>
+        public string? Added { get; init; }
+
+        /// <summary>What a thought about the reply is told beside what was said in the conversation (<see cref="RealtimeSessionOptions.ReasoningInstructions"/>), or
+        /// null: the client has not named that.</summary>
+        public string? ReasoningInstructions { get; init; }
+
         /// <summary>What the model said last in the conversation whose words tell their language (<see cref="TensorSharp.Models.Audio.SpokenLanguage.Telling"/>),
         /// or null: nothing yet. (The conversation may have only the sound of that.)</summary>
         public string? LastReply { get; init; }
+
+        /// <summary>What was said in a clip of the conversation, as the model writes it down ("": nothing), or null: nobody writes it down. For a thought
+        /// about the user's turn (<see cref="TensorSharp.Models.Audio.SpokenThoughtPolicy.Heard"/>).</summary>
+        public Func<string, Task<string>>? WordsOf { get; init; }
+
+        /// <summary>How long the user spoke in the turn that is answered, or 0: they did not.</summary>
+        public double TurnSeconds { get; init; }
+
+        /// <summary>The language of that turn as it was told from how it began (<see cref="IRealtimeModel.LanguageOfTurnAsync"/>), or null: nobody
+        /// asked.</summary>
+        public Task<string?>? TurnLanguage { get; init; }
 
         /// <summary>Words the reply has already said: it goes on from them (null: a reply from its beginning).</summary>
         public string? Said { get; init; }
@@ -91,6 +116,13 @@ namespace TensorSharp.Server.Realtime
 
         /// <summary>The language the client named, or null.</summary>
         public string? Language { get; init; }
+
+        /// <summary>The reply is to be in the language the user has just spoken (<see cref="RealtimeSessionOptions.FollowsUser"/>).</summary>
+        public bool FollowsUser { get; init; }
+
+        /// <summary>The language (a code) that is spoken in a clip of the conversation, or null: nothing tells it. Null for a caller that does not keep it: it is
+        /// asked for whenever it is needed.</summary>
+        public Func<string, CancellationToken, Task<string?>>? LanguageOf { get; init; }
 
         /// <summary>The language the conversation has been in so far, or null: a guess where the client named none.</summary>
         public string? LikelyLanguage { get; init; }

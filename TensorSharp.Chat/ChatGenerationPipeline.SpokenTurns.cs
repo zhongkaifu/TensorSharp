@@ -47,7 +47,7 @@ namespace TensorSharp.Server
             ChatMessage asking = Spoken(question.Text, clipPath);
             asking.ImagePaths = conversation[^1].ImagePaths;
             var asked = new List<ChatMessage>(conversation) { [^1] = asking };
-            return await AskAboutTurnAsync(model, question, asked, session.ResolveCacheScope(null), cancellationToken,
+            return await AskAboutTurnAsync(model, question, asked, session.ResolveCacheScopeOf(ChatSession.SpeakingLine), cancellationToken,
                 sharesClip: clipPath == conversation[^1].AudioPaths[0]).ConfigureAwait(false);
         }
 
@@ -98,9 +98,10 @@ namespace TensorSharp.Server
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             var running = new List<Task<InferenceCompletion>>();
             // Until they are submitted: they run in the same steps, and with the reply that is begun meanwhile.
-            using var preparing = new PreparationHold(engine);
+            using var preparing = new PreparationHold(engine, isLive: true);
             try
             {
+                await MayEncodeAsync(model, cancellationToken).ConfigureAwait(false);
                 object preparationLock = model.MediaPreparationLock;
                 foreach ((List<ChatMessage> messages, ISequenceStepDriver driver) in questions)
                 {
@@ -123,6 +124,10 @@ namespace TensorSharp.Server
                             StepDriver = driver,
                             KeptPrefixTokens = kept,
                             LeastKeptTokens = WorthAState,
+                            IsLive = true,
+                            Priority = LivePriority,
+                            // (A reply waits for all of a short answer, and for no part of a transcript.)
+                            UrgentTokens = maxNewTokens <= SpokenLanguageDriver.MostTokens ? maxNewTokens : 0,
                         });
                     }
                 }

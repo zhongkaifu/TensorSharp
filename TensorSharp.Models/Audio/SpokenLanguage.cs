@@ -31,7 +31,8 @@ namespace TensorSharp.Models.Audio
         {
             "the", "you", "your", "it", "that", "this", "these", "those", "what", "which", "who", "how", "when", "where", "why", "are", "were", "have", "can",
             "could", "would", "should", "with", "from", "my", "our", "they", "their", "she", "of", "and", "about", "there", "here", "some", "please", "tell", "let",
-            "sorry", "sure", "yes", "hello", "thanks", "thank", "good", "great", "well", "does", "did",
+            "sorry", "sure", "yes", "hello", "thanks", "thank", "good", "great", "well", "does", "did", "is", "need", "want", "know", "give", "many", "much",
+            "any", "every", "old", "one", "two", "today", "tomorrow",
         };
 
         [GeneratedRegex(@"[A-Za-zÀ-ɏ]+")]
@@ -72,7 +73,7 @@ namespace TensorSharp.Models.Audio
 
         /// <summary>The language of a reply that begins with <paramref name="text"/> (null: not told), and whether more of it would not tell more.</summary>
         /// <param name="whole">The reply is no longer than that.</param>
-        internal static (string Language, bool Settled) OfOpening(string text, bool whole)
+        public static (string Language, bool Settled) OfOpening(string text, bool whole)
         {
             string said = Tag().Replace(text, " ");
             if (whole) return (Of(said), true);

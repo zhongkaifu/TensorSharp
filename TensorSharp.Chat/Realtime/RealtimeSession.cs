@@ -52,10 +52,11 @@ namespace TensorSharp.Server.Realtime
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
             _time = time ?? TimeProvider.System;
             _toModel = new StreamingResampler(options.InputEncoding.SampleRate(), Rate);
+            SetClock(options.UserTime);
             if (options.TurnDetection is { } detection) _detector.Threshold = detection.Threshold;
             Emit(new RealtimeSessionChanged(true, Id, options));
             _loop = Task.Run(RunAsync);
-            Post(ReadAhead);
+            Post(() => ReadSoon(BeforeOptions));
         }
 
         public string Id { get; } = NewId("sess");
@@ -71,6 +72,7 @@ namespace TensorSharp.Server.Realtime
             DropDraft();
             if (after.InputEncoding != before.InputEncoding) NewStream(keep: true);
             _options = after;
+            if (after.UserTime != before.UserTime) SetClock(after.UserTime);
             if (after.InputEncoding != before.InputEncoding) NewStream(keep: false);
             if (after.TurnDetection is { } detection) _detector.Threshold = detection.Threshold;
             else EndListening();
@@ -82,7 +84,7 @@ namespace TensorSharp.Server.Realtime
                 Listen();
             }
             GoNext();
-            ReadAhead();
+            ReadSoon(AfterOptions);
         });
 
         /// <summary>The user's audio, in the session's input encoding.</summary>

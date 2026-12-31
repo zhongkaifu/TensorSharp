@@ -758,12 +758,14 @@ namespace TensorSharp.Server
         internal sealed class PreparationHold : IDisposable
         {
             private readonly InferenceEngine _engine;
+            private readonly bool _isLive;
             private IDisposable? _scope;
 
-            internal PreparationHold(InferenceEngine engine)
+            internal PreparationHold(InferenceEngine engine, bool isLive = false)
             {
                 _engine = engine;
-                _scope = engine.BeginPreparation();
+                _isLive = isLive;
+                _scope = engine.BeginPreparation(isLive);
             }
 
             internal void Release()
@@ -772,7 +774,7 @@ namespace TensorSharp.Server
                 _scope = null;
             }
 
-            internal void Resume() => _scope ??= _engine.BeginPreparation();
+            internal void Resume() => _scope ??= _engine.BeginPreparation(_isLive);
 
             public void Dispose() => Release();
         }

@@ -129,6 +129,15 @@ namespace TensorSharp.Server
             return HashScope(owner + "|" + epoch.ToString(System.Globalization.CultureInfo.InvariantCulture));
         }
 
+        /// <summary>
+        /// The scope of a line of a live conversation's requests: those that speak its replies and those that think about them have prompts of their own,
+        /// each of which goes on from the last one of its kind. (The requests that call functions are the session's, like a chat's.) Of one scope the prefix
+        /// cache holds on to the newest state only when memory runs short, so in one scope they would lose each other's.
+        /// </summary>
+        internal string ResolveCacheScopeOf(string line) => HashScope(ResolveCacheScope(null) + "|" + line);
+
+        internal const string SpeakingLine = "speaks", ThinkingLine = "thinks";
+
         private string _conversationKey;
 
         /// <summary>

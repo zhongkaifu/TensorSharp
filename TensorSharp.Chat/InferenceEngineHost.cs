@@ -5,8 +5,10 @@
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
+using System.Threading;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using TensorSharp.Models.Audio;
 using TensorSharp.Runtime.Scheduling;
 using TensorSharp.Runtime.Speculative;
 
@@ -93,12 +95,50 @@ namespace TensorSharp.Server
                 {
                     _checkpointStore = value;
                     if (_engine != null)
+                    {
+                        MakeRoomForLiveFiles(_engineModel);
                         _engine.PrefixCheckpointStore = value;
+                    }
                 }
             }
         }
 
         private IPrefixCheckpointStore _checkpointStore;
+        private int _conversations;
+
+        /// <summary>What a model's live conversations begin with is kept beside what its chats begin with, not in place of it.</summary>
+        private void MakeRoomForLiveFiles(object model)
+        {
+            if (_checkpointStore is PrefixCheckpointFileStore files && model is ISpokenThoughtModel { SpokenThought: not null })
+                files.MaxFiles = PrefixCheckpointFileStore.MaxFilesPerModel + PrefixCheckpointFileStore.LiveFilesPerModel;
+        }
+
+        /// <summary>Somebody begins a live conversation with the model: until the result is disposed, the engine (each one, for the reason of
+        /// <see cref="ComputeGate"/>) is never held up for long by one step (<see cref="InferenceEngine.IsInConversation"/>).</summary>
+        internal IDisposable BeginConversation()
+        {
+            Count(1);
+            return new Conversation(this);
+        }
+
+        private void Count(int more)
+        {
+            lock (_gate)
+            {
+                _conversations += more;
+                if (_engine != null) _engine.IsInConversation = _conversations > 0;
+            }
+        }
+
+        private sealed class Conversation(InferenceEngineHost host) : IDisposable
+        {
+            private int _ended;
+
+            public void Dispose()
+            {
+                if (Interlocked.Exchange(ref _ended, 1) == 0) host.Count(-1);
+            }
+        }
 
         internal InferenceEngineHost(ModelLifecycleService lifecycle, ILogger logger)
         {
@@ -137,10 +177,12 @@ namespace TensorSharp.Server
                 SchedulerConfig cfg = SchedulerConfigOverride;
                 string cfgSource = cfg != null ? "host" : "environment";
                 cfg ??= SchedulerConfig.FromEnvironment();
+                MakeRoomForLiveFiles(model);
                 _engine = new InferenceEngine(model, cfg, _logger)
                 {
                     ComputeGate = _computeGate,
                     PrefixCheckpointStore = _checkpointStore,
+                    IsInConversation = _conversations > 0,
                 };
                 _fingerprint = fp;
                 _engineModel = model;

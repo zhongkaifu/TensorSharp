@@ -48,7 +48,7 @@ public sealed class OpenAISpokenCompletionTests : IDisposable
         /// <summary>Whether it was made for spoken conversations: it has a prompt of its own and says when the language changes.</summary>
         public bool Converses;
         public string SpokenReplySystemPrompt(string language) => Converses ? $"You are heard ({language ?? "any"})." : null;
-        public string LanguageChangeNote(string language) => $"(The {language}.)";
+        public string LanguageChangeNote(string language, bool instructed) => $"(The {language}.)";
         public bool HasSpeechOutput => true;
         public string SpeechOutputUnavailableReason => null;
         public IReadOnlyList<string> SpeechVoices => new[] { "female", "male" };

@@ -8,6 +8,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
+using System.Numerics.Tensors;
 using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -73,6 +74,18 @@ namespace TensorSharp.Models.Sophon
         /// <summary>With less than this left to hear, a reply's speech is urgent: a pause in the text's steps, a longer one among them, would be
         /// heard.</summary>
         private const double UrgentSeconds = 1;
+
+        /// <summary>With less than this left to hear, a reply goes on for longer than its share of the device, though not for more than
+        /// <see cref="MostSteps"/> of the engine's steps: the next one may be a prompt's, which takes up to a quarter of a second where somebody
+        /// speaks with the model. A reply that has just begun has a frame or two, and paused for 0.1 to 0.2 s after its first words on a device
+        /// that speaks twice as fast as it is heard.</summary>
+        private const double LeastLeadSeconds = 0.4;
+        private const int MostSteps = 3;
+
+        /// <summary>A reply whose text comes more slowly than it is said is drawn out (<see cref="DrawOut"/>), in more places of a frame the less its listener has
+        /// left to hear: a frame takes a token, and on an M5 Pro the two take 88 to 105 ms for 80 ms of speech. There would be a gap after each frame from the
+        /// second second on, and after a token that comes late: some of the written ones are not said.</summary>
+        internal static int DrawnOutIn(double lead, bool hasSpoken) => lead >= 0.25 ? 0 : lead >= 0.12 ? 1 : lead >= 0.05 || !hasSpoken ? 2 : 3;
 
         /// <summary>A reply that waits for room looks again this often although no other reply has given any back: the
         /// conversations' text takes and gives memory of the same device.</summary>
@@ -203,6 +216,12 @@ namespace TensorSharp.Models.Sophon
             private long _samples;
             private double _heardUntil;
 
+            /// <summary>Its text comes more slowly than it is said.</summary>
+            public bool IsBehind;
+
+            /// <summary>With less than this left to hear, a voice whose text is held back says its words to their end (<see cref="SophonSpeechText.EndBeforeAside"/>).</summary>
+            private const double LastWordsSeconds = 0.15;
+
             public Reply(SophonSpeaker speaker, Style style)
             {
                 _speaker = speaker;
@@ -294,6 +313,7 @@ namespace TensorSharp.Models.Sophon
                 }
                 _taken.Clear();
                 Text.Update();
+                if (Slot != null && !CanGoOn && Lead < LastWordsSeconds) Text.EndBeforeAside();
                 bool waits = !CanGoOn;
                 lock (_speaker._gate) _isWaiting = waits && _edits.Count == 0;
             }
@@ -329,6 +349,7 @@ namespace TensorSharp.Models.Sophon
                 if (Pcm.Count > 0)
                 {
                     if (_samples == 0) FadeIn(CollectionsMarshal.AsSpan(Pcm));
+                    if (IsBehind && !Text.SegmentEnded) DrawOut(Pcm, DrawnOutIn(Lead, HasSpoken));
                     _samples += Pcm.Count;
                     _heardUntil = Math.Max(_heardUntil, Now) + Pcm.Count / (double)SophonCodecDecoder.SampleRate;
                     _audio.Writer.TryWrite(Pcm.ToArray());
@@ -351,6 +372,39 @@ namespace TensorSharp.Models.Sophon
         {
             const int Fade = SophonCodecDecoder.SampleRate / 50;
             for (int i = 0; i < Math.Min(Fade, samples.Length); i++) samples[i] *= 0.5f - 0.5f * MathF.Cos(MathF.PI * (i + 0.5f) / Fade);
+        }
+
+        /// <summary>Make speech last longer without a change of its pitch, by up to an eighth for each of the <paramref name="places"/> in a frame: some periods of the
+        /// voice, or a little of the silence, come twice there. A part of a frame without such a place (a hiss, the beginning of a word) stays as it is. The samples at
+        /// its ends do, too.</summary>
+        internal static void DrawOut(List<float> pcm, int places = 1)
+        {
+            const int Shortest = SophonCodecDecoder.SampleRate / 200, Longest = SophonCodecDecoder.SampleRate / 80, Step = SophonCodecDecoder.SampleRate / 250;
+            const float Alike = 0.9f, Quiet = Silence * Silence;
+            int part = SophonCodecDecoder.SamplesPerFrame / Math.Max(1, places);
+            for (int end = places > 0 ? pcm.Count : 0; end > 0; end -= part)
+            {
+                int start = Math.Max(0, end - part), at = -1, period = 0;
+                ReadOnlySpan<float> frame = CollectionsMarshal.AsSpan(pcm)[start..end];
+                float best = Alike;
+                for (int length = Longest; length >= Shortest && best < 1; length -= 2)
+                    for (int from = 0; from + 2 * length <= frame.Length && best < 1; from += Step)
+                    {
+                        ReadOnlySpan<float> one = frame.Slice(from, length), next = frame.Slice(from + length, length);
+                        float ones = TensorPrimitives.Dot(one, one), nexts = TensorPrimitives.Dot(next, next);
+                        float alike = Math.Max(ones, nexts) < Quiet * length ? 1 : TensorPrimitives.Dot(one, next) / MathF.Sqrt(ones * nexts);
+                        if (alike > best) (best, at, period) = (alike, start + from, length);
+                    }
+                if (at < 0) continue;
+                // From the end of the first period the speech goes back to its beginning, while the second one fades out.
+                var again = new float[period];
+                for (int i = 0; i < period; i++)
+                {
+                    float fade = 0.5f - 0.5f * MathF.Cos(MathF.PI * (i + 0.5f) / period);
+                    again[i] = (1 - fade) * pcm[at + period + i] + fade * pcm[at + i];
+                }
+                pcm.InsertRange(at + period, again);
+            }
         }
 
         /// <summary>The silence that a segment's speech has come to.</summary>
@@ -419,13 +473,8 @@ namespace TensorSharp.Models.Sophon
                     if (_disposed) return;
                     active.Clear();
                     active.AddRange(_replies);
-                    foreach (Reply r in active) r.TakeEdits();
                 }
-                foreach (Reply r in active)
-                {
-                    try { r.ReadEdits(); }
-                    catch (Exception e) { r.Fail(e); }
-                }
+                ReadEdits(active);
 
                 bool engineSteps = GpuLockWaiters.IsStepping(_gpuLock, s_engineAtWork);
                 List<Reply> round = Choose(active, engineSteps, out bool held);
@@ -455,8 +504,22 @@ namespace TensorSharp.Models.Sophon
             }
         }
 
+        /// <summary>What was written for <paramref name="replies"/> meanwhile.</summary>
+        private void ReadEdits(List<Reply> replies)
+        {
+            lock (_gate)
+                foreach (Reply r in replies) r.TakeEdits();
+            foreach (Reply r in replies)
+            {
+                try { r.ReadEdits(); }
+                catch (Exception e) { r.Fail(e); }
+            }
+        }
+
         /// <summary>One round, and more for the replies whose speech is urgent, for as long as the engine's last step took: one frame beside each
-        /// step of a large model would not keep up with the listener. The caller holds the GPU lock.</summary>
+        /// step of a large model would not keep up with the listener. One whose listener the next step would keep waiting has yet more, if need be with
+        /// what is written meanwhile: once the text has ended, the next step may be somebody else's, and a long one. The caller holds the GPU
+        /// lock.</summary>
         private void Turn(List<Reply> replies, TimeSpan longest)
         {
             long began = Stopwatch.GetTimestamp();
@@ -465,13 +528,24 @@ namespace TensorSharp.Models.Sophon
             {
                 Round(round);
                 TimeSpan now = Stopwatch.GetElapsedTime(began);
-                if (2 * now - before > longest) return;
+                foreach (Reply r in round) r.IsBehind = FallsBehind(longest, now - before);
+                double lead = LeadWorthATurn(2 * now - before, longest);
+                if (lead == 0) return;
                 before = now;
                 foreach (Reply r in round) r.Deliver();
-                round = replies.FindAll(r => !r.Done && r.CanGoOn && !WaitsForRoom(r) && r.Lead < UrgentSeconds);
+                ReadEdits(round);
+                round = replies.FindAll(r => !r.Done && r.CanGoOn && !WaitsForRoom(r) && r.Lead < lead);
                 if (round.Count == 0) return;
             }
         }
+
+        /// <summary>A turn that one more round ends at <paramref name="end"/> goes on for the replies with less than this left to hear, beside an
+        /// engine whose last step took <paramref name="step"/>.</summary>
+        internal static double LeadWorthATurn(TimeSpan end, TimeSpan step) => end <= step ? UrgentSeconds : end <= MostSteps * step ? LeastLeadSeconds : 0;
+
+        /// <summary>A reply whose text is being written gets a frame after each step of the engine: whether the two take longer than the frame is heard.</summary>
+        internal static bool FallsBehind(TimeSpan step, TimeSpan frame)
+            => step > TimeSpan.Zero && (step + frame).TotalSeconds > SophonCodecDecoder.SamplesPerFrame / (double)SophonCodecDecoder.SampleRate;
 
         /// <summary>How long replies held back for the engine wait before they look again.</summary>
         private const int HeldMs = 20;
