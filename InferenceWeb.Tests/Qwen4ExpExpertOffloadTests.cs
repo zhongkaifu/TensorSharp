@@ -60,6 +60,9 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
     // Past the host-MoE stream threshold (128 tokens): an offloaded layer's prefill
     // runs on the accelerator with its experts streamed in, not on the host.
     private static readonly int[] LongPrompt = Enumerable.Range(0, 160).Select(i => (i * 53 + 7) % 250).ToArray();
+    /// <summary>As long, for ggml_metal's arms that round in different places: LongPrompt has two experts there whose scores lie within that
+    /// rounding of each other (whichever is taken, the answer is 1.3e-2 from the other's; this one's arms and exact arithmetic take the same).</summary>
+    private static readonly int[] UntiedPrompt = LongPrompt.Select(t => (t + 11) % 250).ToArray();
     private static readonly int[] Steps = { 17, 203, 99, 4, 150, 61 };
 
     private float[][] Run(BackendType backend, Action configure) => Run(backend, configure, Prompt);
@@ -148,6 +151,10 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
         AssertClose("--cpu-moe", all, device, Bound(backend));
     }
 
+    /// <summary>For two arms on ggml_metal of which one hands its hyper-connection streams on as halves and the other cuts its graph at the
+    /// layers: over twenty prompts of 160 rows the two lay at most 2.4e-4 apart, each at most 5.5e-4 from exact arithmetic.</summary>
+    private const double StreamsApart = 5e-4;
+
     /// <summary>Metal multiplies with F32 activations, so the host's Q8_K quantization is the only
     /// difference (measured 1.03e-3). ggml-cuda's MMQ quantizes activations to Q8_1 per 32 values,
     /// and a span cut changes which multiplies and adds it fuses (see q4e_nodes_ffn), so two
@@ -185,8 +192,9 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
             Assert.Equal(8, model.RegisterExpertTiersForTests(experts / 2, 0)));
         float[][] narrow = Run(BackendType.GgmlMetal, MoeCpuOffloadConfig.SetAllLayers, Prompt, model =>
             Assert.Equal(8, model.RegisterExpertTiersForTests(1, 2)));
-        // The slots' experts round unlike the span's, and the delta net's input rows, as halves, amplify that: 1.2e-4 at worst.
-        AssertClose("tier, window covers every route", wide, device, 2e-4);
+        // The slots' experts round unlike the span's, and the delta net's input rows, as halves, amplify that. The span's streams go from layer
+        // to layer as halves; a host's layers take them exact. 2.2e-4 at worst.
+        AssertClose("tier, window covers every route", wide, device, StreamsApart);
         AssertClose("tier, fixed slots only", fixedOnly, device, Bound(BackendType.GgmlMetal));
         AssertClose("tier, narrow window", narrow, device, Bound(BackendType.GgmlMetal));
     }
@@ -771,13 +779,13 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
     [GgmlFact(BackendType.GgmlMetal)]
     public void TieredExperts_WithAWindow_SplitPromptChunks_Metal()
     {
-        float[][] device = Run(BackendType.GgmlMetal, () => { }, LongPrompt);
+        float[][] device = Run(BackendType.GgmlMetal, () => { }, UntiedPrompt);
         float[][] Tiered(string? maxRows, out long staged)
         {
             using var env = new NativeEnvScope();
             env.Set("TS_HOST_MOE_TIER_MAX_ROWS", maxRows);
             long before = GgmlBasicOps.MoeStagePrefetchHits();
-            float[][] rows = Run(BackendType.GgmlMetal, MoeCpuOffloadConfig.SetAllLayers, LongPrompt, model =>
+            float[][] rows = Run(BackendType.GgmlMetal, MoeCpuOffloadConfig.SetAllLayers, UntiedPrompt, model =>
             {
                 var q = Assert.IsType<Qwen4ExpRuntimeModel>(model);
                 int experts = q.ExpertCountForTests;
@@ -790,7 +798,7 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
         float[][] streamed = Tiered("64", out long streamedStaged);
         Assert.Equal(0, splitStaged);
         Assert.True(streamedStaged >= 2, $"the narrowed split did not stream the {LongPrompt.Length}-token prompt");
-        AssertClose("windowed tier, prompt split", split, device, 2e-4);   // 1.0e-4 at worst (TieredExperts_AnswerAsTheAccelerator_Metal)
+        AssertClose("windowed tier, prompt split", split, device, StreamsApart);
         // Streaming stages the layer and computes its experts on other kernels, so the two prompts differ in
         // rounding (4.3e-5 at the prefill on an M5 Pro), which this fixture amplifies; with the router on ggml-metal's
         // fused top-k chain (q4e_metal_fusions) one decode step measured 1.4e-4, every argmax equal.
@@ -807,19 +815,19 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
     public void TieredExperts_PromptOverflow_RunsOnTheAccelerator_Metal()
     {
         // (Every row of the prompt goes through the last layer's experts, as with a tier: one row alone takes other kernels.)
-        float[][] device = Run(BackendType.GgmlMetal, () => { }, LongPrompt, model => ((StandardDecoderModel)model).LastLayerPruningDisabledForTests = true);
+        float[][] device = Run(BackendType.GgmlMetal, () => { }, UntiedPrompt, model => ((StandardDecoderModel)model).LastLayerPruningDisabledForTests = true);
         // (2, 2) leaves rows with three overflow routes, which ggml-metal's MUL_MAT_ID has no kernel for: they are
         // padded to four (an abort before the padding).
         foreach (var (fixedSlots, window) in new[] { (1, 3), (2, 2) })
         {
             long before = GgmlBasicOps.MoeStageBorrows();
-            float[][] narrow = Run(BackendType.GgmlMetal, MoeCpuOffloadConfig.SetAllLayers, LongPrompt, model =>
+            float[][] narrow = Run(BackendType.GgmlMetal, MoeCpuOffloadConfig.SetAllLayers, UntiedPrompt, model =>
                 Assert.Equal(8, model.RegisterExpertTiersForTests(fixedSlots, window)));
             long borrows = GgmlBasicOps.MoeStageBorrows() - before;
             _output.WriteLine($"{fixedSlots} fixed + {window} window slots: staging borrows {borrows}");
             Assert.True(borrows >= 8,
                 $"the {LongPrompt.Length}-token prompt's overflow did not run on the accelerator ({borrows} borrows)");
-            AssertClose($"{fixedSlots}+{window} slots, prompt overflow on the accelerator", new[] { narrow[0] }, new[] { device[0] }, 2e-4);   // 1.1e-4 at worst
+            AssertClose($"{fixedSlots}+{window} slots, prompt overflow on the accelerator", new[] { narrow[0] }, new[] { device[0] }, StreamsApart);
             AssertClose($"{fixedSlots}+{window} slots, decode overflow on the host", narrow, device,
                 Bound(BackendType.GgmlMetal));
         }
@@ -1696,12 +1704,13 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
 
     private void StreamedPrefill(BackendType backend)
     {
-        float[][] device = Run(backend, () => { }, LongPrompt);
-        float[][] all = Run(backend, MoeCpuOffloadConfig.SetAllLayers, LongPrompt);
+        int[] prompt = backend == BackendType.GgmlMetal ? UntiedPrompt : LongPrompt;
+        float[][] device = Run(backend, () => { }, prompt);
+        float[][] all = Run(backend, MoeCpuOffloadConfig.SetAllLayers, prompt);
         CheckGraphReference(backend, "prefill160-device", device);
         CheckGraphReference(backend, "prefill160-host8", all);
         if (backend == BackendType.GgmlCuda)
-            AssertNoFurtherFromExact("--cpu-moe, streamed prefill", all, device, ExactAnswer(LongPrompt));
+            AssertNoFurtherFromExact("--cpu-moe, streamed prefill", all, device, ExactAnswer(prompt));
         else
             AssertClose("--cpu-moe, streamed prefill", all, device, Bound(backend));
     }

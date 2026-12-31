@@ -18,8 +18,8 @@ namespace InferenceWeb.Tests;
 public sealed partial class MetalStepKernelTests
 {
     /// <summary>Qwen4's n-gram layer over a prompt's rows (<see cref="GraphFusion.NgramLayer"/>; its own ops return NaN here), in two steps that share
-    /// their sequences' histories, some with fewer rows than a history has: the streams, the histories they leave, and the read behind them, whose
-    /// normed streams the layer has made. Against the formula in double precision.</summary>
+    /// their sequences' histories, some with fewer rows than a history has: the streams, the histories they leave, and the read behind them. Against the
+    /// formula in double precision.</summary>
     [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.Steps)]
     [InlineData(256, 4, 3, 3, new[] { 40 }, new[] { 17 })]
     [InlineData(256, 4, 3, 3, new[] { 1, 20, 5, 6, 7 }, new[] { 30, 1, 2, 4, 9 })]

@@ -2070,9 +2070,44 @@ namespace
 #endif
     }
 
+#if defined(TSG_GGML_USE_METAL)
+    // The rows that a node which nothing has placed yet has.
+    void set_rows(ggml_tensor* node, std::int64_t rows)
+    {
+        node->ne[1] = rows;
+        node->nb[3] = node->nb[2] = node->nb[1] * static_cast<std::size_t>(rows);
+    }
+
+    tsg::MetalStepHc hc_write_shape(const tsg_dsv4_fused_desc& d) { return { d.i0, d.i1, 32, d.i5, d.i3 == 2, d.i4 }; }
+
+    // The write whose streams these are, all of its rows, or null.
+    ggml_tensor* hc_write_of(const ggml_tensor* streams, const tsg::MetalStepHc& h)
+    {
+        ggml_tensor* made = streams->view_src;
+        return made != nullptr && owned_kind(made) == TSG_GRAPH_STEP_HC_WRITE && streams->view_offs == 0 && owned_desc(made)->i0 == h.hidden && owned_desc(made)->i1 == h.hc
+            && owned_desc(made)->i5 == h.rows ? made : nullptr;
+    }
+
+    // That write of more than a few rows leaves its streams as halves from here on, for a write behind it or a read of this eps. False: a read of
+    // another took them first.
+    bool hc_leave_halves(ggml_tensor* write, const float* eps)
+    {
+        tsg_dsv4_fused_desc& d = *owned_desc(write);
+        if (eps != nullptr)
+        {
+            if (d.i2 != 0 && d.f0 != *eps) return false;
+            d.i2 = 1;
+            d.f0 = *eps;
+        }
+        d.i4 |= tsg::METAL_STEP_HC_HALVES;
+        set_rows(write, tsg::metal_step_hc_write_rows(hc_write_shape(d)));
+        return true;
+    }
+#endif
+
     // GraphFusion.HcRead and HcScatter on ggml_metal as one node each (TSG_GRAPH_STEP_HC_READ, _WRITE,
-    // tsg_metal_step.h); a read behind a write takes the streams' squares the write left. False, and the region's own ops: other
-    // weights than the kernels take, other shapes, or a device without the kernels.
+    // tsg_metal_step.h); behind a write, a read takes the streams' squares that it left, or both take its halves. False, and the region's
+    // own ops: other weights than the kernels take, other shapes, or a device without the kernels.
     bool try_lower_step_hc(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip, const float* fp, int nfp, std::vector<ggml_tensor*>& results)
     {
         if ((kind != FUSED_HC_READ && kind != FUSED_HC_SCATTER) || g_backend_type != BACKEND_TYPE_METAL || nip < 2) return false;
@@ -2094,9 +2129,15 @@ namespace
             if (ns < 3) return false;
             ggml_tensor *block = node_at(g, s[1]), *weights = node_at(g, s[2]);
             if (!floats(block, h.hidden * h.rows) || !floats(weights, h.hc * h.rows) || !available()) return false;
-            ggml_tensor* node = owned_node(g, TSG_GRAPH_STEP_HC_WRITE, width, h.rows + tsg::metal_step_hc_write_rows(h), 1, 1, { streams, block, weights },
+            ggml_tensor* before = tsg::metal_step_hc_in_halves(h) ? hc_write_of(streams, h) : nullptr;
+            if (before != nullptr) hc_leave_halves(before, nullptr);
+            ggml_tensor* node = owned_node(g, TSG_GRAPH_STEP_HC_WRITE, width, tsg::metal_step_hc_write_rows(h), 1, 1, { before != nullptr ? before : streams, block, weights },
                                            static_cast<int>(h.hidden), "a step's hyper-connection write");
-            g->owned_descs.back().i1 = static_cast<int>(h.hc);
+            tsg_dsv4_fused_desc& d = g->owned_descs.back();
+            d.i1 = static_cast<int>(h.hc);
+            d.i3 = before != nullptr ? 2 : 0;
+            d.i4 = tsg::METAL_STEP_HC_FLOATS;
+            d.i5 = static_cast<int>(h.rows);
             results = { ggml_view_2d(g->ctx, node, width, h.rows, node->nb[1], 0) };
             return true;
         }
@@ -2112,31 +2153,16 @@ namespace
         if (!floats(gamma, width) || !matrix(down, width, h.rank) || !matrix(inject, width, h.hc) || !matrix(up, h.rank, width) || !available()) return false;
         const float most = tsg::metal_step_hc_in_halves(h) ? hc_normed_most(g, gamma, h.hidden) : 0.0f;
         if (!(most <= 65504.0f)) return false;   // a half's largest
-        // Behind a write of the same rows, or an n-gram layer, the write's pass does what of the read needs the streams alone: their squares,
-        // or for many rows the streams normed for this read (one read's; another finds neither).
-        ggml_tensor* written = streams->view_src;
-        const bool ngram = written != nullptr && owned_kind(written) == TSG_GRAPH_STEP_NGRAM;
-        const int next = ngram ? 7 : 3;
-        const bool behind = written != nullptr && (ngram || owned_kind(written) == TSG_GRAPH_STEP_HC_WRITE) && streams->view_offs == 0 && written->ne[0] == width
-            && ggml_nelements(written->src[1]) == h.hidden * h.rows && written->src[next] == nullptr && (!ngram || tsg::metal_step_hc_norms(h));
-        if (behind && tsg::metal_step_hc_norms(h))
-        {
-            h.normed = true;
-            written->src[next] = gamma;
-            owned_desc(written)->f0 = fp[0];
-            if (!ngram)   // (which has the room)
-            {
-                written->ne[1] = h.rows + tsg::metal_step_hc_write_rows(h);
-                written->nb[3] = written->nb[2] = written->nb[1] * static_cast<std::size_t>(written->ne[1]);
-            }
-        }
-        ggml_tensor* node = owned_node(g, TSG_GRAPH_STEP_HC_READ, h.hidden, h.rows + tsg::metal_step_hc_read_rows(h), 1, 1, { streams, gamma, down, inject, up },
+        ggml_tensor* write = hc_write_of(streams, h);
+        h.given = write != nullptr && tsg::metal_step_hc_in_halves(h) && hc_leave_halves(write, &fp[0]);
+        ggml_tensor* node = owned_node(g, TSG_GRAPH_STEP_HC_READ, h.hidden, h.rows + tsg::metal_step_hc_read_rows(h), 1, 1, { h.given ? write : streams, gamma, down, inject, up },
                                        static_cast<int>(h.hidden), "a step's hyper-connection read");
         tsg_dsv4_fused_desc& d = g->owned_descs.back();
         d.i1 = static_cast<int>(h.hc);
         d.i2 = static_cast<int>(h.rank);
-        d.i3 = h.normed ? 2 : behind ? 1 : 0;
-        d.i4 = 1;
+        d.i3 = h.given ? 2 : write != nullptr && !tsg::metal_step_hc_in_halves(h) ? 1 : 0;
+        d.i4 = tsg::METAL_STEP_HC_FLOATS;
+        d.i5 = static_cast<int>(h.rows);
         d.f0 = fp[0];
         d.f1 = hc_mix_unit(most);
         results = { ggml_view_2d(g->ctx, node, h.hidden, h.rows, node->nb[1], 0),
@@ -2484,13 +2510,12 @@ namespace
         }
         if (owned_kind(made) != TSG_GRAPH_STEP_HC_READ) return nullptr;
         tsg_dsv4_fused_desc& d = *owned_desc(made);
-        tsg::MetalStepHc h{ d.i0, d.i1, d.i2, ggml_nelements(made->src[0]) / (static_cast<std::int64_t>(d.i0) * d.i1), d.i3 == 2, true };
-        if (rows != h.rows || !tsg::metal_step_hc_norms(h)) return nullptr;   // (a request's rows of a step's)
+        const tsg::MetalStepHc h{ d.i0, d.i1, d.i2, d.i5, d.i3 == 2, d.i4 | tsg::METAL_STEP_HC_HALVES };
+        if (rows != h.rows || !tsg::metal_step_hc_in_halves(h)) return nullptr;   // (a request's rows of a step's)
         ggml_tensor*& halves = g->half_rows[made];
         if (halves != nullptr) return halves;
-        d.i4 |= 2;
-        made->ne[1] = h.rows + tsg::metal_step_hc_read_rows(h);
-        made->nb[3] = made->nb[2] = made->nb[1] * static_cast<std::size_t>(made->ne[1]);
+        d.i4 = h.leaves;
+        set_rows(made, h.rows + tsg::metal_step_hc_read_rows(h));
         halves = ggml_view_2d(g->ctx, made, h.hidden, 1, made->nb[1], tsg::metal_step_hc_halves_at(h));
         halves->type = GGML_TYPE_F16;
         halves->ne[1] = tsg::metal_step_half_rows(h.hidden, h.rows);
@@ -7231,7 +7256,7 @@ namespace
     }
 #endif
 
-    // GraphFusion.NgramLayer on ggml_metal as one node (TSG_GRAPH_STEP_NGRAM), whose streams the next read takes as those of a write.
+    // GraphFusion.NgramLayer on ggml_metal as one node (TSG_GRAPH_STEP_NGRAM).
     // False, and the region's own ops: few rows, other shapes, or a device without the kernels.
     bool try_lower_ngram(TsgGraph* g, int kind, const int* s, int ns, const std::int64_t* ip, int nip, const float* fp, int nfp, std::vector<ggml_tensor*>& results)
     {
@@ -7242,7 +7267,7 @@ namespace
         if (hidden <= 0 || hc <= 0 || ip[2] < 2 || ip[3] < 1) return false;
         const auto floats = [](const ggml_tensor* t, std::int64_t n) { return f32_contiguous(t) && ggml_nelements(t) == n; };
         ggml_tensor *streams = node_at(g, s[0]), *key = node_at(g, s[1]), *value = node_at(g, s[2]);
-        const tsg::MetalStepHc h{ hidden, hc, 32, ggml_nelements(value) / hidden, true };
+        const tsg::MetalStepHc h{ hidden, hc, 32, ggml_nelements(value) / hidden };
         tsg::MetalStepNgram l;
         l.taps = ip[2];
         l.distance = ip[3];
@@ -8273,33 +8298,51 @@ namespace
 #endif
 
 #if defined(TSG_GGML_USE_METAL)
-    // A hyper-connection read whose mix is read as half rows alone (half_rows_beside) leaves no floats.
-    void drop_unread_floats(TsgGraph* g)
+    // What the program, or a pause in it, reads of the nodes' results beside the operands of the graph's nodes.
+    template <class Reads>
+    void visit_other_readers(TsgGraph* g, const Reads& reads)
     {
-        std::unordered_map<const ggml_tensor*, bool> read;
+        for (const Output& o : g->outputs) reads(o.tensor);
+        for (const ggml_tensor* t : g->effects) reads(t);
+        for (const tsg::HostMoeSegment& hm : g->host_moe) for (const ggml_tensor* t : { hm.moe_in, hm.weights, hm.sel_ids, hm.up_scales, hm.pred_next }) reads(t);
+        for (const auto& step : g->metal_gdn_steps) visit_gdn_step(step, [&](ggml_tensor* t) { reads(t); });
+    }
+
+    bool is_view(const ggml_tensor* node)
+    {
+        return node->op == GGML_OP_VIEW || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE;
+    }
+
+    // A hyper-connection's node leaves of its rows what something reads: the floats of a read's mix or of a write's streams beside the halves that other
+    // nodes take (half_rows_beside, hc_leave_halves), or a write's halves.
+    void drop_unread_hc_rows(TsgGraph* g)
+    {
+        std::unordered_map<ggml_tensor*, int> read;   // of each node that leaves both, what is read
         for (int i = 0; i < ggml_graph_n_nodes(g->graph); i++)
-            if (const ggml_tensor* node = ggml_graph_node(g->graph, i); owned_kind(node) == TSG_GRAPH_STEP_HC_READ && (owned_desc(node)->i4 & 2) != 0) read[node] = false;
+            if (ggml_tensor* node = ggml_graph_node(g->graph, i); (owned_kind(node) == TSG_GRAPH_STEP_HC_READ || owned_kind(node) == TSG_GRAPH_STEP_HC_WRITE)
+                && (owned_desc(node)->i4 & tsg::METAL_STEP_HC_HALVES) != 0)
+                read[node] = owned_kind(node) == TSG_GRAPH_STEP_HC_READ ? tsg::METAL_STEP_HC_HALVES : 0;
         if (read.empty()) return;
         const auto reads = [&](const ggml_tensor* t) {
             if (t == nullptr || t->type != GGML_TYPE_F32) return;
-            const auto it = read.find(t->view_src != nullptr ? t->view_src : t);
-            if (it == read.end()) return;
-            const ggml_tensor *node = it->first, *streams = node->src[0];
-            const std::int64_t rows = ggml_nelements(streams) / (node->ne[0] * owned_desc(node)->i1);
-            if (t->view_offs < node->nb[1] * static_cast<std::size_t>(rows)) it->second = true;
+            const auto it = read.find(const_cast<ggml_tensor*>(t->view_src != nullptr ? t->view_src : t));
+            if (it != read.end() && t->view_offs < it->first->nb[1] * static_cast<std::size_t>(owned_desc(it->first)->i5)) it->second |= tsg::METAL_STEP_HC_FLOATS;
         };
         for (int i = 0; i < ggml_graph_n_nodes(g->graph); i++)
         {
             const ggml_tensor* node = ggml_graph_node(g->graph, i);
-            if (node->op == GGML_OP_VIEW || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE) continue;
-            for (const ggml_tensor* t : node->src) reads(t);
+            if (is_view(node)) continue;
+            const bool given = (owned_kind(node) == TSG_GRAPH_STEP_HC_READ || owned_kind(node) == TSG_GRAPH_STEP_HC_WRITE) && owned_desc(node)->i3 == 2;
+            if (given) read.at(node->src[0]) |= tsg::METAL_STEP_HC_HALVES;
+            for (int k = given ? 1 : 0; k < GGML_MAX_SRC; k++) reads(node->src[k]);
         }
-        for (const Output& o : g->outputs) reads(o.tensor);
-        for (const ggml_tensor* t : g->effects) reads(t);
-        for (const tsg::HostMoeSegment& hm : g->host_moe) reads(hm.moe_in);
-        for (const auto& step : g->metal_gdn_steps) visit_gdn_step(step, [&](ggml_tensor* t) { reads(t); });
-        for (const auto& [node, floats] : read)
-            if (!floats) owned_desc(node)->i4 = 2;
+        visit_other_readers(g, reads);
+        for (const auto& [node, leaves] : read)
+        {
+            tsg_dsv4_fused_desc& d = *owned_desc(node);
+            d.i4 = leaves != 0 ? leaves : tsg::METAL_STEP_HC_FLOATS;
+            if (d.kind == TSG_GRAPH_STEP_HC_WRITE) set_rows(node, tsg::metal_step_hc_write_rows(hc_write_shape(d)));   // (a read's results lie behind its floats)
+        }
     }
 
     // The same for the reads of residual streams (wide_half_rows).
@@ -8320,13 +8363,10 @@ namespace
         for (int i = 0; i < ggml_graph_n_nodes(g->graph); i++)
         {
             const ggml_tensor* node = ggml_graph_node(g->graph, i);
-            if (node->op == GGML_OP_VIEW || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE) continue;
+            if (is_view(node)) continue;
             for (const ggml_tensor* t : node->src) reads(t);
         }
-        for (const Output& o : g->outputs) reads(o.tensor);
-        for (const ggml_tensor* t : g->effects) reads(t);
-        for (const tsg::HostMoeSegment& hm : g->host_moe) for (const ggml_tensor* t : { hm.moe_in, hm.weights, hm.sel_ids, hm.up_scales, hm.pred_next }) reads(t);
-        for (const auto& step : g->metal_gdn_steps) visit_gdn_step(step, [&](ggml_tensor* t) { reads(t); });
+        visit_other_readers(g, reads);
         for (const auto& [node, floats] : read)
         {
             tsg_wide_residual& w = *static_cast<tsg_wide_residual*>(owned_desc(node)->object);
@@ -8610,7 +8650,7 @@ namespace
         }
 #endif
 #if defined(TSG_GGML_USE_METAL)
-        drop_unread_floats(g);
+        drop_unread_hc_rows(g);
         drop_unread_wide_rows(g);
 #endif
         // 8-bit activations for the products of the FP4 types the program names (NVFP4 and MXFP4 for the model's

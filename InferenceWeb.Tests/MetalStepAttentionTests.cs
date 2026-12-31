@@ -1057,7 +1057,7 @@ public sealed class MetalStepAttentionTests(ITestOutputHelper output) : IDisposa
     {
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F16, true);
         string path = Write(family, topK);
-        int[] texts = topK == 16 ? [1, 3, 4, 7, 8] : [0];
+        int[] texts = topK == 16 ? [0, 1, 3, 6, 13] : [0];
         int close = 0;
         foreach (int text in texts)
         {

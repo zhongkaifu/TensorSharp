@@ -123,16 +123,17 @@ enum tsg_dsv4_fused_kind : int32_t
     // i0 T; a weight is the expert's softmax probability, over the picks' sum (at least f0) where i2 & 2, times f1.
     TSG_GRAPH_STEP_MOE          = 161,
     // A hyper-connection's read and write on ggml_metal's tensor API (tsg_metal_step.h; no other backend
-    // builds them), i0 the streams' width n, i1 their number hc. The read: F32 streams src[0] [hc n, T], gammas src[1] [hc n],
-    // down src[2] [hc n, i2], inject src[3] [hc n, hc] and up src[4] [i2, hc n] (Q8_0; past 16 rows also F32, F16, BF16), f0 the norm's
-    // eps; i3: src[0] is the output of a write whose node has the streams' squares behind it (1) or the streams normed for this read
-    // (2) -> F32 [n, T + scratch], the streams' gated mean in its first T rows (unless i4, past 16 rows, is 2), the write's weights
-    // [hc, T] at metal_step_hc_weights_at; with i4 & 2 the mean as the half rows of a TSG_GRAPH_HALF_ROWS node, over the power of two
-    // f1, at metal_step_hc_halves_at.
+    // builds them), i0 the streams' width n, i1 their number hc, i5 the rows T. The read: F32 streams src[0] [hc n, T], gammas src[1]
+    // [hc n], down src[2] [hc n, i2], inject src[3] [hc n, hc] and up src[4] [i2, hc n] (Q8_0; past 16 rows also F32, F16, BF16), f0 the
+    // norm's eps; i3 1: src[0] is the output of a write whose node has the streams' squares behind it (up to 16 rows), 2: src[0] is the
+    // node of a write that leaves halves -> F32 [n, T + scratch], the streams' gated mean in its first T rows (unless i4, past 16 rows, is
+    // 2), the write's weights [hc, T] at metal_step_hc_weights_at; with i4 & 2 the mean as the half rows of a TSG_GRAPH_HALF_ROWS node, over
+    // the power of two f1, at metal_step_hc_halves_at.
     TSG_GRAPH_STEP_HC_READ      = 162,
-    // The write: F32 streams src[0] [hc n, T], the block's output src[1] [n, T] and weights src[2] [hc, T] -> F32 [hc n, T + 1 or more],
-    // the streams plus src[1] * 2 sigmoid(weight / hc) in its first T rows, then every stream's sum of squares [hc, T]; or, with the
-    // gammas src[3] [hc n] and eps f0 of the read behind it (past 16 rows), the streams normed for it, in halves.
+    // The write: F32 streams src[0] [hc n, T], or with i3 2 the halves of the write whose node src[0] is, the block's output src[1] [n, T]
+    // and weights src[2] [hc, T] -> F32 [hc n, metal_step_hc_write_rows]: the streams plus src[1] * 2 sigmoid(weight / hc) in its first T rows,
+    // then every stream's sum of squares [hc, T]. Past 16 rows, without the squares: those rows with i4 & 1, and with i4 & 2 the streams as
+    // halves, for a read of eps f0 (the C# side never sees them).
     TSG_GRAPH_STEP_HC_WRITE     = 163,
     // The small stages of a DFlash2 drafter's block on ggml_metal (tsg_metal_draft.h; no other backend builds the nodes). The dynamic
     // grouped convolution of blocks of i0 rows: F32 rows src[0] [K, T], the rows' deltas src[1] [i4, T] and the filter src[2] [K, i1, 2]
@@ -178,8 +179,7 @@ enum tsg_dsv4_fused_kind : int32_t
     // add to them, by the products of their embeddings, values src[1] [n, T] and keys src[2] [n * hc, T], the gammas src[3], src[4] and
     // src[5] of the keys', the streams' and the gated values' norms and the taps src[6] [n * hc, taps]; n = i0, hc = i1. Its object, a
     // MetalStepNgram, has the sequences' rows and histories, which move on past the step inside the node. -> F32 [n * hc, T +
-    // metal_step_ngram_rows]: the new streams, and for the read behind it what a TSG_GRAPH_STEP_HC_WRITE leaves, src[7] and f0 being that
-    // read's gammas and eps.
+    // metal_step_ngram_rows]: the new streams.
     TSG_GRAPH_STEP_NGRAM        = 172,
 };
 

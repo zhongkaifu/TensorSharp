@@ -93,18 +93,18 @@ constexpr int METAL_STEP_MOE_ROUTER = 1, METAL_STEP_MOE_NORMALIZE = 2, METAL_STE
 bool metal_step_takes_moe(const MetalStepMoe& m);
 std::int64_t metal_step_moe_rows(const MetalStepMoe& m);
 
-// A hyper-connection of a step: `rows` rows of `hc` streams of `hidden` floats, a gate of `rank`. Past 16 rows, `normed`: the write
-// before a read leaves the read's normed streams behind its own, and `halves`: the read leaves its mix as the rows of a
-// TSG_GRAPH_HALF_ROWS node too.
-struct MetalStepHc { std::int64_t hidden = 0, hc = 0, rank = 0, rows = 0; bool normed = false, halves = false; };
+// A hyper-connection of a step: `rows` rows of `hc` streams of `hidden` floats, a gate of `rank`. Past 16 rows a write leaves its streams as halves
+// for the read and the write behind it (`given`: these streams come so), and as floats for whatever else reads them; a read leaves its mix as
+// floats, as the rows of a TSG_GRAPH_HALF_ROWS node, or as both.
+enum MetalStepHcLeaves { METAL_STEP_HC_FLOATS = 1, METAL_STEP_HC_HALVES = 2 };
+struct MetalStepHc { std::int64_t hidden = 0, hc = 0, rank = 0, rows = 0; bool given = false; int leaves = METAL_STEP_HC_FLOATS; };
 bool metal_step_takes_hc(const MetalStepHc& h);
 bool metal_step_takes_hc_weights(const MetalStepHc& h, int type, std::int64_t K, std::int64_t row_bytes);   // a matrix of the read
+bool metal_step_hc_in_halves(const MetalStepHc& h);            // more rows than those 16
 std::int64_t metal_step_hc_read_rows(const MetalStepHc& h);    // the rows of `hidden` floats a read's node has behind the mix
 std::size_t metal_step_hc_weights_at(const MetalStepHc& h);    // where in it the write's weights begin, in bytes
 std::size_t metal_step_hc_halves_at(const MetalStepHc& h);     // and the mix as half rows
-bool metal_step_hc_in_halves(const MetalStepHc& h);            // past those 16 rows: a read's normed streams are halves
-bool metal_step_hc_norms(const MetalStepHc& h);                // a write of these rows can leave the next read's normed streams
-std::int64_t metal_step_hc_write_rows(const MetalStepHc& h);   // the rows of hc * hidden floats a write's node has behind the streams
+std::int64_t metal_step_hc_write_rows(const MetalStepHc& h);   // the rows of hc * hidden floats of a write's node
 
 // The n-gram layer of more than 16 rows (TSG_GRAPH_STEP_NGRAM): each sequence's rows of the step, one sequence's behind the other's, and
 // its history F32 [hidden * hc, (taps - 1) * distance].

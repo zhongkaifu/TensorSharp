@@ -1083,15 +1083,75 @@ public sealed partial class MetalStepKernelTests(ITestOutputHelper output)
         }
     }
 
-    /// <summary>Past a few rows a write norms its streams for the read behind it, and a read leaves its mean as the half rows of the products
-    /// and routed experts that take it: bit for bit what the nodes make of them apart (behind a scale by one, which is none of them). A
-    /// write's second read norms for itself, and a mean that something reads as floats is left as both.</summary>
+    /// <summary>Past a few rows a write takes the streams of the write before it as halves, over a power of two of each, and leaves them so: from layer to
+    /// layer they lose the halves' rounding, whatever a stream's size, and nothing else. What takes the streams of one of the writes as floats gets
+    /// those.</summary>
     [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.Steps)]
-    [InlineData(512, 4, 64, 40, false)]
-    [InlineData(256, 8, 32, 70, true)]
-    [InlineData(2048, 4, 256, 100, false)]
-    [InlineData(256, 4, 32, 1100, true)]
-    public void AWriteNormsForItsReadAndAReadRoundsForItsProducts(int n, int hc, int rank, int rows, bool floats)
+    [InlineData(256, 4, 32, 17)]
+    [InlineData(512, 4, 64, 100)]
+    [InlineData(256, 8, 32, 40)]
+    [InlineData(4096, 4, 32, 33)]
+    [InlineData(8192, 4, 32, 20)]
+    [InlineData(256, 4, 32, 1100)]
+    public void StreamsGoFromWriteToWriteAsHalves(int n, int hc, int rank, int rows)
+    {
+        const int Layers = 6, Tapped = 2;
+        const float eps = 1e-6f;
+        int width = n * hc;
+        var rng = new Random(n + rows);
+        float[] gamma = Normal(rng, width, 0.1).Select(v => 0.6f + v).ToArray(), streams = Normal(rng, width * rows);
+        (int Format, byte[] Data) down = (Q8, Weights(Q8, width, rank, 0.02, 51)), inject = (Q8, Weights(Q8, width, hc, 0.02, 52)), up = (Q8, Weights(Q8, rank, width, 0.1, 53));
+        float[][] blocks = [.. Enumerable.Range(0, Layers).Select(_ => Normal(rng, n * rows))], weights = [.. Enumerable.Range(0, Layers).Select(_ => Normal(rng, hc * rows, 5))];
+        // Rows of every size, one of zeros, and a stream of one value.
+        double[] size = [.. Enumerable.Range(0, rows).Select(t => (t % 16) switch { 4 => 1e-3, 5 => 500, 7 => 0, 8 => 1e-12, 9 => 1e12, _ => 1 })];
+        for (int i = 0; i < streams.Length; i++) streams[i] *= (float)size[i / width];
+        foreach (float[] b in blocks)
+            for (int i = 0; i < b.Length; i++) b[i] *= (float)size[i / n];
+        Array.Clear(streams, 11 * width + n, n);
+        streams[11 * width + n + 3] = 1e6f;
+        float[][] y = null;
+        using (new MetalStepParts(GgmlMetalStepKernels.HyperConnections))
+            Assert.Equal(2 * Layers, Taken(() => y = Step(
+                [(GraphFormat.F32, [width], gamma), (down.Format, [width, rank], down.Data), (inject.Format, [width, hc], inject.Data), (up.Format, [rank, width], up.Data)],
+                [([width, rows], streams), .. blocks.Select(b => (new long[] { n, rows }, b)), .. weights.Select(v => (new long[] { hc, rows }, v))], (g, w, x) =>
+                {
+                    int s = x[0], tapped = 0;
+                    var results = new List<(int, long)>();
+                    for (int l = 0; l < Layers; l++)
+                    {
+                        s = HcWrite(g, s, x[1 + l], x[1 + Layers + l], n, hc, rows);
+                        if (l == Tapped) tapped = s;
+                        (int mixed, int injected) = HcRead(g, s, w[0], w[1], w[2], w[3], n, hc, rank, rows, eps);
+                        results.AddRange([(mixed, (long)n * rows), (injected, (long)hc * rows)]);
+                    }
+                    return [.. results, (tapped, (long)width * rows), (s, (long)width * rows)];
+                })));
+        double worst = 0;
+        foreach (int t in Enumerable.Range(0, rows).Where(t => n * rows < 60_000 || t < 12 || t is >= 1020 and < 1032 || t == rows - 1))
+        {
+            double[] s = streams[(t * width)..((t + 1) * width)].Select(v => (double)v).ToArray();
+            for (int l = 0; l < Layers; l++)
+            {
+                for (int i = 0; i < width; i++) s[i] += blocks[l][t * n + i % n] * 2 / (1 + Math.Exp(-(double)weights[l][t * hc + i / n] / hc));
+                (double[] mean, double[] into) = ExactRead(n, hc, rank, eps, gamma, down, inject, up, s);
+                double m = Distance(y[2 * l][(t * n)..((t + 1) * n)], mean), w = Distance(y[2 * l + 1][(t * hc)..((t + 1) * hc)], into);
+                double left = l == Tapped || l == Layers - 1 ? Distance(y[2 * Layers + (l == Tapped ? 0 : 1)][(t * width)..((t + 1) * width)], s) : 0;
+                worst = Math.Max(worst, left);
+                Assert.True(m < 1.8e-3 && w < 6e-3 && left < 6e-4, $"{hc} streams of {n}, row {t} of {rows}, layer {l}: mean {m:E2}, weights {w:E2}, streams {left:E2} off the exact ones");
+            }
+        }
+        output.WriteLine($"{hc} streams of {n}, {rows} rows: streams at most {worst:E2} off the exact ones after {Layers} writes");
+    }
+
+    /// <summary>Past a few rows a write leaves its streams as halves for the reads behind it, and a read its mean as the half rows of the products and
+    /// routed experts that take it: bit for bit what the nodes make of them apart (behind a scale by one, which is none of them). A read of another
+    /// eps than the first makes its halves of the floats, and a mean that something reads as floats is left as both.</summary>
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.Steps)]
+    [InlineData(512, 4, 64, 40, false, 1e-6f)]
+    [InlineData(256, 8, 32, 70, true, 1e-6f)]
+    [InlineData(2048, 4, 256, 100, false, 1e-5f)]
+    [InlineData(256, 4, 32, 1100, true, 1e-6f)]
+    public void AWriteRoundsForItsReadsAndAReadForItsProducts(int n, int hc, int rank, int rows, bool floats, float secondEps)
     {
         const int Inner = 64, Experts = 8, Routes = 2, Columns = 96;
         const float eps = 1e-6f;
@@ -1116,7 +1176,7 @@ public sealed partial class MetalStepKernelTests(ITestOutputHelper output)
             var results = new List<(int, long)> { (written, (long)width * rows) };
             for (int read = 0; read < 2; read++)
             {
-                (int mixed, int injected) = HcRead(g, Own(written), w[read], w[2], w[3], w[4], n, hc, rank, rows, eps);
+                (int mixed, int injected) = HcRead(g, Own(written), w[read], w[2], w[3], w[4], n, hc, rank, rows, read == 0 ? eps : secondEps);
                 if (floats) results.Add((mixed, (long)n * rows));
                 mixed = Own(mixed);
                 int b = Reshape(g, mixed, n, 1, rows);
