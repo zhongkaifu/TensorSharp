@@ -40,6 +40,8 @@ int firstChunk = int.Parse(Opt("--first-chunk") ?? "0", CultureInfo.InvariantCul
 bool prefill = !args.Contains("--no-prefill");
 int window = int.Parse(Opt("--window") ?? "1", CultureInfo.InvariantCulture), keep = int.Parse(Opt("--keep") ?? Opt("--window") ?? "1", CultureInfo.InvariantCulture);
 if (window < 1 || keep < 1 || keep > window) { Console.Error.WriteLine("[tfnll] --window N and --keep K need 1 <= K <= N"); return 2; }
+// A recurrent layer keeps the state behind every row for windows of up to 16: of a wider one the rows are all kept.
+if (window > 16 && keep != window) { Console.Error.WriteLine("[tfnll] --keep K below N needs --window N <= 16"); return 2; }
 int tree = int.Parse(Opt("--tree") ?? "-1", CultureInfo.InvariantCulture);
 if (tree > 90 || (tree >= 0 && (window < 2 || keep != window))) { Console.Error.WriteLine("[tfnll] --tree PERCENT needs 0 <= PERCENT <= 90, --window N > 1 and no --keep"); return 2; }
 if (Opt("--prompt-products") is string products)

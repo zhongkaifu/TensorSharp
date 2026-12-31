@@ -182,7 +182,8 @@ public sealed class NemoChonkRuntimeTests : IDisposable
     }
 
     /// <summary><c>--prompt-products</c>: a prompt rounds the rows of its K-quant products to 8 bits by the family's own choice and where int8 is asked
-    /// for, not with f16; a decode step never does.</summary>
+    /// for, not with f16. A decode step, a verify window and a prompt's short tail never do, nor does the chunk that runs beside one of them. What a
+    /// checkpoint of the prompt was computed with is in its name.</summary>
     [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.PromptExperts)]
     [InlineData(null, true)]
     [InlineData(PromptProducts.Int8, true)]
@@ -196,11 +197,29 @@ public sealed class NemoChonkRuntimeTests : IDisposable
             WeightType = SyntheticGguf.GgmlType.Q4_K,
         }.Write(Path.Combine(_dir, "rounded.gguf"));
         using NemoChonkRuntimeModel model = Create(path, BackendType.GgmlMetal);
+        Assert.EndsWith(rounds ? "|ggml|prompt=int8" : "|ggml|prompt=f16", model.CheckpointNamespace);
         long before = GgmlMetalStepKernels.Int8Products;
-        _ = model.ForwardRefill(Enumerable.Range(1, 40).ToArray());
+        _ = model.ForwardRefill(Text(40));
         long prompt = GgmlMetalStepKernels.Int8Products - before;
         _ = model.Forward(new[] { 5 });
         Assert.Equal((rounds, 0), (prompt > 0, GgmlMetalStepKernels.Int8Products - before - prompt));
+
+        IBatchedSpeculativeTarget windows = model;
+        foreach (string id in new[] { "a", "b", "c", "d" }) model.EnsureSequenceSlot(id, 256);
+        Assert.Equal(prompt, Rounded(() => model.TryForwardUnified(["a"], [Text(40)], [0], new float[1][])));
+        Assert.Equal(0, Rounded(() => windows.TryBatchedSpecVerify(["a"], [40], 12, Text(12), new int[12], null)));
+        windows.CommitBatchedSpecVerify(["a"], [40], [3]);
+        Assert.Equal(0, Rounded(() => model.TryForwardUnified(["a", "b"], [[7], Text(40)], [43, 0], new float[2][])));      // (TS_UNIFIED_MIXED_FORWARD=1)
+        Assert.Equal(0, Rounded(() => model.TryForwardUnified(["c", "b"], [Text(16), Text(30)], [0, 40], new float[2][])));
+        Assert.Equal(prompt, Rounded(() => model.TryForwardUnified(["c", "d"], [Text(17), Text(40)], [16, 0], new float[2][])));
+
+        static int[] Text(int count) => [.. Enumerable.Range(1, count)];
+        static long Rounded(Func<bool> step)
+        {
+            long at = GgmlMetalStepKernels.Int8Products;
+            Assert.True(step());
+            return GgmlMetalStepKernels.Int8Products - at;
+        }
     }
 
     /// <summary>The same on ggml_cuda: experts as wide as tsg_routed_experts.h's kernels take, and a step's one or two rows by several matrices together

@@ -182,6 +182,7 @@ namespace TensorSharp.Models
         /// as a disposed slot's do.</summary>
         private protected override void OnDFlashRingDisposing(Tensor[] ringK)
         {
+            ClearRowMoves();
             if (_dflashRingSlots == null || !_dflashRingSlots.Remove(ringK, out Slot slot)) return;
             ForgetDFlashFollowGraphsOf(ringK);
             ForgetGraphsOf(slot);

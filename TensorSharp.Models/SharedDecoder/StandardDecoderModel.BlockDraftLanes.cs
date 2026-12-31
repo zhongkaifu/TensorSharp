@@ -118,7 +118,10 @@ namespace TensorSharp.Models
             ArgumentOutOfRangeException.ThrowIfLessThan(width, 1);
             if (latticesOut.Length < m) throw new ArgumentException($"{m} requests' lattices do not fit.", nameof(latticesOut));
             int gamma = DraftBlockFitsWindow ? Math.Min(DFlashSettings.MaxDraftTokens, width) : DFlashSettings.MaxDraftTokens;
-            return TryRunDFlashLanes(requestIds, anchors, carries, positions, gamma, null, null, latticesOut);
+            if (!TryRunDFlashLanes(requestIds, anchors, carries, positions, gamma, null, null, latticesOut)) return false;
+            if (LatticeForTests != null)
+                for (int j = 0; j < m; j++) latticesOut[j] = LatticeForTests(anchors[j], positions[j], latticesOut[j].Positions);
+            return true;
         }
 
         /// <summary>The program of <see cref="TryDraftBatch"/> over blocks of <paramref name="gamma"/> proposals: each lane's chain, or,

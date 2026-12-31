@@ -1307,7 +1307,8 @@ on the tenth position of the main chain. With a drafter that hands over that lat
   given the one it follows. That chance is learned while the server runs, by a logistic fit over the drafter's own probability,
   the candidate's rank among its siblings and its depth (`SpeculationYieldPolicy.NodeChance`), one step of the fit a window, over
   evidence that decays. On recorded drafts of three drafters it chose windows as good as a fit over the whole reply made
-  beforehand. How many of the proposals are verified is the cost table's decision, as it is for a chain, up to 16 rows a request.
+  beforehand. How many of the proposals are verified is the cost table's decision, as it is for a chain: up to 15 a request, or as
+  many as an explicit `--spec-draft` allows.
 - **How deep to draft.** A drafter whose pass takes longer for more positions is asked for as many as the last trees made use of:
   what a tree verified at a depth, less what its rows cost, against what the drafter's next position costs.
 - **Verifying it.** Rows stand in the order they were taken in, so the K/V they write lies in the window's cells as a chain's

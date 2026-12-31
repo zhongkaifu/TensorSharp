@@ -127,12 +127,16 @@ public sealed class DraftTreeVerifyTests(ITestOutputHelper output) : IDisposable
     [InlineData(Nemo, KvCacheDtype.F16, 1, 0)]
     [InlineData(Nemo, KvCacheDtype.F32, 3, 0)]
     [InlineData(NemoEveryPick, KvCacheDtype.F16, 3, 0)]
-    public void ATreesRowsAreTheRowsOfTheChainsItHolds(string family, KvCacheDtype dtype, int sequences, int ringStep)
+    [InlineData(Muse, KvCacheDtype.F16, 2, 32, true)]
+    [InlineData(Muse, KvCacheDtype.F32, 1, 0, true)]
+    [InlineData(Nemo, KvCacheDtype.F16, 2, 0, true)]
+    public void ATreesRowsAreTheRowsOfTheChainsItHolds(string family, KvCacheDtype dtype, int sequences, int ringStep, bool byProgram = false)
     {
         KvCacheDtypeConfig.RestoreForTests(dtype, true);
         if (ringStep > 0) StandardDecoderModel.RingGeometryForTests.Value = (ringStep, 16);
         BackendType backend = TestGates.PinnedGgmlBackend;
         using StandardDecoderModel branching = Create(family, backend).WithNarrowWindows(backend), chain = Create(family, backend).WithNarrowWindows(backend);
+        branching.HostRowMovesRefusedForTests = byProgram;
         IBatchedSpeculativeTarget trees = branching, chains = chain;
         string[] ids = [.. Enumerable.Range(0, sequences).Select(s => "r" + s)];
         int[] at = [.. ids.Select((_, s) => 21 + 9 * s)];
@@ -191,6 +195,7 @@ public sealed class DraftTreeVerifyTests(ITestOutputHelper output) : IDisposable
             $"{branched} of {rounds} commits moved rows, {branching.WindowAdvances} windows ran as a kept step, {chain.WindowAdvances} of the chains'");
         Assert.Equal(rounds, branching.TreeVerifySteps);
         Assert.True(branched > rounds / 3 && branching.TreeRowMoves >= branched, $"{branched} branches, {branching.TreeRowMoves} moves");
+        Assert.Equal(byProgram || backend is BackendType.GgmlCuda or BackendType.GgmlVulkan ? branching.TreeRowMoves : 0, branching.RowMovePrograms);
         // (A step moves on within its caches' window buckets, a tree's like a chain's.)
         Assert.True(branching.WindowAdvances >= chain.WindowAdvances - 1 && chain.WindowAdvances > 0, $"{branching.WindowAdvances} advances, {chain.WindowAdvances} of the chains'");
     }
@@ -205,10 +210,13 @@ public sealed class DraftTreeVerifyTests(ITestOutputHelper output) : IDisposable
     [InlineData(Muse, 16, true)]
     [InlineData(Nemo, 80, false)]
     [InlineData(Nemo, 16, true)]
-    public void ABranchLeavesTheDraftersRingAsItsChainDoes(string family, int slidingWindow, bool fromFeatures)
+    [InlineData(Muse, 16, false, true)]
+    [InlineData(Nemo, 80, false, true)]
+    public void ABranchLeavesTheDraftersRingAsItsChainDoes(string family, int slidingWindow, bool fromFeatures, bool byProgram = false)
     {
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
         using StandardDecoderModel branching = Create(family, TestGates.PinnedGgmlBackend, slidingWindow), chain = Create(family, TestGates.PinnedGgmlBackend, slidingWindow);
+        branching.HostRowMovesRefusedForTests = byProgram;
         IBatchedSpeculativeTarget trees = branching, chains = chain;
         int[] prompt = Text(30);
         int vocab = branching.Config.VocabSize, at = prompt.Length;
@@ -255,7 +263,7 @@ public sealed class DraftTreeVerifyTests(ITestOutputHelper output) : IDisposable
 
     /// <summary>
     /// Through the engine, with a drafter that knows the reply but not always as its first candidate: the proposals branch, replies leave
-    /// the main chain, and each is plain decoding's, over the sliding windows' rings and the drafter's.
+    /// the main chain, and each is plain decoding's, over the sliding windows' rings and the drafter's. A request alone, and three together.
     /// </summary>
     [Theory]
     [InlineData(Muse, KvCacheDtype.F16)]
@@ -268,16 +276,19 @@ public sealed class DraftTreeVerifyTests(ITestOutputHelper output) : IDisposable
         const int maxNew = 150;
         float[] chances = [.55f, .25f, .15f, .05f];
         BackendType backend = TestGates.PinnedGgmlBackend;
-        int[] prompt = Text(40);
-        var text = new List<int>(prompt);
-        using (StandardDecoderModel model = Create(family, backend, slidingWindow: 16))
+        int[][] prompts = [Text(40), Text(33, 1), Text(47, 2)];
+        var texts = new List<List<int>>();
+        foreach (int[] prompt in prompts)
         {
+            var text = new List<int>(prompt);
+            using StandardDecoderModel model = Create(family, backend, slidingWindow: 16);
             float[] logits = model.ForwardPrompt(prompt);
             for (int i = 0; i < maxNew + 20; i++)
             {
                 text.Add(Array.IndexOf(logits, logits.Max()));
                 logits = model.Forward([text[^1]]);
             }
+            texts.Add(text);
         }
         var records = new List<BatchedVerifyRecord>();
         var served = new List<SequenceState>();
@@ -291,17 +302,22 @@ public sealed class DraftTreeVerifyTests(ITestOutputHelper output) : IDisposable
                 model.LatticeForTests = Lattice;
                 return model;
             }, new SpeculationOptions { Enabled = true, LookupDisabledForTests = true }, $"{family}: branching proposals, {dtype} on {backend}", maxNew,
-            [prompt], nearTie: backend == BackendType.GgmlCpu ? 1e-3 : 5e-2, log: output.WriteLine, governed: true, verifyObserver: records.Add, served: served,
+            prompts, nearTie: backend == BackendType.GgmlCpu ? 1e-3 : 5e-2, log: output.WriteLine, governed: true, verifyObserver: records.Add, served: served,
             throughLengthLimit: true);
-        int branched = records.Count(r => r.Parents != null), left = records.Count(r => r.Paths != null);
-        output.WriteLine($"{family} {dtype} on {backend}: {branched} of {records.Count} windows branched, {left} replies left the main chain; " +
-            $"{(double)records.Sum(r => r.Kept[0]) / records.Count:F2} tokens a step");
-        Assert.True(branched > 20 && left > 8, $"{branched} windows branched, {left} left the main chain");
+        foreach (int together in new[] { 1, prompts.Length })
+        {
+            List<BatchedVerifyRecord> steps = records.FindAll(r => r.Kept.Length == together);
+            int branched = steps.Count(r => r.Parents != null), left = steps.Count(r => r.Paths != null);
+            output.WriteLine($"{family} {dtype} on {backend}, {together} together: {branched} of {steps.Count} windows branched, {left} left the main chain; " +
+                $"{steps.Average(r => r.Kept.Average()):F2} tokens a request and step");
+            Assert.True(branched > 20 && left > 8, $"{together} together: {branched} windows branched, {left} left the main chain");
+        }
         Assert.All(served, seq => Assert.True(seq.SpecStats.TreeSteps > 10, $"{seq.SpecStats.TreeSteps} tree steps"));
 
-        // Four candidates a position, the reply's own first, second or third among them, or none of them.
-        DraftLattice Lattice(int position, int width)
+        // Four candidates a position, the reply's own first, second or third among them, or none of them. (The reply is the one that has the anchor there.)
+        DraftLattice Lattice(int anchor, int position, int width)
         {
+            List<int> text = texts.Find(t => position < t.Count && t[position] == anchor) ?? texts[0];
             var tokens = new int[width * 4];
             var scores = new float[width * 4];
             for (int e = 0; e < width; e++)

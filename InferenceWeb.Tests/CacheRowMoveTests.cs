@@ -84,13 +84,17 @@ public sealed unsafe class CacheRowMoveTests : IDisposable
         }
     }
 
-    [Theory]
-    [InlineData(0)]
+    [Fact]
+    public void ThePathsRowsGoToTheirPositions() => RowsGoWhereTheNewestBytesAre(resident: 0);
+
+    /// <summary>Every other cache, or all, with a device copy: its rows move there, the host's stale bytes stay.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
     [InlineData(1)]
     [InlineData(2)]
-    public void ThePathsRowsGoToTheirPositionsWhereTheNewestBytesAre(int resident)
+    public void ThePathsRowsMoveInTheDeviceCopies(int resident) => RowsGoWhereTheNewestBytesAre(resident);
+
+    private void RowsGoWhereTheNewestBytesAre(int resident)
     {
-        if (resident > 0 && TestGates.PinnedGgmlBackend != BackendType.GgmlMetal) return;   // (only a device has device copies)
         var (caches, host, device) = Caches(resident);
         // Paths of windows from position 40, and one whose window lies across the rings' ends (48 and 96 cells).
         foreach (var (from, to) in new (long[] From, long[] To)[] { ([43], [41]), ([42, 45, 47], [41, 42, 43]), ([97, 99, 100, 104], [94, 95, 96, 97]), ([45, 46, 47], [44, 45, 46]) })

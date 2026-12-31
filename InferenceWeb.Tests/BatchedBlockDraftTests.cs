@@ -208,7 +208,7 @@ public sealed class BatchedBlockDraftTests : IDisposable
         int[][] ids = null, aloneIds = null;
         float[][] conf = null, aloneConf = null;
         double worst = 0;
-        int compared = 0, ties = 0;
+        int compared = 0, ties = 0, walked = 0;
         lanes.AfterDraft = (requests, last, pending, position) =>
         {
             int width = ids[0].Length;
@@ -222,13 +222,15 @@ public sealed class BatchedBlockDraftTests : IDisposable
             }
         };
         lanes.Run(2, (_, tIds, tConf, aIds, aConf, _) => (ids, conf, aloneIds, aloneConf) = (tIds, tConf, aIds, aConf), null);
-        _output.WriteLine($"{backend} {variant}: {compared} tokens of the walks within {worst:E2}, {ties} blocks parted at ties");
+        _output.WriteLine($"{backend} {variant}: {compared} of the walks' {walked} tokens within {worst:E2}, {ties} blocks parted at ties");
         Assert.True(together.DraftLattices > 0 && alone.DraftLattices > 0);
+        Assert.True(walked > 0 && compared >= (backend is BackendType.Cpu or BackendType.GgmlCpu ? walked : 0.8 * walked), $"{compared} of {walked} tokens compared, {ties} ties");
 
         void Compare(string which, DraftLattice lattice, int[] walk, float[] confidence)
         {
             Assert.NotNull(lattice);
             Assert.Equal(walk.Length, lattice.Positions);
+            walked += walk.Length;
             var tokens = new int[walk.Length];
             var chances = new float[walk.Length];
             Assert.Equal(walk.Length, lattice.Chain(tokens, chances));

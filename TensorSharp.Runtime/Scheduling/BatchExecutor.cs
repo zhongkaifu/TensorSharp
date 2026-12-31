@@ -4068,7 +4068,7 @@ namespace TensorSharp.Runtime.Scheduling
             int fullWindow = window;
             // Proposals may branch (DraftTree) where the policy weighs each row by its chance to be reached and the trunk computes a
             // window's row from the rows it follows alone: a window then takes the rows likeliest to be reached, not one
-            // continuation's, up to the widest window whatever the drafter's block.
+            // continuation's, up to the widest window whatever the drafter's block, or as many as --spec-draft says.
             int treeWindow = policy != null && !canonical && batched.BatchedSpecExactWindow && !Speculation.TreesDisabledForTests && s_specTree
                 && Array.TrueForAll(ctxs, ctx => ctx.Exec.Speculator is BlockDraftSpeculator)
                 ? Math.Min(window, batched.BatchedSpecTreeWindow(n)) : 0;
@@ -4082,6 +4082,8 @@ namespace TensorSharp.Runtime.Scheduling
             int laneBudget = 0;
             foreach (var ctx in ctxs)
                 laneBudget = Math.Max(laneBudget, ctx.Exec.MaxDraftTokens);
+            if (Speculation.MaxDraftTokensExplicit)
+                treeWindow = Math.Min(treeWindow, 1 + laneBudget);
             int suffixWidth = n == 1 && policy == null ? batched.BatchedSpecSuffixDraftTokens : 0;
             if (suffixWidth > 0 && ((sampledVerify && !batched.BatchedSpecSuffixDraftsSampled) || ctxs[0].Seq.MediaSpans.Count > 0 || !batched.BatchedSpecExactWindow
                 || !batched.BatchedSpecVerifyKeepsDrafter || !ctxs[0].Exec.SupportsBatchDraft))

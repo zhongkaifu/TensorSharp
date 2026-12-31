@@ -751,11 +751,12 @@ namespace TensorSharp.Models
         {
             if (!DraftsLattices) return null;
             DraftLattice lattice = DFlashProposeLattice(lastToken, hPrev, position, width);
-            return lattice != null && LatticeForTests != null ? LatticeForTests(position, lattice.Positions) : lattice;
+            return lattice != null && LatticeForTests != null ? LatticeForTests(lastToken, position, lattice.Positions) : lattice;
         }
 
-        /// <summary>Tests: what a drafter of random weights is taken to have found for so many positions after the anchor's: some of it true.</summary>
-        internal Func<int, int, DraftLattice> LatticeForTests { get; set; }
+        /// <summary>Tests: what a drafter of random weights is taken to have found after an anchor (its token, its position) for so many positions: some
+        /// of it true.</summary>
+        internal Func<int, int, int, DraftLattice> LatticeForTests { get; set; }
 
         public void DraftCatchUp(int[] tokens, float[] hRows, int startPos)
         {

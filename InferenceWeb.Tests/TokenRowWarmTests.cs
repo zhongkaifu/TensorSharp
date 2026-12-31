@@ -40,10 +40,17 @@ public sealed class TokenRowWarmTests : IDisposable
     public void AModelMayGoWhileItsTokenTableIsRead()
     {
         string path = new GptOssSyntheticModelBuilder().Write(Path.Combine(_dir, "model.gguf"));
+        BackendType backend = TestGates.PinnedGgmlBackend;
         for (int i = 0; i < 4; i++)
         {
-            using var model = new GptOssRuntimeModel(path, TestGates.PinnedGgmlBackend);
-            model.WarmUpKernels();
+            Task reads;
+            using (var model = new GptOssRuntimeModel(path, backend))
+            {
+                model.WarmUpKernels();
+                reads = model.HostWarmForTests;
+            }
+            Assert.Equal(backend is BackendType.GgmlMetal or BackendType.GgmlCpu, reads != null);
+            Assert.True(reads == null || reads.IsCompletedSuccessfully, $"{reads?.Status}");
         }
     }
 }

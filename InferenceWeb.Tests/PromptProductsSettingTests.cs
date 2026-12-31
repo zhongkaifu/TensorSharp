@@ -76,6 +76,40 @@ public sealed class PromptProductsSettingTests : IDisposable
         Assert.Equal(PromptProducts.F16, ServerOptionsBuilder.ReadPromptProductsCliFlag(ConfigFileArgs.Expand(["--config", path])));
     }
 
+    /// <summary>The families that round by themselves are those whose prompts were measured; the flag decides for any. (Other backends have no such
+    /// arithmetic, and their checkpoints say nothing of it.)</summary>
+    [Theory]
+    [InlineData("nemochonk", true)]
+    [InlineData("qwen4exp", true)]
+    [InlineData("duplexjev", true)]   // Sophon-Realtime v2's thinker, a Qwen 3.5
+    [InlineData("qwen35", false)]
+    [InlineData("gpt-oss", false)]
+    public void AFamilyRoundsByItselfWhereItWasMeasured(string family, bool rounds)
+    {
+        string path = Path.Combine(_dir, family + ".gguf");
+        path = family switch
+        {
+            "nemochonk" => new NemoChonkSyntheticModelBuilder { Vocab = 128 }.Write(path),
+            "qwen4exp" => Qwen4ExpSyntheticModelBuilder.Write(path),
+            "duplexjev" => new Qwen35DenseSyntheticModelBuilder { Tags = ["text", "duplexjev"] }.Write(path),
+            "qwen35" => new Qwen35DenseSyntheticModelBuilder().Write(path),
+            _ => new GptOssSyntheticModelBuilder().Write(path),
+        };
+        foreach (PromptProducts? chosen in new PromptProducts?[] { null, PromptProducts.Int8, PromptProducts.F16 })
+        {
+            using IDisposable? flow = chosen is { } products ? PromptProductsConfig.ForCurrentFlowInTests(products) : null;
+            using StandardDecoderModel model = family switch
+            {
+                "nemochonk" => new NemoChonkRuntimeModel(path, BackendType.Cpu),
+                "qwen4exp" => new Qwen4ExpRuntimeModel(path, BackendType.Cpu),
+                "duplexjev" or "qwen35" => new Qwen35RuntimeModel(path, BackendType.Cpu),
+                _ => new GptOssRuntimeModel(path, BackendType.Cpu),
+            };
+            Assert.Equal(chosen is { } asked ? asked == PromptProducts.Int8 : rounds, model.PromptRowsRound);
+            Assert.EndsWith("|cpu", model.CheckpointNamespace);
+        }
+    }
+
     [Fact]
     public void AFlowsChoiceEndsWithIt()
     {

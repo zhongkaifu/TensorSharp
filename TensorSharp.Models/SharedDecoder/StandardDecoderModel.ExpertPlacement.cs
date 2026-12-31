@@ -308,6 +308,7 @@ namespace TensorSharp.Models
 
         /// <summary>Tests: the background warm and page locks done (TS_HOST_WARM_WAIT's wait, without the process setting).</summary>
         internal void WaitHostWarmForTests() => _hostWarm?.Wait();
+        internal System.Threading.Tasks.Task HostWarmForTests => _hostWarm;
 
         private void StopHostWarm()
         {

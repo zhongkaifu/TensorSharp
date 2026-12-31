@@ -11,7 +11,9 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Threading.Tasks;
 using TensorSharp.Runtime;
+using TensorSharp.Runtime.Grammar;
 using TensorSharp.Runtime.Paged;
 using TensorSharp.Runtime.Scheduling;
 using TensorSharp.Runtime.Speculative;
@@ -281,7 +283,8 @@ public partial class SpeculativeExecutionTests
         {
             SequenceState seq = work[lane].Sequence;
             int[] prompt = [.. Enumerable.Range(1, 6 + lane)];
-            var plain = new SequenceState("plain", [.. prompt], maxNew, BlockSize, sampling(lane));
+            SamplingConfig drawn = sampling(lane);
+            var plain = new SequenceState("plain", [.. prompt], maxNew, BlockSize, drawn);
             TokenSampler sampler = plain.GetOrCreateSampler();
             var text = new List<int>(prompt);
             var logits = new float[VocabSize];
@@ -291,7 +294,7 @@ public partial class SpeculativeExecutionTests
                 if (t > 0)
                 {
                     FakeBranchingModel.NextLogits(text, logits);
-                    token = sampling(lane).Temperature > 0 ? sampler.SampleRow(logits, plain.OutputTokens) : Argmax(logits);
+                    token = drawn.Temperature > 0 || drawn.Grammar != null ? sampler.SampleRow(logits, plain.OutputTokens) : Argmax(logits);
                 }
                 Assert.True(token == seq.OutputTokens[t], $"lane {lane}'s token {t} is {seq.OutputTokens[t]}, plain decoding's {token}");
                 plain.AppendOutputToken(token);
@@ -391,6 +394,53 @@ public partial class SpeculativeExecutionTests
             Assert.Empty(model.ProtocolViolations);
             return seq;
         }
+    }
+
+    /// <summary>A grammar that the reply brings in itself (<see cref="GrammarConstraint.OnDemand"/>: a tool call opens), its marker complete with each of
+    /// the reply's first tokens in turn. Rows picked on the device are drawn without it: the proposals past the marker leave the tree, with all that follow
+    /// them, on whatever branch they stand, and every later token is drawn under the grammar.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void AGrammarTheReplyBringsInEndsItsBranchesAtTheMarker(int lanes)
+    {
+        var tokens = new SpeculativeRuntimeChecks.IdTokenizer(new FakeBranchingModel().Config.VocabSize);
+        var cache = new GrammarMaskCache(GbnfParser.Parse("root ::= (\"(\" [0-9]* [02468] \")\")*"), GrammarTokenVocabulary.ForTokenizer(tokens));
+        List<int>[] free = [.. RunTreeSteps(TreeOptions(), _ => SamplingConfig.Greedy, 30, lanes).Sequences.Select(seq => seq.OutputTokens.ToList())];
+        int trees = 0, changed = 0;
+        for (int at = 0; at < 14; at++)
+        {
+            SamplingConfig Config(int lane)
+            {
+                SamplingConfig config = SamplingConfig.Greedy;
+                config.Grammar = GrammarConstraint.OnDemand(Task.FromResult(cache), tokens, [.. free[lane].Take(at + 1).Select(id => tokens.Vocab[id])]);
+                return config;
+            }
+            TreeRun run = RunTreeSteps(TreeOptions(), Config, 30, lanes);
+            trees += run.Model.TreeVerifies;
+            for (int lane = 0; lane < lanes; lane++)
+            {
+                List<int> reply = [.. run.Sequences[lane].OutputTokens];
+                Assert.Equal(free[lane].Take(at + 1), reply.Take(at + 1));
+                Assert.All(reply.Skip(at + 1), id => Assert.Equal(0, id % 2));
+                if (!reply.SequenceEqual(free[lane].Take(reply.Count))) changed++;
+            }
+        }
+        Assert.True(trees > 50 && changed > 10 * lanes, $"{trees} trees, {changed} replies changed by the grammar");
+    }
+
+    /// <summary><c>--spec-draft</c> bounds the proposals of a step, a tree's as a chain's.</summary>
+    [Theory]
+    [InlineData(4, 1)]
+    [InlineData(4, 2)]
+    [InlineData(1, 1)]
+    public void AnExplicitDraftLengthBoundsATreesRows(int most, int lanes)
+    {
+        SpeculationOptions options = TreeOptions() with { MaxDraftTokens = most, MaxDraftTokensExplicit = true };
+        TreeRun run = RunTreeSteps(options, _ => SamplingConfig.Greedy, 60, lanes);
+        Assert.Equal(1 + most, run.Records.Max(r => r.Window));
+        Assert.Equal(most > 1, run.Model.TreeVerifies > 10);
+        Assert.InRange(RunTreeSteps(TreeOptions(), _ => SamplingConfig.Greedy, 60, lanes).Records.Max(r => r.Window), 2 + most, 16);
     }
 
     /// <summary>Chains stay chains: where the trunk or the drafter does not take trees, under an explicit gate, and when they are turned off.</summary>

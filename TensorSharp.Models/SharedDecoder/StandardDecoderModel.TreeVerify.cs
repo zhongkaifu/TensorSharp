@@ -52,12 +52,6 @@ namespace TensorSharp.Models
         private int TreeWindow(int sequences)
             => VerifiesBranches && !TreeVerifyDisabledForTests && MovesCacheRows ? Math.Min(BatchedSpecWindow(sequences), SmallChunkRows) : 0;
 
-        /// <summary>Whether rows of the caches can be moved within them (<see cref="MoveCacheRows"/>): caches of whole floats on one device
-        /// whose newest bytes are host memory.</summary>
-        private bool MovesCacheRows
-            => _mesh.IsSingleDevice && !IsMultiNodePipeline && LayerSplitGroup == null && _backend is BackendType.GgmlMetal or BackendType.GgmlCpu
-               && KvGgmlType(_kvCacheDtype.ToDType()) is GraphFormat.F16 or GraphFormat.F32;
-
         /// <summary>How the rows of a verify's windows follow one another: each row's depth (the rows between it and its window's first,
         /// which is where it stands past it) and the rows it sees.</summary>
         internal sealed class WindowTree
@@ -183,7 +177,7 @@ namespace TensorSharp.Models
                 from[i] = start + path[first + i];
                 to[i] = start + first + i + 1;
             }
-            var caches = new List<MovedCache>(2 * slot.K.Length + 2 * (rings is { Followed: true } ? DFlashSettings.NumLayers : 0));
+            var caches = new List<(Tensor Cache, int Ring)>(2 * slot.K.Length + 2 * (rings is { Followed: true } ? DFlashSettings.NumLayers : 0));
             // The caches of the layers the verify ran, a family's extra ones among them.
             for (int e = 0; e < slot.K.Length; e++)
             {
@@ -203,16 +197,13 @@ namespace TensorSharp.Models
                     Add(v[l], ring: true);
                 }
             }
-            if (!GgmlBasicOps.MoveCacheRows(CollectionsMarshal.AsSpan(caches), from, to))
-                throw new InvalidOperationException($"{Config.Architecture}: the rows of {requestId}'s kept path could not be moved.");
+            MoveCacheRows(caches, from, to);
             TreeRowMoves++;
 
             // (A ring has at most its cells: a cache of a slot shorter than its ring is a linear one, whose positions are its rows.)
             void Add(Tensor cache, bool ring)
             {
-                if (cache == null) return;
-                long heads = cache.Sizes[0], cells = cache.Sizes[1], bytes = cache.Storage.ByteLength;
-                caches.Add(new MovedCache(TensorComputePrimitives.GetStoragePointer(cache), bytes, heads, bytes / heads / cells, ring ? cells : 0));
+                if (cache != null) caches.Add((cache, ring ? (int)cache.Sizes[1] : 0));
             }
         }
 
