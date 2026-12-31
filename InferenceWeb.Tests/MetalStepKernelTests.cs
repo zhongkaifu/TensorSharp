@@ -402,30 +402,35 @@ public sealed partial class MetalStepKernelTests(ITestOutputHelper output)
         Assert.True(worst < 2e-3, $"{worst}");
     }
 
-    /// <summary>2 to 48 rows times a Q4_K or Q5_K matrix (tsg_metal_few_rows.h), of a decode or verify step: as exact as F32's products, and a row's bits
-    /// the same whatever rows it is beside. The rows are normed and scaled ones, or a clamped squared ReLU's: the kernel's halves need their largest
-    /// value. Other rows' products, and those that ggml-metal's kernels finish first, are ggml's.</summary>
+    /// <summary>2 to 48 rows times a Q4_K or Q5_K matrix (tsg_metal_few_rows.h), of a decode or verify step, or up to 8 times a Q6_K one: as exact as F32's
+    /// products, and a row's bits the same whatever rows it is beside. The rows are normed and scaled ones, or a clamped squared ReLU's: the kernel's halves
+    /// need their largest value. Other rows' products, and those that ggml-metal's kernels finish first, are ggml's.</summary>
     [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.Steps)]
     [InlineData(Q4K, 256, 32)]
     [InlineData(Q5K, 768, 96)]
     [InlineData(Q4K, 1536, 4128)]
     [InlineData(Q5K, 3072, 4608)]
     [InlineData(Q5K, 4096, 3072)]
+    [InlineData(Q6K, 256, 64)]
+    [InlineData(Q6K, 768, 4128)]
+    [InlineData(Q6K, 3072, 3072)]
     public void AFewRowsOfAKQuantMatrixAreAsExactAsF32(int format, int columns, int matrixRows)
     {
         const float eps = 1e-5f, limit = 16;
         byte[] matrix = KQuant(format, columns, matrixRows, new Random(61)), back = KQuant(format, columns, columns, new Random(64));
         float[] gain = Normal(new Random(62), columns);
         float[][] pool = Rows(columns, 63);
-        float[][] Products(int[] window, bool normed) => Step([(format, [columns, matrixRows], matrix), (GraphFormat.F32, [columns], gain)],
+        float[][] ProductsWith(byte[] values, int height, int[] window, bool normed) => Step([(format, [columns, height], values), (GraphFormat.F32, [columns], gain)],
             [([columns, window.Length], window.SelectMany(t => pool[t]).ToArray())], (g, w, i) =>
         {
             int n = g.Op(GraphOp.Mul, g.Op(GraphOp.RmsNorm, [i[0]], [], [eps]), w[1]);
-            return [(n, (long)columns * window.Length), (g.Op(GraphOp.MulMat, w[0], normed ? n : i[0]), (long)matrixRows * window.Length)];
+            return [(n, (long)columns * window.Length), (g.Op(GraphOp.MulMat, w[0], normed ? n : i[0]), (long)height * window.Length)];
         });
+        float[][] Products(int[] window, bool normed) => ProductsWith(matrix, matrixRows, window, normed);
 
         using var parts = new MetalStepParts(GgmlMetalStepKernels.Dense);
         int[][] windows = [.. Windows.Where(w => w.Length >= (format == Q4K ? 3 : 2)), .. new[] { 17, 48 }.Select(rows => Enumerable.Range(3, rows).Select(t => t % MaxRows).ToArray())];
+        if (format == Q6K) windows = [.. windows.Where(w => w.Length <= 8), [12, 9, 10, 13, 14, 15]];
         var steps = new List<float[]>();
         var rows = new float[MaxRows][];
         Assert.Equal(windows.Length, Taken(() =>
@@ -449,7 +454,9 @@ public sealed partial class MetalStepKernelTests(ITestOutputHelper output)
         output.WriteLine($"format {format} [{columns}, {matrixRows}]: a row at worst {worst:E2} off the exact one");
         Assert.True(worst < 1e-6, $"{worst}");
 
-        Assert.Equal(0, Taken(() => { Products([0], true); Products([0, 1, 2], normed: false); Products(Enumerable.Range(0, 49).Select(t => t % MaxRows).ToArray(), true); }));
+        Assert.Equal(0, Taken(() => { Products([0], true); Products([0, 1, 2], normed: false); }));
+        if (format != Q6K) Assert.Equal(0, Taken(() => Products(Enumerable.Range(0, 49).Select(t => t % MaxRows).ToArray(), true)));
+        else if (columns == 256) Assert.Equal((0, 1), (Taken(() => ProductsWith(KQuant(Q6K, 256, 8224, new Random(65)), 8224, [0, 1, 2], true)), Taken(() => ProductsWith(KQuant(Q6K, 256, 8192, new Random(65)), 8192, [0, 1, 2], true))));
 
         // An FFN of two products with relu(16 tanh(u / 16))^2 between them: the first one's kernel writes that in place of u. Something else that reads it has ggml's.
         float[] x = Enumerable.Range(0, 3).SelectMany(t => pool[8 + t]).ToArray();

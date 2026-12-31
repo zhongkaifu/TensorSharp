@@ -38,6 +38,9 @@ namespace
         float unit;
     };
     static_assert(sizeof(Args) == 48, "TsgFeArgs");
+    struct LogitsArgs { std::uint32_t K, N, rows, ld; };
+    struct RouteArgs { std::uint32_t E, routes, gating, bias, normalize, ld; float least, scale; };
+    constexpr std::int64_t kExperts = 1024, kRoutes = 32;   // what a simdgroup of tsg_fe_route holds of a row
 
     // How a stack of `inputs` a weight row is walked: by simdgroups of 32 lanes, a lane 32 inputs of a weight row.
     struct Walk { int simdgroups = 0, columns = 0; };
@@ -66,11 +69,11 @@ namespace
         std::mutex mu;
         id<MTLDevice> device = nil;
         int state = 0;                              // 0 untried, 1 ready, -1 not here
-        id<MTLComputePipelineState> plan, units, sum;
+        id<MTLComputePipelineState> plan, units, sum, normed, logits, routes[4];   // (routes: of up to 128, 256, 512 and 1,024 experts)
         std::map<std::tuple<int, std::int64_t, bool>, Kernels> stacks;   // by weight format, inputs, the up projection
         std::map<std::tuple<int, std::int64_t, bool>, bool> usable;
         std::map<std::tuple<int, std::int64_t, int>, id<MTLComputePipelineState>> dense;   // by weight format, inputs, simdgroups; nil: it does not compile
-        std::atomic<std::int64_t> nodes{0}, products{0};
+        std::atomic<std::int64_t> nodes{0}, products{0}, routers{0};
     };
     State& state() { static State s; return s; }
     std::atomic<int> g_enabled{1};
@@ -124,7 +127,10 @@ namespace
     }
 
     // The simdgroups that share the inputs of 32 columns of a dense matrix: those that took least on an M5 Pro.
-    int dense_simdgroups(const ggml_tensor* w) { return static_cast<int>(std::min<std::int64_t>(w->ne[1] > 4096 ? 4 : 2, w->ne[0] / kBlock)); }
+    int dense_simdgroups(const ggml_tensor* w)
+    {
+        return static_cast<int>(std::min<std::int64_t>(w->ne[1] > 4096 || w->type == GGML_TYPE_Q6_K ? 4 : 2, w->ne[0] / kBlock));
+    }
 
     // A dense matrix's kernel, compiled on first use; nil where it does not compile. Under s.mu.
     id<MTLComputePipelineState> dense_kernel(State& s, const ggml_tensor* w)
@@ -163,6 +169,9 @@ namespace
             s.plan = pipeline(s, plain, "tsg_fe_plan", static_cast<NSUInteger>(kLeastPairs));
             s.units = pipeline(s, plain, "tsg_fe_units", 32);
             s.sum = pipeline(s, plain, "tsg_fe_sum", 32);
+            s.normed = pipeline(s, plain, "tsg_fe_sum_normed", 256);
+            s.logits = pipeline(s, plain, "tsg_fe_logits", 128);
+            for (int i = 0; i < 4; i++) s.routes[i] = pipeline(s, plain, ("tsg_fe_route_" + std::to_string(1 << i)).c_str(), 32);
             if (!tsg::metal::probe_passes(dev, pipeline(s, plain, "tsg_fe_layout", 32))) throw std::runtime_error("this GPU keeps a cooperative matrix's elements elsewhere");
         }
         catch (const std::exception& e)
@@ -228,14 +237,53 @@ namespace
             threadsPerThreadgroup:MTLSizeMake(32 * static_cast<NSUInteger>(dense_simdgroups(w)), 1, 1)];
     }
 
+    void run_routes(State& s, ggml_metal_device_t dev, const ggml_tensor* node, const tsg_dsv4_fused_desc& d)
+    {
+        using namespace tsg::metal;
+        const ggml_tensor *x = node->src[0], *router = node->src[1], *bias = node->src[2];
+        const std::int64_t K = router->ne[0], E = router->ne[1], rows = x->ne[1], routes = d.i0;
+        const std::size_t picks = static_cast<std::size_t>(rows * routes) * 4, scores = static_cast<std::size_t>(E * rows) * 4;
+        if (!tsg::metal_few_routes_takes(router, rows, routes) || x->type != GGML_TYPE_F32 || x->ne[0] != K || x->ne[2] != 1 || x->ne[3] != 1 || x->nb[0] != sizeof(float)
+            || x->nb[1] % sizeof(float) != 0 || node->type != GGML_TYPE_I32 || node->ne[0] != routes || ggml_nbytes(node) < 2 * picks + scores || d.i1 < 0 || d.i1 > 2
+            || (d.i2 != 0) != (bias != nullptr) || (bias != nullptr && (bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(bias) || ggml_nelements(bias) != E)))
+            throw std::runtime_error("a router of another shape");
+        const auto u32 = [](std::int64_t v) { return static_cast<std::uint32_t>(v); };
+        const ggml_metal_buffer_id bx = aligned(x), br = aligned(router), own = aligned(node);
+        const auto part = [&](std::size_t at) { ggml_metal_buffer_id b = own; b.offs += at; return b; };
+        const Range logits = range_of(part(2 * picks), scores);
+        {
+            const LogitsArgs a{ u32(K), u32(E), u32(rows), u32(static_cast<std::int64_t>(x->nb[1] / sizeof(float))) };
+            const NSUInteger simdgroups = static_cast<NSUInteger>(std::max<std::int64_t>(1, std::min<std::int64_t>(4, K / 128)));
+            id<MTLComputeCommandEncoder> enc = node_encoder().next(dev, { range_of(bx, ggml_nbytes(x)), range_of(br, ggml_nbytes(router)) }, { logits });
+            [enc setComputePipelineState:s.logits];
+            [enc setBytes:&a length:sizeof(a) atIndex:0];
+            bind(enc, bx, 1);
+            bind(enc, br, 2);
+            bind(enc, part(2 * picks), 3);
+            [enc setThreadgroupMemoryLength:simdgroups * 8 * 4 * sizeof(float) atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(E / 4), static_cast<NSUInteger>((rows + 7) / 8), 1) threadsPerThreadgroup:MTLSizeMake(32 * simdgroups, 1, 1)];
+        }
+        const RouteArgs a{ u32(E), u32(routes), u32(d.i1), u32(d.i2), d.i3 != 0 ? 1u : 0u, u32(E), d.f0, d.f1 };
+        const ggml_metal_buffer_id bb = bias != nullptr ? aligned(bias) : part(2 * picks);
+        id<MTLComputeCommandEncoder> enc = node_encoder().next(dev, { logits, range_of(bb, static_cast<std::size_t>(E) * 4) }, { range_of(own, 2 * picks) });
+        [enc setComputePipelineState:s.routes[E <= 128 ? 0 : E <= 256 ? 1 : E <= 512 ? 2 : 3]];
+        [enc setBytes:&a length:sizeof(a) atIndex:0];
+        bind(enc, part(2 * picks), 1);
+        bind(enc, bb, 2);
+        bind(enc, own, 3);
+        bind(enc, part(picks), 4);
+        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(rows), 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    }
+
     void run(State& s, ggml_metal_device_t dev, const ggml_tensor* node, const tsg_dsv4_fused_desc& d)
     {
         using namespace tsg::metal;
-        const ggml_tensor *x = node->src[0], *ids = node->src[1], *weights = node->src[2], *up = node->src[3], *down = node->src[4];
+        const ggml_tensor *x = node->src[0], *ids = node->src[1], *weights = node->src[2], *up = node->src[3], *down = node->src[4], *gain = node->src[5];
         const std::int64_t H = up->ne[0], F = up->ne[1], routes = ids->ne[0], rows = ids->ne[1], pairs = rows * routes;
         const Layout l(H, F, rows, routes);
         if (x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || ggml_nelements(x) != H * rows || down->ne[0] != F || down->ne[1] != H || pairs > most_pairs(s) || ids->nb[1] % 4 != 0
-            || !ggml_is_contiguous(weights) || ggml_nbytes(node) < l.bytes)
+            || !ggml_is_contiguous(weights) || ggml_nbytes(node) < l.bytes
+            || (gain != nullptr && (gain->type != GGML_TYPE_F32 || !ggml_is_contiguous(gain) || ggml_nelements(gain) != H)))
             throw std::runtime_error("a node of another shape");
         const Kernels ku = kernels(s, up->type, H, true), kd = kernels(s, down->type, F, false);
         const ggml_metal_buffer_id bx = aligned(x), bi = aligned(ids), bw = aligned(weights), bu = aligned(up), bd = aligned(down), own = aligned(node);
@@ -300,6 +348,22 @@ namespace
         project(ku, first, bx, bu, inner, 0);
         enc = encoder.next(dev, { rinner, ri, rdown, rplan }, { rproducts });
         project(kd, second, inner, bd, products, 2);
+        if (gain != nullptr)
+        {
+            const ggml_metal_buffer_id bg = aligned(gain);
+            Args last = first;
+            last.unit = d.f1;
+            enc = encoder.next(dev, { rproducts, rw, range_of(bg, ggml_nbytes(gain)) }, { rout });
+            [enc setComputePipelineState:s.normed];
+            [enc setBytes:&last length:sizeof(last) atIndex:0];
+            bind(enc, products, 1);
+            bind(enc, bw, 2);
+            bind(enc, own, 3);
+            bind(enc, bg, 4);
+            [enc setThreadgroupMemoryLength:8 * sizeof(float) atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(rows), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            return;
+        }
         enc = encoder.next(dev, { rproducts, rw }, { rout });
         [enc setComputePipelineState:s.sum];
         [enc setBytes:&first length:sizeof(first) atIndex:0];
@@ -377,10 +441,21 @@ std::int64_t metal_few_experts_rows(std::int64_t width, std::int64_t inner, std:
     return (static_cast<std::int64_t>(Layout(width, inner, rows, routes).bytes) + row - 1) / row - rows;
 }
 
+bool metal_few_routes_takes(const ggml_tensor* router, std::int64_t rows, std::int64_t routes)
+{
+    // One row's router ggml-metal runs beside the products of that row, in their encoder: a node of its own ends it (+7 us a layer, M5 Pro).
+    return router->type == GGML_TYPE_F32 && ggml_is_contiguous(router) && router->ne[2] == 1 && router->ne[3] == 1 && router->ne[0] >= 32 && router->ne[0] % 4 == 0
+        && router->ne[1] % 4 == 0 && router->ne[1] <= kExperts && routes >= 1 && routes <= std::min(kRoutes, router->ne[1]) && rows >= 2 && rows <= kMetalFewExpertsRows;
+}
+
+std::int64_t metal_few_routes_rows(std::int64_t experts, std::int64_t rows, std::int64_t routes) { return (experts * rows + routes - 1) / routes; }
+
 bool metal_few_dense_takes(const ggml_tensor* w, std::int64_t rows)
 {
     // Of two rows ggml-metal has a Q4_K matrix in 68 us where the node takes 73 ([3072, 9216] on an M5 Pro), and a Q5_K one in 66 where it takes 49.
-    if ((w->type != GGML_TYPE_Q4_K && w->type != GGML_TYPE_Q5_K) || rows < (w->type == GGML_TYPE_Q4_K ? 3 : 2) || rows > kMetalFewDenseRows || w->ne[0] % kBlock != 0 || w->ne[1] % kTileColumns != 0
+    if ((w->type != GGML_TYPE_Q4_K && w->type != GGML_TYPE_Q5_K && w->type != GGML_TYPE_Q6_K) || rows < (w->type == GGML_TYPE_Q4_K ? 3 : 2)
+        || rows > (w->type == GGML_TYPE_Q6_K ? kMetalFewQ6Rows : kMetalFewDenseRows) || (w->type == GGML_TYPE_Q6_K && w->ne[1] > kMetalFewQ6Columns) || w->ne[0] % kBlock != 0
+        || w->ne[1] % kTileColumns != 0
         || w->ne[2] != 1 || w->ne[3] != 1 || w->nb[0] != ggml_type_size(w->type) || w->nb[1] != ggml_row_size(w->type, w->ne[0]) || w->view_offs % 4 != 0)
         return false;
     State& s = state();
@@ -396,17 +471,18 @@ bool metal_few_rows_run(ggml_backend* backend, ggml_tensor* node, bool wait)
     try
     {
         const tsg_dsv4_fused_desc* desc = metal::own_desc(node);
-        if (desc == nullptr || (desc->kind != TSG_METAL_FEW_EXPERTS && desc->kind != TSG_METAL_FEW_DENSE)) throw std::runtime_error("not its node");
+        if (desc == nullptr || (desc->kind != TSG_METAL_FEW_EXPERTS && desc->kind != TSG_METAL_FEW_DENSE && desc->kind != TSG_METAL_FEW_ROUTES)) throw std::runtime_error("not its node");
         std::lock_guard<std::mutex> lock(s.mu);
         ggml_metal_device_t dev = metal::device_of(backend);
         @autoreleasepool
         {
             if (dev == nullptr || !ready(s, dev)) throw std::runtime_error("the kernels are not available");
-            const bool dense = desc->kind == TSG_METAL_FEW_DENSE;
+            const bool dense = desc->kind == TSG_METAL_FEW_DENSE, routes = desc->kind == TSG_METAL_FEW_ROUTES;
             if (dense) run_dense(s, dev, node, *desc);
+            else if (routes) run_routes(s, dev, node, *desc);
             else run(s, dev, node, *desc);
             metal::node_encoder().encoded();
-            (dense ? s.products : s.nodes).fetch_add(1, std::memory_order_relaxed);
+            (dense ? s.products : routes ? s.routers : s.nodes).fetch_add(1, std::memory_order_relaxed);
         }
     }
     catch (const std::exception& e)
@@ -421,4 +497,5 @@ bool metal_few_rows_run(ggml_backend* backend, ggml_tensor* node, bool wait)
 
 std::int64_t metal_few_experts_nodes() { return state().nodes.load(std::memory_order_relaxed); }
 std::int64_t metal_few_dense_nodes() { return state().products.load(std::memory_order_relaxed); }
+std::int64_t metal_few_routes_nodes() { return state().routers.load(std::memory_order_relaxed); }
 } // namespace tsg

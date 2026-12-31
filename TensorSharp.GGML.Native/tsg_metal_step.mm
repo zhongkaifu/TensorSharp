@@ -438,7 +438,7 @@ namespace
                 rtail = range_of(tail, floats(channels * 3)), rwindow = range_of(window, floats(channels * 3)), rstate = range_of(state, floats(kGdnWidth * V));
             const std::int64_t before = from == 0 ? 0 : 3;   // the convolution's rows of the pass before
             const std::size_t value = half_rows ? sizeof(std::uint16_t) : sizeof(float);
-            const Range rqkv = range_of(at(qkv, static_cast<std::size_t>((from - before) * channels) * value), static_cast<std::size_t>((rows + before) * channels) * value);
+            const Range rqkv = range_from(qkv, static_cast<std::size_t>((from - before) * channels) * value, static_cast<std::size_t>((rows + before) * channels) * value);
 
             id<MTLComputeCommandEncoder> enc = node_encoder().next(dev, { rqkv, rwindow, range_of(taps, floats(4 * channels)), range_of(alpha, floats(T * hv)), range_of(beta, floats(T * hv)),
                 range_of(dt, floats(hv)), range_of(rate, floats(hv)) }, { rkeys, rvalues, rgates, rtail });
@@ -817,7 +817,7 @@ namespace
             a.first = static_cast<std::uint32_t>(first);
             a.rows = static_cast<std::uint32_t>(q.rows);
             start({ whole(streams), whole(value), gated, whole(gamma), whole(taps), whole(q.past), whole(next) },
-                  { range_of(at(out, floats(width * first)), floats(width * q.rows)), range_of(at(normed, halves(width * first)), halves(width * q.rows)) }, rows, 8);
+                  { range_from(out, floats(width * first), floats(width * q.rows)), range_from(normed, halves(width * first), halves(width * q.rows)) }, rows, 8);
             index = 1;
             for (const ggml_metal_buffer_id& b : { bytes_of(streams, kWho), bytes_of(value, kWho), gates, bytes_of(gamma, kWho), bytes_of(taps, kWho), bytes_of(q.past, kWho), out,
                                                    bytes_of(next, kWho), normed }) bind(enc, b, index++);
@@ -885,8 +885,8 @@ namespace
                 [enc setBytes:&m length:sizeof(m) atIndex:1];
                 bind(enc, normed, 2);
                 bind(enc, matrix, 3);
-                bind(enc, low, 4);
-                bind(enc, weights, 5);
+                bind(enc, w == down ? low : weights, 4);     // (each kernel writes one of the two)
+                bind(enc, w == down ? low : weights, 5);
                 [enc setThreadgroupMemoryLength:static_cast<NSUInteger>(groups) * 4096 atIndex:0];
                 [enc dispatchThreadgroups:grid(N, T) threadsPerThreadgroup:MTLSizeMake(static_cast<NSUInteger>(32 * groups), 1, 1)];
             }

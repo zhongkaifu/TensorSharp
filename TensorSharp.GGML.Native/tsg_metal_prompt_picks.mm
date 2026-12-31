@@ -193,7 +193,6 @@ namespace
         const std::size_t picked = static_cast<std::size_t>(p.top) * sizeof(std::int32_t);   // a row
         const auto behind = [&](std::size_t bytes) { ggml_metal_buffer_id at = out; at.offs = lines(out.offs + static_cast<std::size_t>(rows) * picked) + bytes; return at; };
         const ggml_metal_buffer_id queries = behind(0), keys = behind(l.queries), signs = behind(l.queries + l.keys);
-        const ggml_metal_buffer_id mask = masked ? bytes_of(p.mask, kWho) : out;
         Args args{ u32(rows), u32(pools), u32(p.top), 0, u32(l.pools), step(p.q, 2), step(p.q, 1), step(p.weights, 1),
                    step(p.keys, p.rows != nullptr ? 1 : 2), masked ? step(p.mask, 1) : 0, d.i0, u32(std::max(d.i2, 1)) };
         const auto dispatch = [&](id<MTLComputeCommandEncoder> enc, const char* name, std::initializer_list<ggml_metal_buffer_id> buffers, NSUInteger threads)
@@ -207,9 +206,7 @@ namespace
         // The best of the scores of the rows from args.first on.
         const auto best = [&](const ggml_metal_buffer_id& scores, const Range& scored, std::int64_t mine)
         {
-            ggml_metal_buffer_id to = out;
-            to.offs += static_cast<std::size_t>(args.first) * picked;
-            id<MTLComputeCommandEncoder> enc = node_encoder().next(dev, { scored }, { range_of(to, static_cast<std::size_t>(mine) * picked) });
+            id<MTLComputeCommandEncoder> enc = node_encoder().next(dev, { scored }, { range_from(out, static_cast<std::size_t>(args.first) * picked, static_cast<std::size_t>(mine) * picked) });
             const bool many = p.top > kMostHeld;
             dispatch(enc, many ? "tsg_prompt_picks_many" : "tsg_prompt_picks_top", { scores, out }, kTopThreads);
             NSUInteger at = 0;
@@ -217,7 +214,9 @@ namespace
                 [enc setThreadgroupMemoryLength:bytes atIndex:at++];
             [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(mine), 1, 1) threadsPerThreadgroup:MTLSizeMake(kTopThreads, 1, 1)];
         };
-        const ggml_metal_buffer_id listed = p.rows != nullptr ? bytes_of(p.rows, kWho) : out;
+        // What a kernel has no use for is bound to something that it has.
+        const auto rows_or = [&](const ggml_metal_buffer_id& none) { return p.rows != nullptr ? bytes_of(p.rows, kWho) : none; };
+        const auto mask_or = [&](const ggml_metal_buffer_id& none) { return masked ? bytes_of(p.mask, kWho) : none; };
         if (few(p))
         {
             const ggml_metal_buffer_id scores = behind(0);
@@ -226,7 +225,7 @@ namespace
             if (p.rows != nullptr) reads.push_back(all(p.rows));
             if (masked) reads.push_back(all(p.mask));
             id<MTLComputeCommandEncoder> enc = node_encoder().next(dev, reads, { scored });
-            dispatch(enc, kStep, { bytes_of(p.q, kWho), bytes_of(p.weights, kWho), bytes_of(p.keys, kWho), listed, mask, scores }, kLanes);
+            dispatch(enc, kStep, { bytes_of(p.q, kWho), bytes_of(p.weights, kWho), bytes_of(p.keys, kWho), rows_or(scores), mask_or(scores), scores }, kLanes);
             const std::int64_t at_once = together(p);
             [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((pools + kStepPools - 1) / kStepPools), static_cast<NSUInteger>((rows + at_once - 1) / at_once), 1)
                 threadsPerThreadgroup:MTLSizeMake(kLanes, 1, 1)];
@@ -242,7 +241,7 @@ namespace
         std::vector<Range> reads{ all(p.keys) };
         if (p.rows != nullptr) reads.push_back(all(p.rows));
         enc = node_encoder().next(dev, reads, { range_of(keys, l.keys) });
-        dispatch(enc, "tsg_prompt_picks_keys", { bytes_of(p.keys, kWho), p.rows != nullptr ? listed : keys, keys }, kPackThreads);
+        dispatch(enc, "tsg_prompt_picks_keys", { bytes_of(p.keys, kWho), rows_or(keys), keys }, kPackThreads);
         [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(dims / 16), static_cast<NSUInteger>(l.pools), 1) threadsPerThreadgroup:groups(dims / 16)];
 
         // A part's scores beside the picks from those of the part before it.
@@ -254,7 +253,7 @@ namespace
             const Range scored = range_of(scores, l.scores);
             args.first = u32(first);
             enc = node_encoder().next(dev, reads, { scored });
-            dispatch(enc, "tsg_prompt_picks_score", { queries, keys, signs, mask, scores }, kScoreThreads);
+            dispatch(enc, "tsg_prompt_picks_score", { queries, keys, signs, mask_or(scores), scores }, kScoreThreads);
             [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(l.pools / kTile), static_cast<NSUInteger>(std::min(l.part, l.rows - first) / kTile), 1)
                 threadsPerThreadgroup:MTLSizeMake(kScoreThreads, 1, 1)];
             best(scores, scored, std::min(l.part, rows - first));

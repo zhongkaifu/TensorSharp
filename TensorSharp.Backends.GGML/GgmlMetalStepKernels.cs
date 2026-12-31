@@ -104,7 +104,7 @@ namespace TensorSharp.GGML
         /// <summary>The prompts' n-gram layers among them.</summary>
         public static long NgramLayerNodes => GgmlNative.TSGgml_MetalStepNodes(1);
 
-        /// <summary>The products of two to eight rows and a Q4_K or Q5_K matrix among them.</summary>
+        /// <summary>The products of a few rows and a Q4_K, Q5_K or Q6_K matrix among them.</summary>
         public static long KQuantProducts => GgmlNative.TSGgml_MetalStepNodes(2);
 
         /// <summary>The products of <see cref="PromptInt8"/> among them.</summary>
@@ -113,5 +113,13 @@ namespace TensorSharp.GGML
         /// <summary>The layers of routed experts that <see cref="PromptInt8"/> computed since the process started (among
         /// <see cref="GgmlMetalPromptExperts.Layers"/>, not among <see cref="Nodes"/>).</summary>
         public static long Int8ExpertLayers => GgmlNative.TSGgml_MetalStepNodes(4);
+
+        /// <summary>The routers of a few rows among <see cref="Nodes"/>: product, picks and weights in one (GraphFusion.MoeSelect).</summary>
+        public static long Routers => GgmlNative.TSGgml_MetalStepNodes(5);
+
+        /// <summary>What the encoder that TensorSharp's kernels share did since the process started: the kernels, the phases they ran in (those of one
+        /// side by side), and how many of them bound memory they had not named, which run by themselves (none should).</summary>
+        public static (long Kernels, long Phases, long Undeclared) Encoder
+            => (GgmlNative.TSGgml_MetalStepNodes(6), GgmlNative.TSGgml_MetalStepNodes(7), GgmlNative.TSGgml_MetalStepNodes(8));
     }
 }

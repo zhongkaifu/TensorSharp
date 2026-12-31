@@ -283,14 +283,15 @@ namespace
         const auto outputs = [&](const Unit& u) {
             const Args a = args_of(u);
             const std::int64_t first = u.m->first + u.block * kBlock, count = std::min<std::int64_t>(u.m->layer->rows - u.block * kBlock, u.blocks * kBlock);
-            id<MTLComputeCommandEncoder> enc = node_encoder().next(dev, { slot_range(u, 3), ranges[3], ranges[9] }, { out_rows(first, count) });
+            const ggml_metal_buffer_id y = at(out, floats(u.m->first * V));
+            id<MTLComputeCommandEncoder> enc = node_encoder().next(dev, { slot_range(u, 3), ranges[3], ranges[9] }, { range_from(y, floats((first - u.m->first) * V), floats(count * V)) });
             [enc setComputePipelineState:s.pipelines[OUTPUTS_F32]];
             [enc setBytes:&a length:sizeof(a) atIndex:0];
             bind(enc, slot(u, 3), 1);
             bind(enc, operand(u, 3), 2);
             bind(enc, operands[9], 3);
-            bind(enc, at(out, floats(u.m->first * V)), 4);
-            bind(enc, out, 5);   // (a scale is a half row's)
+            bind(enc, y, 4);
+            bind(enc, y, 5);   // (a scale is a half row's)
             [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(heads), static_cast<NSUInteger>(u.blocks), 1) threadsPerThreadgroup:MTLSizeMake(2 * kLanes, 1, 1)];
         };
         for (const Unit& u : waves[0]) inputs(u);

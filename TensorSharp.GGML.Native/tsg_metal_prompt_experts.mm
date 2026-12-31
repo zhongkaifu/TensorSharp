@@ -389,7 +389,8 @@ namespace
         }
         set(enc, k.count, a, { picks.id, counts.id });
         groups(enc, l.blocks, kBlock);
-        enc = encoder.next(dev, joined({ counts.range(), halves.range(), scale.range() }, {}), joined({ counts.range(), tiles.range(), grids.range(), share.range() }, { &shared_marks }));
+        enc = encoder.next(dev, joined({ counts.range(), halves.range(), scale.range(), (has_shared ? place(shared_scale) : scale).range() }, {}),
+                           joined({ counts.range(), tiles.range(), grids.range(), share.range() }, { &shared_marks }));
         set(enc, k.tiles, a, { counts.id, tiles.id, grids.id });
         groups(enc, 1, kExperts);
         if (has_shared)

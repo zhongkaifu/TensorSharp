@@ -167,6 +167,9 @@ inline bool probe_passes(ggml_metal_device_t dev, id<MTLComputePipelineState> pr
 }
 
 // Buffers a kernel reaches through device addresses in its argument tables: each is made resident for the encoder once.
+// (tsg_metal_encoder.mm) A kernel reads or writes memory at that offset through an address: known to the nodes' encoder where `enc` is its.
+void address_taken(id<MTLComputeCommandEncoder> enc, void* buffer, std::size_t offset);
+
 class Addresses
 {
 public:
@@ -182,6 +185,7 @@ public:
             if (count_ < kKept) used_[count_++] = buffer;
             [enc_ useResource:buffer usage:usage_];
         }
+        address_taken(enc_, r.metal, r.offs);
         return buffer.gpuAddress + r.offs;
     }
 

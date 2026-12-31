@@ -15,6 +15,10 @@ Outputs in the run directory: `summary.json` (`complete` is false until the end;
 hashes), `targets.i32`, `nll.f64`, `topk_ids.i32`, `topk_lp.f32` (one row per scored position).
 
 - `--bos`: every window begins with BOS in place of its first token, as llama-perplexity's do for a vocabulary that adds one.
+- `--window N`: the scored half runs as the verify windows of a drafted reply, N rows a forward, every row scored: compared
+  with a run of one row at a time (`compare.py`), it shows whether a window's rows are as good as plain decode's. `--keep K`
+  keeps the first K rows of each window and starts the next one after them, as when the drafts past them were refused (a hybrid
+  stack's recurrent states go back to the kept row).
 - `--append`: continue an earlier run in the same directory up to `--chunks` in total; the chunks already scored must cover
   the same tokens (per-chunk SHA-256).
 - `--cases FILE`: teacher-force recorded continuations after their prompts (`[{"name", "prompt", "continuation"}]`, raw text

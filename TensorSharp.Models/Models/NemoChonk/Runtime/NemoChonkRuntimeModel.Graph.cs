@@ -293,19 +293,26 @@ namespace TensorSharp.Models
             int shared = EmitPlainFfn(step, layer, x, "ffn_up_shexp.weight", "ffn_down_shexp.weight");
             step.EndFused([shared]);
 
+            bool hosted = IsExpertLayerOffloaded(layer) && GraphExecutor.Capabilities.HostExperts;
             int logits = step.MatMul(LayerName(layer, "ffn_gate_inp.weight"), routed);                                   // [experts, rows]
+            // The picks are a region that an executor may run as one kernel, where nothing but the experts on the device reads them.
+            bool region = !hosted && ForcedRoutesForTests == null && DeviceRoutesForTests == null;
+            if (region)
+                step.BeginFused(GraphFusion.MoeSelect, [logits, step.Weight(LayerName(layer, "exp_probs_b.bias"))],
+                    [k, 1, (long)GraphMoeGating.Sigmoid, Spec.BiasOnLogits ? 2 : 1, 0, 1], [Spec.ExpertScale]);
             int probabilities = step.Op(GraphOp.Sigmoid, logits);
             int selection = step.Op(GraphOp.Add, Spec.BiasOnLogits ? logits : probabilities, step.Weight(LayerName(layer, "exp_probs_b.bias")));
             int forced = EmitForcedRoutes(step, layer, k, experts);
             int selected = forced >= 0 ? forced : step.Op(GraphOp.TopK, [selection], [k]);  // [k, rows]
             EmitDeviceRoutes(step, layer, selected, selection, k, experts);
             int weights = EmitRouteWeights(step, probabilities, selected, experts, k, normalize: true, scale: Spec.ExpertScale);  // [1, k, rows]
+            if (region) step.EndFused([selected, weights]);
             PlaceRoutesBeforeExperts(step, weights);
 
             int input = step.MatMul(LayerName(layer, "ffn_latent_down.weight"), routed);                                  // [latent, rows]
             int upStack = step.Experts(LayerName(layer, "ffn_up_exps.weight")), downStack = step.Experts(LayerName(layer, "ffn_down_exps.weight"));
             int output;
-            if (IsExpertLayerOffloaded(layer) && GraphExecutor.Capabilities.HostExperts)
+            if (hosted)
             {
                 // The experts stay in host memory (--n-cpu-moe / --cpu-moe): the program pauses for them. One projection, the up stack in the
                 // gate slot too.

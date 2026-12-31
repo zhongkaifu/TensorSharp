@@ -66,6 +66,9 @@ void metal_stream_encoded(int nodes);
 // (tsg_metal_encoder.h). metal_nodes_flush ends it, before anyone else encodes; metal_nodes_finish also waits for what it
 // submitted outside a stream: false when a command buffer of it failed on the device since the last call.
 void metal_nodes_flush();
+void metal_nodes_name(std::string what);   // the diagnostic's level 3: what the kernels encoded next are called
+void metal_nodes_kind(int kind);           // another node is encoded next, of that kind: its kernels keep their order among themselves
+long metal_nodes_count(int which);         // 0 the kernels encoded so far, 1 the phases they ran in, 2 those that bound memory they had not named
 bool metal_nodes_finish();
 
 // Submits what is encoded; waits for it, too, with `wait` (the stream stays open).

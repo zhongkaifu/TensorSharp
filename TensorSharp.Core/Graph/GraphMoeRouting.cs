@@ -34,12 +34,16 @@ namespace TensorSharp.Graph
 
         /// <summary>Ip[3]: 1 when the region's input after the experts (RoutedExperts) or after the logits (MoeSelect) is a
         /// selection bias [E] (or one per row, [E, rows]: DeepSeek V4.1's image rows), added to the scores to rank them only (the
-        /// weights are the unbiased scores).</summary>
+        /// weights are the unbiased scores); 2 when it is added to the logits, by which the experts then rank.</summary>
         public const int SelectionBias = 3;
 
         /// <summary>Ip[4]: 1 when the routes are given (hash-routed layers: I32 [K, rows], the region's last input) instead of
         /// the top K of the scores.</summary>
         public const int GivenRoutes = 4;
+
+        /// <summary>Ip[5], MoeSelect only, where the region says it: 1 when the experts that read the routes run on the device, so the
+        /// routes and weights may be memory of the executor's own kernels; 0 where the host reads them.</summary>
+        public const int DeviceRoutes = 5;
 
         /// <summary>Fp[0]: the multiplier of the picked weights after any renormalization (1: none).</summary>
         public const int WeightScale = 0;

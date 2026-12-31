@@ -13,12 +13,15 @@ using System.Text.Json;
 using TensorSharp;
 using TensorSharp.Models;
 using TensorSharp.Runtime;
+using TensorSharp.Runtime.Speculative;
 
 if (args.Length < 4)
 {
     Console.Error.WriteLine("usage: TeacherForcedNll MODEL BACKEND OUT_DIR TEXT_FILE [--ctx 4608] [--chunks 20] [--topk 10] [--first-chunk 0] [--no-prefill] [--bos]");
-    Console.Error.WriteLine("       [--append] [--cases FILE [--block N]]");
+    Console.Error.WriteLine("       [--append] [--cases FILE [--block N]] [--window N [--keep K]]");
     Console.Error.WriteLine("  --bos: the first token of every window is replaced by BOS, as llama-perplexity does for a vocabulary that adds one.");
+    Console.Error.WriteLine("  --window N: the scored half runs as a drafted reply's verify windows of N rows (every row scored); --keep K: each window");
+    Console.Error.WriteLine("    keeps its first K rows and the next one starts after them, as when the drafts past them were refused.");
     Console.Error.WriteLine("  BACKEND: ggml_cuda | ggml_vulkan | ggml_cpu | ggml_metal | cuda | cpu | mlx; layer split / TP from");
     Console.Error.WriteLine("  TENSORSHARP_LAYER_SPLIT_DEGREE / TENSORSHARP_TP_DEGREE. Writes summary.json (complete=false until the");
     Console.Error.WriteLine("  end), targets.i32, nll.f64, topk_ids.i32, topk_lp.f32 (row-major, one row per scored position).");
@@ -31,6 +34,8 @@ int maxChunks = int.Parse(Opt("--chunks") ?? "20", CultureInfo.InvariantCulture)
 int topK = int.Parse(Opt("--topk") ?? "10", CultureInfo.InvariantCulture);
 int firstChunk = int.Parse(Opt("--first-chunk") ?? "0", CultureInfo.InvariantCulture);
 bool prefill = !args.Contains("--no-prefill");
+int window = int.Parse(Opt("--window") ?? "1", CultureInfo.InvariantCulture), keep = int.Parse(Opt("--keep") ?? Opt("--window") ?? "1", CultureInfo.InvariantCulture);
+if (window < 1 || keep < 1 || keep > window) { Console.Error.WriteLine("[tfnll] --window N and --keep K need 1 <= K <= N"); return 2; }
 BackendType backend = backendName switch
 {
     "ggml_cuda" => BackendType.GgmlCuda, "ggml_vulkan" => BackendType.GgmlVulkan, "ggml_cpu" => BackendType.GgmlCpu,
@@ -183,7 +188,7 @@ void Write(bool complete) => File.WriteAllText(summaryPath, JsonSerializer.Seria
     layer_split = Environment.GetEnvironmentVariable("TENSORSHARP_LAYER_SPLIT_DEGREE"), load_seconds = loadSw.Elapsed.TotalSeconds,
     text = Path.GetFileName(textPath), text_sha256 = Sha(File.ReadAllBytes(textPath)), text_tokens = ids.Count,
     text_token_ids_sha256 = Sha(IdBytes(ids)), ctx, bos, first_chunk = firstChunk, chunks_planned = chunks, prefill,
-    prefill_tokens = prefill ? first - 1 : 0, scored_per_chunk = ctx - first, topk = topK,
+    prefill_tokens = prefill ? first - 1 : 0, scored_per_chunk = ctx - first, topk = topK, window, keep,
     ppl = scoredAll > 0 ? Math.Exp(nllAll / scoredAll) : (double?)null, nll_sum = nllAll, scored = scoredAll,
     top1_accuracy = scoredAll > 0 ? (double)top1All / scoredAll : (double?)null, all_finite = finite,
     seconds = priorSeconds + all.Elapsed.TotalSeconds, appended = append && priorSeconds > 0, env = envKeys, chunk_rows = chunkRows
@@ -191,6 +196,13 @@ void Write(bool complete) => File.WriteAllText(summaryPath, JsonSerializer.Seria
 Write(false);
 int vocab = model.Config.VocabSize;
 var idx = new int[topK]; var lp = new float[topK];
+var verifier = window > 1 ? model as ISpeculativeModel : null;
+if (window > 1 && verifier is not { SpeculationProfitable: true })
+{
+    Console.Error.WriteLine($"[tfnll] --window: {model.Config.Architecture} on {backendName} verifies no windows ({verifier?.SpeculationRefusal ?? "not a speculative model"})");
+    return 2;
+}
+var windowLogits = window > 1 ? new float[(long)window * vocab] : null;
 for (int c = startChunk - firstChunk; c < chunks; c++)
 {
     var sw = Stopwatch.StartNew();
@@ -203,12 +215,30 @@ for (int c = startChunk - firstChunk; c < chunks; c++)
         start = first - 1;
     }
     double nll = 0; int scored = 0, top1 = 0;
-    for (int i = start; i < ctx - 1; i++)
+    for (int i = start; i < ctx - 1;)
     {
-        float[] logits = model.Forward(new[] { ids[b + i] });
-        if (i + 1 < first) continue;
+        // The rows this forward scores: one, or a window's kept ones (the last window of a chunk is as wide as its tokens).
+        int rows = Math.Min(window, ctx - 1 - i), kept = Math.Min(keep, rows);
+        if (rows == 1)
+        {
+            float[] logits = model.Forward(new[] { ids[b + i] });
+            if (logits.Length != vocab) throw new InvalidOperationException("logit width " + logits.Length);
+            Score(logits, i);
+        }
+        else
+        {
+            verifier!.SpecSnapshotRecurrentState();
+            verifier.SpecForward(ids.GetRange(b + i, rows).ToArray(), null, windowLogits!, allLogitsRows: true);
+            for (int r = 0; r < kept; r++) Score(windowLogits.AsSpan(r * vocab, vocab), i + r);
+            verifier.SpecOnVerifyAccepted(kept - 1, rows);
+            if (kept < rows) verifier.SpecRewindCache(i + kept);
+        }
+        i += kept;
+    }
+    void Score(ReadOnlySpan<float> logits, int i)
+    {
+        if (i + 1 < first) return;
         int target = ids[b + i + 1];
-        if (logits.Length != vocab) throw new InvalidOperationException("logit width " + logits.Length);
         double max = double.NegativeInfinity;
         for (int v = 0; v < vocab; v++) if (logits[v] > max) max = logits[v];
         double sum = 0;
