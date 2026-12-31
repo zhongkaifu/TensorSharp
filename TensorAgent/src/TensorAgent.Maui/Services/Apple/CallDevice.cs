@@ -26,12 +26,15 @@ internal sealed class CallDevice : ICallDevice
 #if DEBUG
     /// <summary>The folder of the page driver (MainPage.RunPageDriverAsync), whose calls are held without a microphone, and without a sound.</summary>
     private static readonly string? s_driver = Environment.GetEnvironmentVariable("TENSORAGENT_PAGE_DRIVER") is { Length: > 0 } folder ? folder : null;
+
+    /// <summary>They are held with both: what the driver says comes on top of what the microphone hears.</summary>
+    private static readonly bool s_aloud = Environment.GetEnvironmentVariable("TENSORAGENT_PAGE_DRIVER_ALOUD") == "1";
 #endif
 
     public async Task<string?> RefusedAsync()
     {
 #if DEBUG
-        if (s_driver is not null) return null;
+        if (s_driver is not null && !s_aloud) return null;
 #endif
         if (AVAudioApplication.SharedInstance.RecordPermission != AVAudioApplicationRecordPermission.Denied)
         {
@@ -70,7 +73,8 @@ internal sealed class CallDevice : ICallDevice
 #if DEBUG
                 if (s_driver is not null)
                 {
-                    _engine.MainMixerNode.OutputVolume = 0;
+                    if (s_aloud) TakeTheMicrophone();
+                    else _engine.MainMixerNode.OutputVolume = 0;
                     Task.Run(() => HearTheDriverAsync(s_driver));
                 }
                 else
@@ -181,10 +185,16 @@ internal sealed class CallDevice : ICallDevice
             if (samples.Length == 0) return;
             Marshal.Copy(Marshal.ReadIntPtr(buffer.FloatChannelData), samples, 0, samples.Length);
             if (resampler is not null) samples = resampler.Add(samples);
+#if DEBUG
+            for (int i = 0; i < samples.Length && _said.TryDequeue(out short said); i++) samples[i] += said / 32768f;
+#endif
             _heard(Array.ConvertAll(samples, v => (short)Math.Clamp(MathF.Round(v * 32768f), short.MinValue, short.MaxValue)));
         }
 
 #if DEBUG
+        /// <summary>What the driver says, on its way to what the microphone hears next.</summary>
+        private readonly System.Collections.Concurrent.ConcurrentQueue<short> _said = new();
+
         /// <summary>Hears what the driver says, as the microphone would give it: every 100 ms, the last 100 ms. A clip (say-N.pcm, at our rate) is gone from the
         /// folder once it has begun.</summary>
         private async Task HearTheDriverAsync(string folder)
@@ -198,7 +208,8 @@ internal sealed class CallDevice : ICallDevice
                 int count = Math.Min(piece.Length, clip.Length - at);
                 Array.Copy(clip, at, piece, 0, count);
                 at += count;
-                _heard(MemoryMarshal.Cast<byte, short>(piece).ToArray());
+                if (!s_aloud) _heard(MemoryMarshal.Cast<byte, short>(piece).ToArray());
+                else foreach (short sample in MemoryMarshal.Cast<byte, short>(piece.AsSpan(0, count)).ToArray()) _said.Enqueue(sample);
                 if (at < clip.Length || Directory.GetFiles(folder, "say-*.pcm").FirstOrDefault() is not { } next) continue;
                 clip = File.ReadAllBytes(next);
                 at = 0;

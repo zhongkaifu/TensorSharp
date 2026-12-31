@@ -13,7 +13,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { openPage, options } from './browser.mjs';
 
-const { url = 'http://127.0.0.1:5000', script, output = 'artifacts/calls', browser = 'chrome', chrome, only, shots, sound, width = 1280, height = 900, times = 1, silence = 15, cookie, app, home, model } = options(process.argv.slice(2));
+const { url = 'http://127.0.0.1:5000', script, output = 'artifacts/calls', browser = 'chrome', chrome, only, shots, sound, width = 1280, height = 900, times = 1, silence = 15, cookie, app, home, model, aloud } = options(process.argv.slice(2));
 if (!script) throw new Error('--script: the calls to hold');
 mkdirSync(output, { recursive: true });
 
@@ -156,7 +156,7 @@ function recording({ user, voice, cuts }) {
 
 async function hold({ name, steps }, time) {
   const id = +times > 1 ? `${name}-${time}` : name;
-  const page = await openPage(url, { browser, chrome, app, home, model, says: path.join(output, 'app.log'), width: +width, height: +height, before: watch, cookies: cookie ? [JSON.parse(cookie)] : [] });
+  const page = await openPage(url, { browser, chrome, app, home, model, aloud, says: path.join(output, 'app.log'), width: +width, height: +height, before: watch, cookies: cookie ? [JSON.parse(cookie)] : [] });
   const problems = [], log = () => page.run(() => window.__call.log);
   const shot = async what => { if (shots) await page.screenshot(path.join(output, `${id}-${what}.png`)); };
   const quiet = (seconds, agent = false) => `window.__call.quiet(${seconds}, ${agent})`;

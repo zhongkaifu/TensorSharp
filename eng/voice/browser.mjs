@@ -102,13 +102,15 @@ const SILENCE = `(() => {
 })();`;
 
 /** TensorAgent's own window: a build of the app for the Mac with its test hooks (`app`, its .app folder), begun once for all calls with a home folder of its own (`home`) and the
- *  `model` to use, and driven through TENSORAGENT_PAGE_DRIVER. Each page is the app's, loaded anew. What the app writes goes into the file `says`. */
-async function application(_, scripts, { app, home, model, says }) {
+ *  `model` to use, and driven through TENSORAGENT_PAGE_DRIVER. Each page is the app's, loaded anew. What the app writes goes into the file `says`. `aloud`: with the Mac's own
+ *  microphone and loudspeaker, which its user has to allow; the clips come on top of what the microphone hears. */
+async function application(_, scripts, { app, home, model, says, aloud }) {
   if (!app || !home) throw new Error('--app: the .app folder of a build with test hooks, and --home: a home folder for it');
   const folder = mkdtempSync(path.join(os.tmpdir(), 'ts-voice-app-')), log = [];
   const running = application.running ??= (() => {
     const programs = path.join(path.resolve(app), 'Contents/MacOS'), program = spawn(path.join(programs, readdirSync(programs)[0]), [], {
-      env: { ...process.env, HOME: path.resolve(home), CFFIXED_USER_HOME: path.resolve(home), TENSORAGENT_PAGE_DRIVER: folder, ...(model && model !== true ? { TENSORAGENT_USE_MODEL: model } : {}) },
+      env: { ...process.env, HOME: path.resolve(home), CFFIXED_USER_HOME: path.resolve(home), TENSORAGENT_PAGE_DRIVER: folder, ...(aloud ? { TENSORAGENT_PAGE_DRIVER_ALOUD: '1' } : {}),
+        ...(model && model !== true ? { TENSORAGENT_USE_MODEL: model } : {}) },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     for (const output of [program.stdout, program.stderr]) createInterface({ input: output }).on('line', line => {

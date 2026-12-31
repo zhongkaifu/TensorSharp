@@ -63,6 +63,10 @@ already, and the clips are WAV files of 24 kHz, mono, 16 bits. The app's window 
 no pictures of it (`--shots`). It opens no microphone, hears the script's clips instead, and plays at volume 0. Its log is `app.log` beside
 the results.
 
+With `--aloud` the calls are held with the Mac's own microphone and loudspeaker, for which macOS asks: this shows whether the voice hears and
+interrupts itself in a room. The clips come on top of what the microphone hears, and with `--sound` the left side of `NAME.wav` is what the
+session was sent.
+
 On macOS `say` makes clips in many languages:
 
 ```bash
