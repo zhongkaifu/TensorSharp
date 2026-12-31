@@ -158,6 +158,12 @@ namespace TensorSharp.Runtime
         /// </summary>
         public Func<ChatMessage, IEnumerable<string>>? TypedMediaParts { get; init; }
 
+        /// <summary>
+        /// For a family that has the media of a tool's result somewhere else than in front of its text, where
+        /// <see cref="AppendMediaPlaceholders"/> puts them: moves them in the prompt that its template rendered.
+        /// </summary>
+        public Func<string, string>? PlaceToolResultMedia { get; init; }
+
         /// <summary>Parser that turns this family's raw stream back into content,
         /// reasoning and tool calls. Null means the passthrough parser.</summary>
         public Func<IOutputParser>? CreateOutputParser { get; init; }
@@ -316,16 +322,16 @@ namespace TensorSharp.Runtime
         public string? ThinkingBudgetOpenToken { get; init; }
 
         /// <summary>
-        /// Prompt tail after which, with thinking off, the
+        /// Prompt tails after which, with thinking off, the
         /// <see cref="ThinkingBudgetEndToken"/> is masked while no channel is open, or
         /// null. Gemma 4's templates continue the model's own turn straight after
-        /// <c>&lt;tool_response|&gt;</c> with no channel framing, and E4B there writes
-        /// its answer, closes a channel it never opened and writes the answer again; a
-        /// stream has already delivered the first copy by the time the stray close
-        /// arrives, so the client got both. Scoped to that boundary because masking
-        /// costs the device-argmax fast path.
+        /// <c>&lt;tool_response|&gt;</c>, or after the picture that came with the result,
+        /// with no channel framing, and E4B there writes its answer, closes a channel it
+        /// never opened and writes the answer again; a stream has already delivered the
+        /// first copy by the time the stray close arrives, so the client got both. Scoped
+        /// to that boundary because masking costs the device-argmax fast path.
         /// </summary>
-        public string? SuppressUnopenedThinkingEndAfter { get; init; }
+        public IReadOnlyList<string>? SuppressUnopenedThinkingEndAfter { get; init; }
 
         /// <summary>
         /// Text the GENERATION PROMPT appends after the assistant role marker that

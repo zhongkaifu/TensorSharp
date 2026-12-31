@@ -90,6 +90,12 @@ public sealed class McpCatalogTests : IDisposable
                 Assert.DoesNotContain(config.Args, arg => arg.EndsWith("@latest", StringComparison.Ordinal));
                 Assert.DoesNotContain(config.Args, arg => arg.Contains("${", StringComparison.Ordinal));
             }
+            else if (entry.Builtin != null)
+            {
+                Assert.Equal((McpTransportKind.Builtin, entry.Builtin), (config.Transport, config.Builtin));
+                Assert.Equal("builtin", entry.Runtime);
+                Assert.False(entry.Remote, entry.Id);
+            }
             else
             {
                 Assert.Equal(McpTransportKind.Http, config.Transport);
@@ -111,6 +117,16 @@ public sealed class McpCatalogTests : IDisposable
         McpServerConfig memory = McpCatalog.ToServerConfig(Entry("memory"), workspace, Env(), state);
         Assert.Equal(Path.Combine(Path.GetFullPath(state), "memory") + "/memory.jsonl", memory.Env["MEMORY_FILE_PATH"]);
         Assert.True(Directory.Exists(Path.Combine(state, "memory")));
+
+        // So do the pages a browser's server writes where it runs. A local server that names no folder runs where the host does,
+        // or, for a host whose folder is no place to write to, in its own.
+        Assert.Equal(Path.Combine(Path.GetFullPath(state), "playwright"), McpCatalog.ToServerConfig(Entry("playwright"), null, Env(), state).Cwd);
+        Assert.Null(McpCatalog.ToServerConfig(Entry("fetch"), null, Env(), state).Cwd);
+        McpServerConfig apart = McpCatalog.ToServerConfig(Entry("chrome-devtools"), null, Env(), state, runningAsRoot: true, ownFolder: true);
+        Assert.Equal(Path.Combine(Path.GetFullPath(state), "chrome-devtools"), apart.Cwd);
+        Assert.True(Directory.Exists(apart.Cwd));
+        Assert.Contains("--chrome-arg=--no-sandbox", apart.Args);
+        Assert.Null(McpCatalog.ToServerConfig(Entry("context7"), null, Env(), state, ownFolder: true).Cwd);
 
         // An optional key left unset drops its header; set, it is sent.
         Assert.False(McpCatalog.ToServerConfig(Entry("context7"), null, Env()).Headers.ContainsKey("Authorization"));
@@ -174,6 +190,9 @@ public sealed class McpCatalogTests : IDisposable
         // A phone: no local program, but a remote service is fine.
         Assert.Contains("local program", McpCatalog.Unavailable(Entry("time"), Env(), canStartProcesses: false, onPath: everythingOnPath));
         Assert.Null(McpCatalog.Unavailable(Entry("deepwiki"), Env(), canStartProcesses: false, onPath: nothingOnPath));
+        // A server of this program needs neither, only a system it can work on.
+        Assert.Equal(McpBuiltinServers.Unavailable("computer"),
+            McpCatalog.Unavailable(Entry("computer"), Env(), canStartProcesses: false, onPath: nothingOnPath));
 
         McpConfig file = McpConfig.Parse("{ \"mcpServers\": { \"deepwiki\": { \"url\": \"https://example.invalid/mcp\" } } }", "f.json");
         var clash = Assert.Throws<ArgumentException>(() => McpCatalog.Combine(file, McpCatalog.ParseSelection("deepwiki"), _root, Env()));

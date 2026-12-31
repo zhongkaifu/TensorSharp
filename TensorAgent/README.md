@@ -1012,6 +1012,15 @@ a new chat (none by default). The Skills master switch is in the page's Skills s
 and `imageLoras`, the LoRA plug-ins every picture and clip is made with, is set from the page's
 LoRA sheet (see "LoRA plug-ins" above).
 
+**MCP servers and the computer.** ☰ → MCP servers lists the
+[built-in catalog](../docs/mcp.md#the-built-in-catalog) and your own servers, with a switch for
+each. A phone runs only the remote ones. In the Mac app, **Computer** lets the model use the
+programs on the Mac: it reads their windows as text, clicks, types and takes screenshots.
+Switching it on makes macOS ask for the permission, which belongs to TensorAgent.app. Until you
+give it, the row says what to allow and where. The model cannot use the app's own windows,
+password and permission dialogs or password managers, and types nothing into a terminal. See
+[Using the computer](../docs/computer_use.md).
+
 **Model download and cache folder.** Settings > Storage shows the full folder path
 and lets you save a different absolute path or choose **Use default**. Downloads,
 imports, the model catalog and subsequent model loads use this folder, including
@@ -2538,6 +2547,9 @@ checked and these were not:
   `willEnterForeground` that follows, have not: neither can be exercised in a simulator
   that is never suspended, and how long iOS actually grants is a property of a real
   device under real memory pressure.
+- **Using the computer.** The tools were checked with real programs on Linux (X11). On a Mac only
+  the parts that need no permission were run, in a test program. The permission's dialog, the use of
+  other programs and the row of the Computer server have not been tried in the Mac app.
 - **The native picker's own file names.** `UploadNaming` is tested against the shapes
   iOS produces (a stem with no extension, no content type, HEIC and MP4 bytes behind
   the same absent name), but the picker itself has only been run by hand.

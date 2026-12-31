@@ -5354,6 +5354,25 @@
     paintMcpList();
     return d;
   }
+  // What a notice asks for is allowed outside this page: while the sheet shows one, the list is
+  // read again, and painted when the notices are no longer the same.
+  var mcpWatch = null;
+  function mcpNotices(d) {
+    return ((d && d.servers) || []).filter(function (s) { return s.notice; })
+      .map(function (s) { return s.id + ' ' + s.notice.page; }).join('\n');
+  }
+  function watchMcpNotices() {
+    clearTimeout(mcpWatch);
+    var shown = mcpNotices(mcpSheet);
+    if (!shown) return;
+    mcpWatch = setTimeout(function () {
+      if (!$('mcp-sheet').classList.contains('on')) return;
+      var version = mcpVersion;
+      fetch('/api/agent/mcp').then(mcpJson).then(function (d) {
+        if (version === mcpVersion && mcpNotices(d) !== shown) applyMcp(d); else watchMcpNotices();
+      }).catch(function () {});
+    }, 2000);
+  }
   // The list as a change left it: newer than any read still out. An answer without one
   // (an older host) is followed by a read.
   function mcpChanged(d) {
@@ -5371,6 +5390,7 @@
   }
   function mcpWhere(s) {
     if (s.remote) return t('page.mcp.remote');
+    if (s.transport === 'builtin') return t('page.mcp.builtin');
     return s.usesNetwork ? t('page.mcp.localWeb') : t('page.mcp.local');
   }
   function mcpStateLine(s) {
@@ -5381,11 +5401,24 @@
     }
     if (s.enabled) return t('page.mcp.failed', { error: s.error || '' });
     if (s.unavailable) {
-      return !mcpSheet.canStartLocal && s.transport === 'stdio'
-        ? t('page.mcp.desktopOnly')
-        : t('page.mcp.unavailable', { reason: s.unavailable });
+      if (!mcpSheet.canStartLocal && s.transport === 'stdio') return t('page.mcp.desktopOnly');
+      if (!mcpSheet.canStartLocal && s.transport === 'builtin') return t('page.mcp.computerOnly');
+      return t('page.mcp.unavailable', { reason: s.unavailable });
     }
     return '';
+  }
+  // The pages of macOS's settings a notice names: what is allowed there, and the page's name.
+  var MCP_SETTINGS = {
+    'protection-override': ['page.mcp.access.eachApp', 'page.mcp.settings.protectionOverride'],
+    'accessibility': ['page.mcp.access.apps', 'page.mcp.settings.accessibility'],
+    'screen-audio-recording': ['page.mcp.access.pictures', 'page.mcp.settings.screenAudioRecording'],
+    'screen-recording': ['page.mcp.access.pictures', 'page.mcp.settings.screenRecording']
+  };
+  // What the user still has to allow for a server that is on; one we have no words for comes in English.
+  function mcpNoticeLine(s) {
+    if (!s.notice || mcpBusy[s.id]) return '';
+    var known = MCP_SETTINGS[s.notice.page];
+    return known ? t(known[0], { program: s.notice.program, page: t(known[1]) }) : s.notice.text;
   }
   // Where a row came from, when it is not simply the catalog's.
   function mcpBadge(s) {
@@ -5460,6 +5493,8 @@
       meta.appendChild(el('div', 'ds mcp-where', mcpWhere(s)));
       var stateLine = mcpStateLine(s);
       if (stateLine) meta.appendChild(el('div', 'ds mcp-state' + (s.enabled && !s.connected && !busy ? ' bad' : ''), stateLine));
+      var noticeLine = mcpNoticeLine(s);
+      if (noticeLine) meta.appendChild(el('div', 'ds mcp-state mcp-notice bad', noticeLine));
       if (manage && s.editable) meta.appendChild(mcpRowActions(s, name, busy));
       row.appendChild(meta);
       var choice = el('label', 'switch mcp-choice');
@@ -5480,6 +5515,7 @@
     var stored = $('mcp-store-error');
     stored.textContent = mcpSheet.storeError ? t('page.mcp.storeError', { error: mcpSheet.storeError }) : '';
     stored.style.display = mcpSheet.storeError ? '' : 'none';
+    watchMcpNotices();
   }
   // The catalog servers the user took off the list, each with a way back.
   function paintMcpRemoved(manage) {
@@ -5537,8 +5573,8 @@
   // ---- the MCP server editor -------------------------------------------------
   //
   // One sheet for adding a server, editing one and importing an mcpServers document. The
-  // form writes the server object the host keeps ({command, args, env} or {url, headers},
-  // and the tool filters); "Edit as JSON" shows the whole object as text instead, for the
+  // form writes the server object the host keeps ({command, args, env}, {url, headers} or
+  // {builtin}, and the tool filters); "Edit as JSON" shows the whole object as text instead, for the
   // keys the form has no field for -- which the form keeps as it found them.
   var MCP_ID = /^[A-Za-z0-9][A-Za-z0-9_.\-]{0,47}$/;
   var mcpEdit = { mode: 'add', id: null, base: {}, json: false, replace: null, loading: false, saving: false, version: 0 };
@@ -5564,6 +5600,7 @@
   // What the host lists for a server that was given no description of its own.
   function mcpSummary(server) {
     if (typeof server.url === 'string') return server.url;
+    if (typeof server.builtin === 'string') return "TensorSharp's own " + server.builtin + ' server';
     var words = [];
     if (typeof server.command === 'string') words.push(server.command);
     if (Array.isArray(server.args)) server.args.forEach(function (a) { if (typeof a === 'string') words.push(a); });
@@ -5572,10 +5609,13 @@
   }
   function mcpRemoteKind() { return !!$('mcp-edit-kind-remote').checked; }
   function showMcpKind() {
-    var remote = mcpRemoteKind();
-    $('mcp-edit-local').style.display = remote ? 'none' : '';
+    var builtin = !!mcpEdit.base.builtin, remote = !builtin && mcpRemoteKind(), local = !builtin && !remote;
+    $('mcp-edit-builtin').style.display = builtin ? '' : 'none';
+    $('mcp-edit-kinds').style.display = builtin ? 'none' : '';
+    $('mcp-edit-placeholders').style.display = builtin ? 'none' : '';
+    $('mcp-edit-local').style.display = local ? '' : 'none';
     $('mcp-edit-remote').style.display = remote ? '' : 'none';
-    $('mcp-edit-phone').style.display = !remote && !mcpSheet.canStartLocal ? '' : 'none';
+    $('mcp-edit-phone').style.display = local && !mcpSheet.canStartLocal ? '' : 'none';
   }
   // The form as a server object, over the keys of the object the editor was opened with
   // (startupTimeoutSec, toolTimeoutSec, cwd, envVars ...) that the form does not show.
@@ -5583,7 +5623,9 @@
     var server = {};
     Object.keys(mcpEdit.base).forEach(function (k) { server[k] = mcpEdit.base[k]; });
     ['type', 'command', 'args', 'env', 'url', 'headers', 'enabledTools', 'disabledTools'].forEach(function (k) { delete server[k]; });
-    if (mcpRemoteKind()) {
+    if (server.builtin) {
+      // Only the choice of its tools is in the form.
+    } else if (mcpRemoteKind()) {
       server.url = mcpField('mcp-edit-url');
       var headers = {}, anyHeader = false;
       mcpLines($('mcp-edit-headers').value).forEach(function (line) {

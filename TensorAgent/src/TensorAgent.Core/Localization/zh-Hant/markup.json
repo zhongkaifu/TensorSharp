@@ -64,6 +64,7 @@
   "markup.mcpEdit.kindLocal": "本機程式",
   "markup.mcpEdit.kindRemote": "遠端 URL",
   "markup.mcpEdit.phoneLocal": "此裝置無法啟動本機程式，這裡只能啟動遠端伺服器。本機程式在電腦上的 TensorAgent 中執行。",
+  "markup.mcpEdit.builtin": "此伺服器是 App 的一部分：不需要啟動程式，也不需要設定位址。",
   "markup.mcpEdit.command": "指令",
   "markup.mcpEdit.args": "引數，每行一個",
   "markup.mcpEdit.env": "環境變數，每行一個 NAME=值",

@@ -50,6 +50,7 @@ namespace TensorSharp.AgentHost.Mcp
         private readonly Dictionary<string, McpServerConfig> _fixed;
         private readonly Func<string, string?> _environment;
         private readonly ILogger? _logger;
+        private readonly bool _ownFolders;
 
         /// <param name="host">The servers that are on.</param>
         /// <param name="store">The user's servers; null for a host that offers the catalog only.</param>
@@ -57,9 +58,14 @@ namespace TensorSharp.AgentHost.Mcp
         /// <param name="canStartProcesses">False on a device that cannot start local programs (a phone).</param>
         /// <param name="stateRoot">Where servers keep their data (<c>${state}</c>); default <see cref="McpCatalog.DefaultStateRoot"/>.</param>
         /// <param name="configFile">The servers of a <c>--mcp-config</c> file, which this registry does not edit.</param>
+        /// <param name="ownFolders">A local server that names no <c>cwd</c> runs in its own directory (<c>${state}</c>). For an app,
+        /// which nobody starts in a folder of their choice: a Mac app's directory is the app itself, and the pages that a browser's
+        /// server wrote there broke the app's signature. Otherwise it runs in the directory the host was started in.</param>
         public McpServerRegistry(McpToolHost host, McpUserServers? store, string? workspace, bool canStartProcesses = true,
-            string? stateRoot = null, McpConfig? configFile = null, Func<string, string?>? environment = null, ILogger? logger = null)
+            string? stateRoot = null, McpConfig? configFile = null, Func<string, string?>? environment = null, ILogger? logger = null,
+            bool ownFolders = false)
         {
+            _ownFolders = ownFolders;
             Host = host ?? throw new ArgumentNullException(nameof(host));
             Store = store;
             Workspace = workspace;
@@ -155,9 +161,11 @@ namespace TensorSharp.AgentHost.Mcp
         /// <summary>A saved server as a catalog-style entry: an edit of <paramref name="catalog"/>, or a custom one.</summary>
         internal static McpCatalogEntry Entry(McpUserServer saved, McpCatalogEntry? catalog)
         {
-            string? command = McpCatalog.CommandOf(saved.ServerJson);
-            string runtime = command switch { null => "none", "npx" => "node", "uvx" => "uv", _ => "program" };
-            bool remote = command == null;
+            string? command = McpCatalog.StringOf(saved.ServerJson, "command");
+            string runtime = McpCatalog.StringOf(saved.ServerJson, "builtin") != null
+                ? "builtin"
+                : command switch { null => "none", "npx" => "node", "uvx" => "uv", _ => "program" };
+            bool remote = runtime == "none";
             bool usesWorkspace = saved.ServerJson.Contains(McpCatalog.WorkspacePlaceholder, StringComparison.Ordinal);
             if (catalog != null)
                 return new McpCatalogEntry
@@ -210,6 +218,8 @@ namespace TensorSharp.AgentHost.Mcp
                     return Uri.TryCreate(url.GetString(), UriKind.Absolute, out Uri? uri)
                         ? $"{uri.Scheme}://{uri.Authority[(uri.Authority.IndexOf('@') + 1)..]}{uri.AbsolutePath}"
                         : "a remote server";
+                if (root.TryGetProperty("builtin", out JsonElement builtin) && builtin.ValueKind == JsonValueKind.String)
+                    return $"TensorSharp's own {builtin.GetString()} server";
                 string command = root.TryGetProperty("command", out JsonElement c) && c.ValueKind == JsonValueKind.String
                     ? c.GetString()! : string.Empty;
                 // Only an argument that names a package (some-server@1.2, @scope/server, some_server==1.2):
@@ -278,18 +288,18 @@ namespace TensorSharp.AgentHost.Mcp
             status.TryGetValue(entry.Id, out McpServerStatus? running);
             return new McpListedServer(entry.Id, entry.Name, entry.Description, entry.Category, entry.Maintainer,
                 entry.License, entry.Homepage, Catalog: entry.Source == "catalog", entry.Remote, entry.UsesNetwork,
-                entry.UsesWorkspace, entry.IsStdio ? "stdio" : "http", Enabled: running != null,
+                entry.UsesWorkspace, entry.Transport, Enabled: running != null,
                 Connected: running?.Connected == true, running?.Tools ?? 0, running?.Error,
                 McpCatalog.Unavailable(entry, _environment, CanStartProcesses, workspace: Workspace), entry.Requires,
-                entry.Source, entry.Customized, Editable: Store != null && Store.LoadError == null);
+                entry.Source, entry.Customized, Editable: Store != null && Store.LoadError == null, running?.Notice);
         }
 
         private static McpListedServer ConfigRow(string name, McpTransportKind transport, McpServerStatus? running) =>
             new(name, name, running?.ServerInfo ?? string.Empty, "custom", string.Empty, string.Empty, string.Empty,
                 Catalog: false, Remote: transport == McpTransportKind.Http, UsesNetwork: false, UsesWorkspace: false,
-                transport == McpTransportKind.Http ? "http" : "stdio", Enabled: running != null,
+                McpCatalog.TransportName(transport), Enabled: running != null,
                 Connected: running?.Connected == true, running?.Tools ?? 0, running?.Error, Unavailable: null,
-                Array.Empty<McpCatalogRequirement>(), Source: "config", Customized: false, Editable: false);
+                Array.Empty<McpCatalogRequirement>(), Source: "config", Customized: false, Editable: false, running?.Notice);
 
         /// <summary>
         /// The server object a UI's editor starts from: the user's saved one, else the catalog's (with its
@@ -333,7 +343,7 @@ namespace TensorSharp.AgentHost.Mcp
                 $"'{id}' is not an MCP server of this host. Known: {string.Join(", ", Definitions.Select(e => e.Id).Concat(_fixed.Keys))}.");
             if (McpCatalog.Unavailable(entry, _environment, CanStartProcesses, workspace: Workspace) is { } reason)
                 throw new ArgumentException($"MCP server '{entry.Id}' cannot start: {reason}.");
-            McpServerConfig config = McpCatalog.ToServerConfig(entry, Workspace, _environment, StateRoot);
+            McpServerConfig config = McpCatalog.ToServerConfig(entry, Workspace, _environment, StateRoot, ownFolder: _ownFolders);
             McpServerStatus status = await Host.AddAsync(config, cancellationToken).ConfigureAwait(false);
             Switched?.Invoke(entry.Id, true);
             return status;
@@ -341,9 +351,9 @@ namespace TensorSharp.AgentHost.Mcp
 
         /// <summary>
         /// Check a server object as <c>--mcp-config</c> would, without starting it: a JSON object with a
-        /// <c>command</c> or a <c>url</c>, the right kinds of values, nothing <c>disabled</c>. Variables it
-        /// names (<c>${env:TOKEN}</c>) need not be set yet: an unset one is reported when the server starts.
-        /// Returns the keys this host does not read.
+        /// <c>command</c>, a <c>url</c> or a <c>builtin</c>, the right kinds of values, nothing <c>disabled</c>.
+        /// Variables it names (<c>${env:TOKEN}</c>) need not be set yet: an unset one is reported when the
+        /// server starts. Returns the keys this host does not read.
         /// </summary>
         /// <exception cref="ArgumentException">What is wrong, naming the key.</exception>
         public static IReadOnlyList<string> Check(string id, string serverJson)

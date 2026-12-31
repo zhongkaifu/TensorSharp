@@ -831,6 +831,12 @@ namespace TensorSharp.Server
                         : null);
             }
 
+            if (skills.ToolContext != null)
+            {
+                skills.ToolContext.KeepPicture ??= picture => _generation.ToolPictures.Keep(picture, Model, ConversationTokens);
+                skills.ToolContext.Conversation = session.ResolveCacheScope(null);
+            }
+
             // One turn, many generations: every round of the loop runs in the cache scope
             // its first round resolved, so round two continues round one's state even on
             // a shared session where the scope is proved from history. Every round, and

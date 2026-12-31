@@ -96,6 +96,8 @@ class Server:
         command = ([args.server] if not args.server.endswith(".dll") else ["dotnet", args.server])
         command += ["--model", args.model, "--backend", args.backend, "--port", str(self.port),
                     "--host", "127.0.0.1", "--no-webui", "--no-multi-agent"]
+        if args.mmproj:
+            command += ["--mmproj", args.mmproj]
         command += extra_args
         env = dict(os.environ)
         env.update(env_extra)
@@ -328,6 +330,9 @@ def check_mcp_case(case, content, calls):
     for path in case.get("check_exists", []):
         if not os.path.isfile(path) or os.path.getsize(path) == 0:
             failed.append(f"{path} was not written")
+    for path in case.get("check_absent", []):
+        if os.path.exists(path):
+            failed.append(f"{path} is there")
     check = case.get("check_file")
     if check:
         try:
@@ -427,6 +432,7 @@ def main():
     p.add_argument("scenario", choices=["compaction", "perf", "mcp"])
     p.add_argument("--server", required=True, help="TensorSharp.Server.Host executable or .dll")
     p.add_argument("--model", required=True)
+    p.add_argument("--mmproj", help="the model's projector, for cases in which it has to see")
     p.add_argument("--backend", default="ggml_metal")
     p.add_argument("--port", type=int, default=5917)
     p.add_argument("--max-context", type=int, default=4096)
@@ -443,7 +449,7 @@ def main():
     p.add_argument("--case-filter", help="mcp: run only the cases whose name matches this regex")
     p.add_argument("--server-cwd", help="the server's working directory: the workspace catalog servers are given")
     p.add_argument("--mcp-cases", help="mcp: JSON list of cases {case, prompt, expect, expect_any, tools, "
-                                       "tools_failed, check_file, check_exists, max_tokens}")
+                                       "tools_failed, check_file, check_exists, check_absent, max_tokens}")
     p.add_argument("--server-env", action="append", default=[], metavar="KEY=VALUE",
                    help="mcp: a variable set in the server's environment (repeatable)")
     p.add_argument("--skills", action="store_true",

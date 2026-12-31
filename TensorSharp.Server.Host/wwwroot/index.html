@@ -1506,7 +1506,8 @@ button.primary:hover { background: var(--accent-hover); }
         <label for="mcp-edit-desc">What it does (optional)</label>
         <input type="text" id="mcp-edit-desc" autocomplete="off">
       </div>
-      <div class="field kind">
+      <div class="field field-help" id="mcp-edit-builtin" style="display:none">This server is part of TensorSharp: there is no program to start and no address to set.</div>
+      <div class="field kind" id="mcp-edit-kinds">
         <label><input type="radio" name="mcp-edit-kind" id="mcp-edit-kind-local" value="local" checked onchange="showMcpKind()"> Local program (stdio)</label>
         <label><input type="radio" name="mcp-edit-kind" id="mcp-edit-kind-remote" value="remote" onchange="showMcpKind()"> Remote server (URL)</label>
       </div>
@@ -2432,6 +2433,11 @@ async function loadMcp() {
   if (document.getElementById('mcp-modal').classList.contains('visible')) renderMcpList();
 }
 
+// What a server's notice asks for is allowed in the system's settings: look again when the user is back.
+window.addEventListener('focus', () => {
+  if (document.getElementById('mcp-modal').classList.contains('visible') && mcpRoster.some(row => row.notice)) loadMcp();
+});
+
 // The servers this chat uses: every server that is on and answered, less the ones unticked.
 function mcpSelection() {
   return mcpRoster.filter(row => row.enabled && row.connected && !mcpExcluded.has(row.id)).map(row => row.id);
@@ -2482,7 +2488,8 @@ function renderMcpList() {
   const filter = (document.getElementById('mcp-filter').value || '').trim().toLowerCase();
   mcpRoster.forEach((row, idx) => {
     // The badges' words count too: "yours", "edited", "remote", "local".
-    const badges = [row.remote ? 'remote' : 'local', row.source === 'custom' ? 'yours' : '', row.customized ? 'edited' : ''];
+    const builtin = row.transport === 'builtin';
+    const badges = [row.remote ? 'remote' : builtin ? 'built in' : 'local', row.source === 'custom' ? 'yours' : '', row.customized ? 'edited' : ''];
     if (filter && ![row.id, row.name, row.category, row.description, row.source].concat(badges)
         .some(text => (text || '').toLowerCase().includes(filter))) return;
     const item = document.createElement('div');
@@ -2502,7 +2509,7 @@ function renderMcpList() {
     name.textContent = row.name || row.id;
     const badge = document.createElement('span');
     badge.className = 'mcp-badge' + (row.remote ? ' remote' : '');
-    badge.textContent = row.remote ? 'remote' : (row.usesNetwork ? 'local, uses the web' : 'local');
+    badge.textContent = row.remote ? 'remote' : builtin ? 'built in' : (row.usesNetwork ? 'local, uses the web' : 'local');
     name.appendChild(badge);
     if (row.category) {
       const cat = document.createElement('span');
@@ -2541,6 +2548,13 @@ function renderMcpList() {
         + (mcpCanManage ? '' : ' - start the server with --mcp ' + row.id);
     }
     body.appendChild(state);
+    if (row.notice) {
+      // It runs, but someone at the machine has to allow it something first.
+      const notice = document.createElement('div');
+      notice.className = 'mcp-state bad';
+      notice.textContent = row.notice.text;
+      body.appendChild(notice);
+    }
     item.appendChild(body);
 
     if (mcpCanManage) {
@@ -2656,9 +2670,12 @@ function setMcpEditNotice(text) {
 }
 
 function showMcpKind() {
+  const builtin = !!mcpEditBase.builtin;
   const remote = document.getElementById('mcp-edit-kind-remote').checked;
-  document.getElementById('mcp-edit-local').style.display = remote ? 'none' : '';
-  document.getElementById('mcp-edit-remote').style.display = remote ? '' : 'none';
+  document.getElementById('mcp-edit-builtin').style.display = builtin ? '' : 'none';
+  document.getElementById('mcp-edit-kinds').style.display = builtin ? 'none' : '';
+  document.getElementById('mcp-edit-local').style.display = builtin || remote ? 'none' : '';
+  document.getElementById('mcp-edit-remote').style.display = !builtin && remote ? '' : 'none';
 }
 
 function mcpLines(text) {
@@ -2673,7 +2690,9 @@ function mcpList(text) {
 function mcpFormToServer() {
   const server = Object.assign({}, mcpEditBase);
   ['command', 'args', 'env', 'url', 'headers', 'enabledTools', 'disabledTools', 'type'].forEach(key => delete server[key]);
-  if (document.getElementById('mcp-edit-kind-remote').checked) {
+  if (server.builtin) {
+    // Only the choice of its tools is in the form.
+  } else if (document.getElementById('mcp-edit-kind-remote').checked) {
     server.url = document.getElementById('mcp-edit-url').value.trim();
     const headers = {};
     mcpLines(document.getElementById('mcp-edit-headers').value).forEach(line => {

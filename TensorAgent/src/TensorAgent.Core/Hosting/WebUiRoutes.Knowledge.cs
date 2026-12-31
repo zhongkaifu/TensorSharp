@@ -287,7 +287,9 @@ public static partial class WebUiRoutes
                 response.Headers["X-Content-Type-Options"] = "nosniff";
                 response.Headers["Content-Disposition"] = (inlineContentType is null ? "attachment" : "inline")
                     + "; filename*=UTF-8''" + Uri.EscapeDataString(fileName);
-                response.Headers["Content-Security-Policy"] = "sandbox; default-src 'none'";
+                // The page shows a PDF in a frame.
+                response.Headers["Content-Security-Policy"] = "sandbox; default-src 'none'; frame-ancestors 'self'";
+                response.Headers["X-Frame-Options"] = "SAMEORIGIN";
                 response.Headers["Cache-Control"] = "no-store";
                 if (source.CanSeek) response.ContentLength64 = source.Length;
                 await source.CopyToAsync(response.OutputStream, ct);

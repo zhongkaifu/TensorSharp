@@ -55,6 +55,8 @@ namespace TensorSharp.Cli
                 Workspace = _codeWorkspace,
             };
             _skillToolContext.Mcp = mcp;
+            _skillToolContext.Conversation = "chat";  // this program has one
+            _skillToolContext.KeepPicture = picture => _toolPictures.Keep(picture, _model, _model.MaxContextLength);
         }
 
         /// <summary>
@@ -162,6 +164,8 @@ namespace TensorSharp.Cli
                     : $"MCP server '{id}' did not start: {status.Error}");
             else
                 Console.WriteLine($"MCP server '{id}' is off.");
+            if (status?.Notice is { } notice)
+                Console.WriteLine(notice.Text);
             _log.LogInformation(LogEventIds.HostConfiguration, "cli.mcp.switched name={Server} on={On}", id, on);
             ToolsChanged();
         }
@@ -341,6 +345,8 @@ namespace TensorSharp.Cli
                     Console.WriteLine($"        did not start: {row.Error}");
                 else if (!row.Enabled && row.Unavailable != null)
                     Console.WriteLine($"        cannot start here: {row.Unavailable}");
+                else if (row.Notice is { } notice)
+                    Console.WriteLine($"        {notice.Text}");
             }
             if (Registry.Removed.Count > 0)
                 Console.WriteLine($"Removed from your list: {string.Join(", ", Registry.Removed.Select(entry => entry.Id))}.");

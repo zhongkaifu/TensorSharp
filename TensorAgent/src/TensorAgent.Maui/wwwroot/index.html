@@ -579,7 +579,8 @@ label.skill-toggle { padding: 12px 4px; }
 #skills-sheet .switch input:focus-visible + .track { outline: 2px solid var(--accent); outline-offset: 3px; }
 #mcp-sheet .switch { min-height: 44px; min-width: 44px; justify-content: center; }
 #mcp-sheet .switch input:focus-visible + .track { outline: 2px solid var(--accent); outline-offset: 3px; }
-#mcp-sheet .mcp-state { margin-top: 2px; }
+/* What a server needs, or why it did not start, is read to its end. */
+#mcp-sheet .mcp-state { display: block; margin-top: 2px; }
 #mcp-sheet .mcp-state.bad { color: #fca5a5; }
 #mcp-error { font-size: 13px; color: #fca5a5; margin: 8px 4px; overflow-wrap: anywhere; }
 /* Adding, editing and deleting servers: a badge for where a row came from, and small
@@ -1055,7 +1056,8 @@ button.mini.quiet { background: transparent; color: var(--muted); }
     <label class="mcp-field"><span data-i18n="markup.mcpEdit.description">What it does (optional)</span><input id="mcp-edit-desc" type="text" autocomplete="off"></label>
   </div>
   <div id="mcp-edit-fields">
-    <div class="mcp-kind" role="radiogroup" aria-labelledby="mcp-edit-kind-title">
+    <p class="hint-block mcp-help" id="mcp-edit-builtin" style="display:none" data-i18n="markup.mcpEdit.builtin">This server is part of the app: there is no program to start and no address to set.</p>
+    <div class="mcp-kind" id="mcp-edit-kinds" role="radiogroup" aria-labelledby="mcp-edit-kind-title">
       <span id="mcp-edit-kind-title" data-i18n="markup.mcpEdit.kind">Kind</span>
       <label><input type="radio" name="mcp-edit-kind" id="mcp-edit-kind-local" value="local" checked><span data-i18n="markup.mcpEdit.kindLocal">Local program</span></label>
       <label><input type="radio" name="mcp-edit-kind" id="mcp-edit-kind-remote" value="remote"><span data-i18n="markup.mcpEdit.kindRemote">Remote URL</span></label>
@@ -1072,7 +1074,7 @@ button.mini.quiet { background: transparent; color: var(--muted); }
     </div>
     <label class="mcp-field"><span data-i18n="markup.mcpEdit.enabledTools">Only these tools (comma-separated, optional)</span><input id="mcp-edit-enabled-tools" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
     <label class="mcp-field"><span data-i18n="markup.mcpEdit.disabledTools">Never these tools (comma-separated, optional)</span><input id="mcp-edit-disabled-tools" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
-    <p class="hint-block mcp-help" data-i18n="markup.mcpEdit.placeholders">In any value, ${workspace} is the app's workspace folder, ${state} a data folder of the server's own and ${env:NAME} an environment variable.</p>
+    <p class="hint-block mcp-help" id="mcp-edit-placeholders" data-i18n="markup.mcpEdit.placeholders">In any value, ${workspace} is the app's workspace folder, ${state} a data folder of the server's own and ${env:NAME} an environment variable.</p>
   </div>
   <div id="mcp-edit-json-field" style="display:none">
     <label class="mcp-field"><span id="mcp-edit-json-label"></span><textarea id="mcp-edit-json" rows="12" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea></label>

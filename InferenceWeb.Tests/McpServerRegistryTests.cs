@@ -121,6 +121,8 @@ public sealed class McpServerRegistryTests : IDisposable
         Assert.Empty(McpServerRegistry.Check("tok", "{\"url\":\"https://e.invalid/mcp\",\"headers\":{\"Authorization\":\"Bearer ${env:TS_TEST_NEVER_SET}\"}}"));
         // Placeholders of the catalog's own are allowed too.
         Assert.Empty(McpServerRegistry.Check("ws", "{\"command\":\"uvx\",\"args\":[\"x@1\",\"${workspace}\",\"${state}\"]}"));
+        // One of this program's own servers.
+        Assert.Empty(McpServerRegistry.Check("desk", "{\"builtin\":\"computer\",\"disabledTools\":[\"drag\"]}"));
         // Keys this host does not read are warnings, not errors.
         Assert.Equal(new[] { "cline.autoApprove" }, McpServerRegistry.Check("cline", "{\"command\":\"npx\",\"autoApprove\":[]}"));
 
@@ -176,6 +178,26 @@ public sealed class McpServerRegistryTests : IDisposable
         Assert.Null(McpUserServers.Load(StorePath).Find("mine"));
         Assert.Throws<ArgumentException>(() => McpServerRegistry.ParseSelection("mine", store));
         await Assert.ThrowsAsync<ArgumentException>(() => registry.DeleteAsync("mine"));
+    }
+
+    /// <summary>In an app, whose own directory is the app itself, a local server runs in a directory of its own, unless it names one.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AServerRunsInItsOwnDirectoryWhereTheHostHasNone(bool ownFolders)
+    {
+        await using McpToolHost host = McpToolHost.CreateEmpty();
+        string state = Path.Combine(_root, "state"), named = Directory.CreateDirectory(Path.Combine(_root, "named")).FullName;
+        var registry = new McpServerRegistry(host, McpUserServers.Load(StorePath), null, stateRoot: state, ownFolders: ownFolders);
+        string json = FixtureJson().Replace("\"" + McpFixtureServer.Verb + "\"]", "\"" + McpFixtureServer.Verb + "\", \"where\"]");
+        Assert.True((await registry.SaveAsync("plain", json, null, null)).Status is { Connected: true });
+        Assert.True((await registry.SaveAsync("placed", json[..^1] + ", \"cwd\": " + JsonSerializer.Serialize(named) + " }", null, null)).Status is { Connected: true });
+
+        // (macOS spells a temporary folder in two ways.)
+        string Plain(string path) => path.Trim().Replace("/private/", "/", StringComparison.Ordinal);
+        string Where(string server) => Plain(host.Execute(new ToolCall { Name = "mcp__" + server + "__where", Arguments = new() }, null, default).Content);
+        Assert.Equal(Plain(ownFolders ? Path.Combine(state, "plain") : Environment.CurrentDirectory), Where("plain"));
+        Assert.Equal(Plain(named), Where("placed"));
     }
 
     [Fact]
@@ -241,6 +263,21 @@ public sealed class McpServerRegistryTests : IDisposable
         // Named with --mcp, a catalog server the user took off the list still starts.
         await registry.DeleteAsync("time");
         Assert.Equal("time", Assert.Single(McpServerRegistry.ParseSelection("time", store)).Id);
+    }
+
+    [Fact]
+    public async Task AnEditedServerOfThisProgramStaysOne()
+    {
+        await using McpToolHost host = McpToolHost.CreateEmpty();
+        McpServerRegistry registry = Registry(host, McpUserServers.Load(StorePath));
+        await registry.SaveAsync("computer", "{\"builtin\":\"computer\",\"disabledTools\":[\"drag\"]}");
+        await registry.SaveAsync("desk", "{\"builtin\":\"computer\"}");
+
+        McpListedServer edited = registry.List().Single(r => r.Id == "computer"), own = registry.List().Single(r => r.Id == "desk");
+        Assert.Equal(("builtin", false, true), (edited.Transport, edited.Remote, edited.Customized));
+        Assert.Equal(McpCatalog.Find("computer")!.Name, edited.Name);
+        Assert.Equal(("builtin", false, "TensorSharp's own computer server"), (own.Transport, own.Remote, own.Description));
+        Assert.Equal(McpBuiltinServers.Unavailable("computer"), own.Unavailable);
     }
 
     [Fact]

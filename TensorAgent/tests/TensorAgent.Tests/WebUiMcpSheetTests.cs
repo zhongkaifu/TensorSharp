@@ -405,4 +405,119 @@ public sealed partial class WebUiPageTests
         Assert.Equal("", result.GetProperty("note").GetString());
         Assert.Equal("", result.GetProperty("localFields").GetString());
     }
+
+    // The catalog's server that is part of the app.
+    private const string McpComputer = """
+        mcpState.servers = [mcpRowOf('computer', { name: 'Computer', catalog: true, source: 'catalog', transport: 'builtin' })];
+        """;
+
+    [WebJavaScriptFact]
+    public void McpSheetSaysWhatTheUserStillHasToAllowUntilItIsAllowed()
+    {
+        JsonElement result = Run(McpRoutes + McpComputer + """
+            // The page looks again every two seconds; here at once.
+            var realTimeout = setTimeout;
+            setTimeout = function (f, ms) { return realTimeout(f, ms === 2000 ? 30 : ms); };
+            R['/api/agent/mcp/computer'] = function (call) {
+              var row = mcpState.servers[0];
+              row.enabled = row.connected = call.body.enabled;
+              row.tools = 10;
+              row.notice = { text: 'In English.', page: 'protection-override', program: 'TensorAgent' };
+              return mcpState;
+            };
+            function notice() {
+              var line = mcpRow('computer').querySelector('.mcp-notice');
+              return line ? line.textContent : null;
+            }
+            """, """
+            var seen = {};
+            return openMcp().then(function () {
+              seen.where = mcpRow('computer').querySelector('.mcp-where').textContent;
+              seen.off = notice();
+              var box = mcpRow('computer').querySelector('.mcp-toggle');
+              box.checked = true;
+              box.dispatch('change');
+              return settle(10);
+            }).then(function () {
+              seen.state = mcpRow('computer').querySelector('.mcp-state').textContent;
+              seen.apps = notice();
+              mcpState = JSON.parse(JSON.stringify(mcpState));
+              mcpState.servers[0].notice.page = 'screen-audio-recording';
+              return settle(60);
+            }).then(function () {
+              seen.pictures = notice();
+              mcpState.servers[0].notice.page = 'a page of a later system';
+              return settle(60);
+            }).then(function () {
+              seen.unknown = notice();
+              mcpState.servers[0].notice = null;
+              return settle(60);
+            }).then(function () {
+              seen.allowed = notice();
+              var reads = mcpCalls('/api/agent/mcp', 'GET').length;
+              return settle(100).then(function () {
+                seen.moreReads = mcpCalls('/api/agent/mcp', 'GET').length - reads;
+                return seen;
+              });
+            });
+            """);
+
+        Assert.Equal("Part of this app", result.GetProperty("where").GetString());
+        Assert.Equal(JsonValueKind.Null, result.GetProperty("off").ValueKind);
+        Assert.Equal("On: 10 tools", result.GetProperty("state").GetString());
+        Assert.StartsWith("macOS does not let TensorAgent use other apps yet. Allow it in System Settings › Privacy & Security › System & App Protection Override: ",
+            result.GetProperty("apps").GetString(), StringComparison.Ordinal);
+        Assert.StartsWith("macOS does not let TensorAgent take pictures of the screen yet. Switch it on in System Settings › Privacy & Security › Screen & System Audio Recording; ",
+            result.GetProperty("pictures").GetString(), StringComparison.Ordinal);
+        Assert.Equal("In English.", result.GetProperty("unknown").GetString());
+        Assert.Equal(JsonValueKind.Null, result.GetProperty("allowed").ValueKind);
+        Assert.Equal(0, result.GetProperty("moreReads").GetInt32());
+    }
+
+    [WebJavaScriptFact]
+    public void McpEditorOfTheAppsOwnServerOffersOnlyItsTools()
+    {
+        JsonElement result = Run(McpRoutes + McpComputer + """
+            R['/api/agent/mcp/servers/computer'] = function (call) {
+              return call.method === 'GET'
+                ? { id: 'computer', name: 'Computer', description: '', source: 'catalog', customized: false, server: { builtin: 'computer' } }
+                : { id: 'computer', warnings: [], error: null, mcp: mcpState };
+            };
+            """, """
+            return openMcp().then(function () {
+              mcpRow('computer').querySelector('.mcp-edit').dispatch('click');
+              return settle(20);
+            }).then(function () {
+              var shown = ['builtin', 'kinds', 'local', 'remote', 'phone'].map(function (part) {
+                return __page.byId['mcp-edit-' + part].style.display;
+              });
+              field('mcp-edit-disabled-tools', 'type, press_key');
+              __page.byId['mcp-edit-save'].dispatch('click');
+              return settle(20).then(function () {
+                return { shown: shown, sent: mcpCalls('/api/agent/mcp/servers/computer', 'PUT').map(function (c) { return c.body.server; }) };
+              });
+            });
+            """);
+
+        Assert.Equal(new[] { "", "none", "none", "none", "none" }, result.GetProperty("shown").EnumerateArray().Select(e => e.GetString()));
+        JsonElement server = Assert.Single(result.GetProperty("sent").EnumerateArray());
+        Assert.Equal("{\"builtin\":\"computer\",\"disabledTools\":[\"type\",\"press_key\"]}", server.GetRawText());
+    }
+
+    [WebJavaScriptFact]
+    public void McpSheetOnAPhoneSaysThatOnlyAComputerLetsAnAppUseOthers()
+    {
+        JsonElement result = Run(McpRoutes + McpComputer + """
+            mcpState.canStartLocal = false;
+            mcpState.servers[0].unavailable = 'this device does not let an app use other apps';
+            """, """
+            return openMcp().then(function () {
+              return { state: mcpRow('computer').querySelector('.mcp-state').textContent,
+                disabled: mcpRow('computer').querySelector('.mcp-toggle').disabled };
+            });
+            """);
+
+        Assert.Equal("Only on a computer: here an app cannot use other apps", result.GetProperty("state").GetString());
+        Assert.True(result.GetProperty("disabled").GetBoolean());
+    }
 }

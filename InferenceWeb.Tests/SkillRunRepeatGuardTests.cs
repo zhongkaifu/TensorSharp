@@ -78,6 +78,10 @@ public sealed class SkillRunRepeatGuardTests : IDisposable
             SkillChatLoop.RepeatKey(Call("skills_search", ("query", "unit converter")), plan));
         string? shell = SkillChatLoop.RepeatKey(Call("shell", ("command", "curl -s https://example.com | head")), plan);
         Assert.NotNull(shell);
+        // ... until an MCP tool has done something: a program on the desktop may have saved the file that the command reads.
+        plan.McpCalls++;
+        Assert.NotEqual(shell, SkillChatLoop.RepeatKey(Call("shell", ("command", "curl -s https://example.com | head")), plan));
+        plan.McpCalls--;
         Assert.Equal(shell, SkillChatLoop.RepeatKey(Call("shell", ("command", "curl -s https://example.com | head ")), plan));
         File.WriteAllText(Path.Combine(workspace.WorkDirectory, "page.html"), "<html/>");
         Assert.NotEqual(shell, SkillChatLoop.RepeatKey(Call("shell", ("command", "curl -s https://example.com | head")), plan));

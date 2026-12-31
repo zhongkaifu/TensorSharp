@@ -5,6 +5,7 @@
   "filesystem": { "tool": "read_text_file", "arguments": { "path": "${workspace}/notes.txt" }, "expect": "ORCHID-4471" },
   "git": { "tool": "git_status", "arguments": { "repo_path": "${workspace}" }, "expect": "draft-plan" },
   "fetch": { "tool": "fetch", "arguments": { "url": "https://example.com" }, "expect": "Example Domain" },
+  "computer": { "tool": "list_apps", "arguments": {}, "expect": "window open" },
   "playwright": { "tool": "browser_navigate", "arguments": { "url": "https://example.com" }, "expect": "Example Domain" },
   "memory": { "tool": "read_graph", "arguments": {}, "expect": "entities" },
   "time": { "tool": "get_current_time", "arguments": { "timezone": "Asia/Shanghai" }, "expect": "Asia/Shanghai" },

@@ -1088,6 +1088,8 @@ namespace TensorSharp.Server.Skills
                         seconds: executionClock.Elapsed.TotalSeconds, detail: callDetail);
                 }
                 SkillToolResult result = await execution.ConfigureAwait(false);
+                if (plan.ToolContext?.IsMcpTool(call.Name) == true)
+                    plan.McpCalls++;
                 if (repeatKey != null && !plan.TurnCalls.ContainsKey(repeatKey)
                     && (repeatKey.StartsWith(SameResultRepeatPrefix, StringComparison.Ordinal)
                         || (repeatKey.StartsWith(FailedCallRepeatPrefix, StringComparison.Ordinal) ? !result.Ok : result.Ok)))
@@ -1138,7 +1140,7 @@ namespace TensorSharp.Server.Skills
                     round, invocation.Tool, invocation.SkillId ?? "-", LogContent.Of(invocation.ResourcePath ?? "-"),
                     invocation.Ok, invocation.ResultBytes);
 
-                working.Add(BuildResult(plan, result.Content ?? string.Empty, call.Name));
+                working.Add(BuildResult(plan, result.Content ?? string.Empty, call.Name, result.Picture));
 
                 // Yielded AFTER the invocation is recorded, so the adapter flushes the
                 // step's structural result before it removes the progress line.
@@ -1756,7 +1758,7 @@ namespace TensorSharp.Server.Skills
                 if (call.Name is SkillMarketplaceTools.SearchToolName or SkillMarketplaceTools.InstallToolName || provided)
                     return SameResultRepeatPrefix + call.Name + "\n" + body;
                 return plan.ToolContext?.Workspace is { } shellWorkspace
-                    ? SameResultRepeatPrefix + SkillToolNames.Shell + "\n" + body + "\n" + WorkspaceFingerprint(shellWorkspace)
+                    ? SameResultRepeatPrefix + SkillToolNames.Shell + "\n" + body + "\n" + StateAround(plan, shellWorkspace)
                     : null;
             }
             // (Past the per-turn install limit every install is refused the same way, whichever
@@ -1780,10 +1782,14 @@ namespace TensorSharp.Server.Skills
             {
                 if (plan.ToolContext?.Workspace is not { } workspace)
                     return null;
-                key += "\n" + WorkspaceFingerprint(workspace);
+                key += "\n" + StateAround(plan, workspace);
             }
             return key;
         }
+
+        /// <summary>What a command's result depends on, as far as the turn itself can have changed it.</summary>
+        private static string StateAround(SkillRequestPlan plan, SessionWorkspace workspace)
+            => plan.McpCalls.ToString(CultureInfo.InvariantCulture) + "\n" + WorkspaceFingerprint(workspace);
 
         /// <summary>The names, sizes and write times of a workspace's files, as one string.</summary>
         private static string WorkspaceFingerprint(SessionWorkspace workspace)
@@ -1844,7 +1850,7 @@ namespace TensorSharp.Server.Skills
             + "calls will be answered in this turn. Answer the user now using what you already have, and say which "
             + "part you could not check.";
 
-        private static ChatMessage BuildResult(SkillRequestPlan plan, string content, string tool = null)
+        private static ChatMessage BuildResult(SkillRequestPlan plan, string content, string tool = null, string picture = null)
         {
             if (tool == null)
                 return new HostContinuationMessage { Role = "user", Content = content };
@@ -1855,7 +1861,7 @@ namespace TensorSharp.Server.Skills
                     Content = plan.LoopOptions.ToolResultsAreRendered ? content : $"Result of your {tool} call:\n\n" + content,
                 };
             if (plan.LoopOptions.ToolResultsAreRendered)
-                return new ChatMessage { Role = "tool", Content = content };
+                return new ChatMessage { Role = "tool", Content = content, ImagePaths = picture == null ? null : [picture] };
 
             string prefix = tool == null
                 ? "Result of the skill lookup you requested:"

@@ -759,6 +759,7 @@ StartupBanner.EmitBackendFallback(startupLogger, hostingOptions, configuredBacke
 // failure in full by the time it rethrows here, so every API surface fails as
 // JSON without losing a single log line.
 app.UseApiExceptionHandling();
+app.UseFrameRefusal();
 app.UseTensorSharpRequestLogging();
 // Convert a prompt-doesn't-fit-context failure into a 400. After request
 // logging so the rejection is still traced; before the endpoints so it covers
@@ -881,6 +882,8 @@ if (!hostingOptions.EmbeddingsEnabled
 if (!hostingOptions.EmbeddingsEnabled)
 {
     ILogger mcpLogger = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("TensorSharp.Mcp");
+    if (hostingOptions.McpConfigFile?.FilePath is { } mcpFile)
+        TensorSharp.AgentHost.Computer.HostPlaces.Own.AddFolder(mcpFile);
     TensorSharp.AgentHost.Mcp.McpToolHost mcpHost = hostingOptions.McpConfig is { Servers.Count: > 0 } mcpConfig
         ? TensorSharp.AgentHost.Mcp.McpToolHost.StartAsync(mcpConfig, mcpLogger).GetAwaiter().GetResult()
         : TensorSharp.AgentHost.Mcp.McpToolHost.CreateEmpty(mcpLogger);
@@ -1005,6 +1008,8 @@ StartupBanner.Emit(startupLogger, hostingOptions, hostingOptions.ListenUrls);
 // Where the start went, once the port answers: one block in the log (TS_STARTUP_TIMELINE=0 turns the recording off).
 app.Lifetime.ApplicationStarted.Register(() =>
 {
+    foreach (string address in app.Urls)
+        TensorSharp.AgentHost.Computer.HostPlaces.Own.AddPage(address);
     StartupTimeline.Mark("listening");
     if (StartupTimeline.Enabled)
         startupLogger.LogInformation(LogEventIds.HostConfiguration,

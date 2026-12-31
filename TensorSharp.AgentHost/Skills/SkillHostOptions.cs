@@ -146,13 +146,19 @@ namespace TensorSharp.AgentHost.Skills
         /// An operator's chosen number is used as given, in both directions.
         /// </para>
         /// </summary>
-        public int RoundsFor(bool codeExecutionOffered) =>
-            codeExecutionOffered && !MaxRoundsSpecified
-                ? Math.Max(MaxRounds, CodeExecutionRounds)
-                : MaxRounds;
+        public int RoundsFor(bool codeExecutionOffered, bool mcpOffered) =>
+            MaxRoundsSpecified ? MaxRounds : Math.Max(MaxRounds, DefaultRoundsFor(codeExecutionOffered, mcpOffered));
+
+        /// <summary>The rounds that a turn's tools take at least, where nobody has chosen a number.</summary>
+        public static int DefaultRoundsFor(bool codeExecutionOffered, bool mcpOffered) =>
+            mcpOffered ? McpRounds : codeExecutionOffered ? CodeExecutionRounds : 0;
 
         /// <summary>Default round cap on a host that offers code execution.</summary>
         public const int CodeExecutionRounds = 24;
+
+        /// <summary>Default round cap where MCP servers are offered: in a browser, or in the programs of a computer, each click is a round. Working out
+        /// 48 × 17 − 9 on a calculator's keys takes ten, an order in a shop about twenty.</summary>
+        public const int McpRounds = 48;
 
         /// <summary>
         /// How hard to insist on OS isolation when <see cref="AllowScripts"/> is on.

@@ -132,6 +132,7 @@ namespace TensorSharp.Runtime
                 RendersDeveloperRole = true,
                 Render = r => ChatTemplate.RenderGemma4(r.Messages, r.AddGenerationPrompt, r.Tools, r.EnableThinking),
                 AppendMediaPlaceholders = ChatTemplate.AppendGemma4MediaPlaceholders,
+                PlaceToolResultMedia = ChatTemplate.PlaceGemma4ToolResultMedia,
                 CapsVideoFrames = true,
                 CreateOutputParser = () => new Gemma4OutputParser(),
                 OutputParserAlwaysRequired = true,
@@ -174,7 +175,7 @@ namespace TensorSharp.Runtime
                 // the template renders it and the sampler bounds what the model does.
                 ThinkingBudgetEndToken = "<channel|>",
                 ThinkingBudgetOpenToken = "<|channel>",
-                SuppressUnopenedThinkingEndAfter = "<tool_response|>",
+                SuppressUnopenedThinkingEndAfter = ["<tool_response|>", "<image|>"],
             });
 
             // ---- Qwen -------------------------------------------------------

@@ -103,6 +103,10 @@ namespace TensorSharp.Server.Skills
         /// </summary>
         internal Dictionary<string, RepeatedToolCall> TurnCalls { get; } = new(StringComparer.Ordinal);
 
+        /// <summary>How many calls of MCP tools this turn has made. What they change (a file saved in an editor, a download) can lie outside the workspace,
+        /// so a command that is run again after one is not a repeat.</summary>
+        internal int McpCalls { get; set; }
+
         /// <summary>The model made such a call again after being told it was a repeat: it is stuck, and the loop stops
         /// answering tools for this turn.</summary>
         internal bool StuckRepeating { get; set; }
@@ -237,16 +241,15 @@ namespace TensorSharp.Server.Skills
         /// number keeps it, in both directions.
         /// </para>
         /// </summary>
-        private static int RoundsFor(ServerHostingOptions? options, bool offerCode)
+        private static int RoundsFor(ServerHostingOptions? options, bool offerCode, bool offerMcp = false)
         {
             int configured = options?.SkillsMaxRounds ?? 8;
 
             // No options at all is a host with no skills configuration — which is a
             // perfectly ordinary --code-exec deployment, and one with no operator
             // preference to respect. Only a number somebody actually set is left alone.
-            if (!offerCode || options is { SkillsMaxRoundsSpecified: true })
-                return configured;
-            return Math.Max(configured, SkillHostOptions.CodeExecutionRounds);
+            return options is { SkillsMaxRoundsSpecified: true } ? configured
+                : Math.Max(configured, SkillHostOptions.DefaultRoundsFor(offerCode, offerMcp));
         }
 
         /// <summary>Names the model may reach, for logging.</summary>
@@ -412,12 +415,12 @@ namespace TensorSharp.Server.Skills
                         CodeInputFiles = codeInputFiles ?? Array.Empty<CodeInputFile>(),
                     },
                     clientTools == null ? new List<ToolFunction>() : new List<ToolFunction>(clientTools),
-                    new SkillAgentLoopOptions { MaxRounds = RoundsFor(options, false),
-                        ToolResultsAreRendered = SkillCapabilities.For(architecture).ToolResultsRendered },
+                    new SkillAgentLoopOptions { ToolResultsAreRendered = SkillCapabilities.For(architecture).ToolResultsRendered },
                     toolsOffered: true, clientTools);
                 plan.ToolContext.Mcp = mcp;
                 plan = new SkillRequestPlan(plan.Prompt, plan.Selected, plan.ToolContext,
-                    MergeMcpTools(plan.Tools, mcp, logger), plan.LoopOptions, toolsOffered: true, plan.ClientTools)
+                    MergeMcpTools(plan.Tools, mcp, logger),
+                    plan.LoopOptions with { MaxRounds = RoundsFor(options, offerCode: false, offerMcp: true) }, toolsOffered: true, plan.ClientTools)
                     { MultiAgent = plan.MultiAgent };
             }
             if (unknown.Count > 0 || !allowTools || multiAgent == false

@@ -69,7 +69,7 @@ namespace TensorSharp.AgentHost.Skills
         CancellationToken cancellationToken);
 
     /// <summary>Bounds on the loop.</summary>
-    public sealed class SkillAgentLoopOptions
+    public sealed record SkillAgentLoopOptions
     {
         /// <summary>Optional model-driven delegation. Requires a child generator factory;
         /// a stateful parent callback is never implicitly shared across agents.</summary>
@@ -395,7 +395,7 @@ namespace TensorSharp.AgentHost.Skills
                     invocations.Add(invocation);
                     options.OnInvocation?.Invoke(invocation);
 
-                    working.Add(BuildResultMessage(options, result.Content ?? string.Empty, call.Name, call.Id));
+                    working.Add(BuildResultMessage(options, result.Content ?? string.Empty, call.Name, call.Id, result.Picture));
                 }
 
                 // A caller tool was requested alongside the skill work. Only the client
@@ -519,7 +519,8 @@ namespace TensorSharp.AgentHost.Skills
         /// working on that family and appearing to work while doing nothing.
         /// </para>
         /// </summary>
-        private static ChatMessage BuildResultMessage(SkillAgentLoopOptions options, string content, string? tool = null, string? toolCallId = null)
+        private static ChatMessage BuildResultMessage(SkillAgentLoopOptions options, string content, string? tool = null, string? toolCallId = null,
+            string? picture = null)
         {
             // Round-limit guidance is not a result for any outstanding call. A
             // standalone tool message would be invalid on an OpenAI transport.
@@ -532,7 +533,11 @@ namespace TensorSharp.AgentHost.Skills
                     Content = options.ToolResultsAreRendered ? content : $"Result of your {tool} call:\n\n" + content,
                 };
             if (options.ToolResultsAreRendered)
-                return new ChatMessage { Role = "tool", Content = content, ToolCallId = toolCallId };
+                return new ChatMessage
+                {
+                    Role = "tool", Content = content, ToolCallId = toolCallId,
+                    ImagePaths = picture == null ? null : new List<string> { picture },
+                };
 
             string prefix = tool == null
                 ? "Result of the skill lookup you requested:"

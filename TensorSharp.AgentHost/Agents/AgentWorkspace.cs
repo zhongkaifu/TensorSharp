@@ -41,39 +41,9 @@ internal sealed class AgentWorkspace : IDisposable
     {
         // System temp is deliberately accessible to sandboxed runtime programs on
         // macOS. Agent files belong under the denied home boundary, never there.
-        string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        if (string.IsNullOrWhiteSpace(home) || !Path.IsPathRooted(home))
-            throw new IOException("A private user home is required for isolated subagent workspaces.");
-        home = Path.GetFullPath(home);
-        string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        string withinHome = string.IsNullOrWhiteSpace(local) ? ".." : Path.GetRelativePath(home, local);
-        if (Path.IsPathRooted(withinHome) || withinHome == ".."
-            || withinHome.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal))
-            local = Path.Combine(home, ".tensorsharp");
-        string root = Path.Combine(local, "TensorSharp", "agent-workspaces");
-        EnsurePrivateRootHasNoLinks(home, root);
-        if (OperatingSystem.IsWindows()) Directory.CreateDirectory(root);
-        else Directory.CreateDirectory(root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        EnsurePrivateRootHasNoLinks(home, root);
-        // CreateDirectory's mode applies only to new directories. An existing
-        // storage root must also be private before any agent files are created.
-        if (!OperatingSystem.IsWindows())
-            File.SetUnixFileMode(root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        string root = PrivateStorage.Shared("agent-workspaces");
         new SessionWorkspaceManager(root).SweepOrphans();
         return root;
-    }
-
-    private static void EnsurePrivateRootHasNoLinks(string home, string root)
-    {
-        string current = home;
-        foreach (string segment in Path.GetRelativePath(home, root).Split(Path.DirectorySeparatorChar))
-        {
-            current = Path.Combine(current, segment);
-            var directory = new DirectoryInfo(current);
-            if (directory.LinkTarget != null
-                || (directory.Exists && (directory.Attributes & FileAttributes.ReparsePoint) != 0))
-                throw new IOException("Private agent storage cannot traverse a symbolic link.");
-        }
     }
 
     internal static AgentWorkspace Create(SkillToolContext parent, string agentId,

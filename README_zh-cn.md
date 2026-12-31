@@ -162,7 +162,7 @@ TensorAgent 的[内置目录](TensorAgent/README.md)可按模型家族、内存�
 | [多智能体](docs/multi_agent.md)（英文） | 自动任务委派、隔离的子上下文、并发与权限限制、服务端控制项，以及可复现的评测 |
 | [个人知识库](docs/knowledge-system_zh-cn.md) | 集合、目录和已保存聊天导入、文档 / PDF / 媒体提取、本地检索、引用预览、数据集工具、API 与验证边界 |
 | [浏览器自动化技能（Playwright）](docs/playwright_agent.md)（英文） | 运行内置的 `playwright` 技能（经 `skills_run` 通过 `@playwright/cli` 驱动浏览器）：所需参数、macOS 上的 Chromium 沙箱配置、账号交接，以及 TensorAgent 桌面托管（不支持 iOS） |
-| [MCP 服务器](docs/mcp.md)（英文） | `--mcp` / `--mcp-config`：把 MCP 服务器的工具（经 Playwright MCP 的浏览器、桌面或任何服务）以 `mcp__<server>__<tool>` 的名字提供给模型；内置 32 个免费服务器的目录（网页、文件、金融、办公、数据与图表、图像、视频与音频），可在 Web UI、CLI 的 `/mcp` 和 TensorAgent 中开关，并可添加、编辑和删除自己的服务器；配置文件、结果、超时与安全模型 |
+| [MCP 服务器](docs/mcp.md)（英文） | `--mcp` / `--mcp-config`：把 MCP 服务器的工具（经 Playwright MCP 的浏览器或任何服务）以 `mcp__<server>__<tool>` 的名字提供给模型，其中有 TensorSharp 自带的[操作本机程序](docs/computer_use_zh-cn.md)的服务器；内置 33 个免费服务器的目录（网页、文件、桌面、金融、办公、数据与图表、图像、视频与音频），可在 Web UI、CLI 的 `/mcp` 和 TensorAgent 中开关，并可添加、编辑和删除自己的服务器；配置文件、结果、超时与安全模型 |
 | [投机解码](docs/speculative_decoding.md)（英文） | 三层设计（模型适配层 / 算法 / 草稿权重）、已内置的 `auto` / `draft-head` / `block` / `ngram` 四种算法，以及新增一种算法需要写什么 |
 | [环境变量功能矩阵](docs/env_var_feature_matrix_zh-cn.md) | 哪些高影响运行时开关影响哪些模型、后端与提示类型 |
 | [测试矩阵运行器](TensorSharp.TestMatrix/README_zh-cn.md) | 扫描 model × backend × feature × env-var 组合并生成回归报告 |

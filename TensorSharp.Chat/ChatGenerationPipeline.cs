@@ -369,7 +369,11 @@ namespace TensorSharp.Server
             _kvCacheRenderer = kvCacheRenderer ?? throw new ArgumentNullException(nameof(kvCacheRenderer));
             _telemetry = telemetry ?? throw new ArgumentNullException(nameof(telemetry));
             _logger = logger ?? Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
+            ToolPictures = new ToolPictures(_logger);
         }
+
+        /// <summary>The pictures that tools returned in this host's chats.</summary>
+        internal ToolPictures ToolPictures { get; }
 
         public async IAsyncEnumerable<string> ChatStreamAsync(
             ChatSession session,
@@ -541,6 +545,9 @@ namespace TensorSharp.Server
             var enginePoolStats = engine.PoolStats;
             long engineCapacityLong = (long)enginePoolStats.totalBlocks * enginePoolStats.blockSize;
             int engineContextLimit = (int)Math.Min(int.MaxValue, engineCapacityLong);
+            int contextLimit = model.MaxContextLength;
+            if (engineContextLimit > 0 && (contextLimit <= 0 || engineContextLimit < contextLimit))
+                contextLimit = engineContextLimit;
 
             // prompt.render runs from here (after the engine lookup, which can build the
             // engine) to the SequenceState constructor, which stamps SubmittedAt: history
@@ -559,7 +566,7 @@ namespace TensorSharp.Server
             TranscriptAugmentation augmentation;
             lock (session.HistoryLock)
                 augmentation = session.Transcripts.Augment(preparedHistory, loadEpoch);
-            List<ChatMessage> renderHistory = augmentation.History;
+            List<ChatMessage> renderHistory = ToolPictures.Hold(augmentation.History, ToolPictures.MostIn(contextLimit));
             // Which conversation's cached state this request may continue past the
             // public prefix: the session's own (Web UI chat), or the one the history
             // just proved it continues (stateless APIs), or a fresh one.
@@ -620,9 +627,6 @@ namespace TensorSharp.Server
             // leading system/developer instructions. Compact complete message ranges
             // before either text or multimodal preparation so both paths preserve the
             // skill/edit contract, latest user task, and newest repair round.
-            int contextLimit = model.MaxContextLength;
-            if (engineContextLimit > 0 && (contextLimit <= 0 || engineContextLimit < contextLimit))
-                contextLimit = engineContextLimit;
             int requestedReserve = contextLimit > 1
                 ? HistoryCompactionReserve(maxTokens, contextLimit)
                 : 0;
@@ -783,10 +787,25 @@ namespace TensorSharp.Server
                             return preparedExpanded.Count;
                         }
 
-                        MediaHistoryWindow mediaWindow = CompactMediaHistoryForContext(
-                            renderHistory, unexpandedTokens.Count, inputTokens.Count,
-                            contextLimit, maxTokens, CountPromptTokens, Prepare,
+                        MediaHistoryWindow Fit(List<ChatMessage> candidate, int unexpanded, int expanded) => CompactMediaHistoryForContext(
+                            candidate, unexpanded, expanded, contextLimit, maxTokens, CountPromptTokens, Prepare,
                             turnContext.StagedAttachmentNames);
+                        MediaHistoryWindow mediaWindow = Fit(renderHistory, unexpandedTokens.Count, inputTokens.Count);
+                        if (mediaWindow.FinalPromptTokens >= contextLimit)
+                        {
+                            // Not even the newest round fits: the pictures of its tools go before the turn does.
+                            List<ChatMessage> described = ToolPictures.Hold(renderHistory, most: 0);
+                            if (!ReferenceEquals(described, renderHistory))
+                            {
+                                int expanded = Prepare(described);
+                                mediaWindow = Fit(described, preparedUnexpanded.Count, expanded);
+                                mediaWindow = mediaWindow with
+                                {
+                                    OriginalPromptTokens = inputTokens.Count,
+                                    ElidedMedia = mediaWindow.ElidedMedia + described.Except(renderHistory).Count(),
+                                };
+                            }
+                        }
                         if (!ReferenceEquals(mediaWindow.History, prepared))
                             Prepare(mediaWindow.History);
                         renderHistory = prepared;
@@ -2246,7 +2265,11 @@ namespace TensorSharp.Server
             }
         }
 
-        public void Dispose() => ResetDiffusionScheduler();
+        public void Dispose()
+        {
+            ResetDiffusionScheduler();
+            ToolPictures.Dispose();
+        }
 
         // Default number of denoising steps for server-driven generation (adaptive stop usually
         // terminates earlier). Overridable via the DIFFUSION_STEPS environment variable.
@@ -4019,9 +4042,9 @@ namespace TensorSharp.Server
             return false;
         }
 
-        private static bool PromptEndsWith(ITokenizer tokenizer, IReadOnlyList<int> promptTokens, string marker)
+        private static bool PromptEndsWith(ITokenizer tokenizer, IReadOnlyList<int> promptTokens, IReadOnlyList<string> markers)
         {
-            if (string.IsNullOrEmpty(marker) || promptTokens == null || promptTokens.Count == 0)
+            if (markers == null || promptTokens == null || promptTokens.Count == 0)
                 return false;
             try
             {
@@ -4029,7 +4052,8 @@ namespace TensorSharp.Server
                 var tail = new List<int>(take);
                 for (int i = promptTokens.Count - take; i < promptTokens.Count; i++)
                     tail.Add(promptTokens[i]);
-                return tokenizer.Decode(tail).TrimEnd().EndsWith(marker, StringComparison.Ordinal);
+                string text = tokenizer.Decode(tail).TrimEnd();
+                return markers.Any(marker => text.EndsWith(marker, StringComparison.Ordinal));
             }
             catch (Exception)
             {

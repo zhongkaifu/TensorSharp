@@ -26,6 +26,9 @@ namespace TensorSharp.AgentHost.Mcp
 
         /// <summary>A remote server over MCP's Streamable HTTP transport.</summary>
         Http,
+
+        /// <summary>One of the servers that are part of this program (<see cref="McpBuiltinServers"/>).</summary>
+        Builtin,
     }
 
     /// <summary>One <c>mcpServers</c> entry of an MCP configuration file.</summary>
@@ -61,6 +64,9 @@ namespace TensorSharp.AgentHost.Mcp
 
         /// <summary>The endpoint of an HTTP server.</summary>
         public Uri? Url { get; init; }
+
+        /// <summary>The name in <see cref="McpBuiltinServers"/> of a server that is part of this program.</summary>
+        public string? Builtin { get; init; }
 
         /// <summary>Headers sent with every request to an HTTP server (an <c>Authorization</c> token, for one).</summary>
         public IReadOnlyDictionary<string, string> Headers { get; init; } = new Dictionary<string, string>();
@@ -108,11 +114,14 @@ namespace TensorSharp.AgentHost.Mcp
 
         private static readonly HashSet<string> KnownKeys = new(StringComparer.Ordinal)
         {
-            "type", "command", "args", "env", "envVars", "cwd", "url", "headers",
+            "type", "command", "args", "env", "envVars", "cwd", "url", "headers", "builtin",
             "enabledTools", "disabledTools", "startupTimeoutSec", "toolTimeoutSec", "disabled",
         };
 
         public IReadOnlyList<McpServerConfig> Servers { get; init; } = Array.Empty<McpServerConfig>();
+
+        /// <summary>The full path of the file it was read from; null when it comes from none.</summary>
+        public string? FilePath { get; init; }
 
         /// <summary>Keys the file has that this host does not read, as <c>server.key</c>; reported as warnings.</summary>
         public IReadOnlyList<string> IgnoredKeys { get; init; } = Array.Empty<string>();
@@ -135,7 +144,8 @@ namespace TensorSharp.AgentHost.Mcp
             {
                 throw new ArgumentException($"{Flag}: '{full}' could not be read: {ex.Message}");
             }
-            return Parse(text, full, environment);
+            McpConfig config = Parse(text, full, environment);
+            return new McpConfig { FilePath = full, Servers = config.Servers, IgnoredKeys = config.IgnoredKeys };
         }
 
         /// <summary>Parse a configuration document; <paramref name="source"/> names it in errors.</summary>
@@ -195,6 +205,7 @@ namespace TensorSharp.AgentHost.Mcp
 
             string? command = ReadString(entry, "command", where);
             string? url = ReadString(entry, "url", where);
+            string? builtin = ReadString(entry, "builtin", where);
             string? type = ReadString(entry, "type", where);
             McpTransportKind transport;
             switch (type)
@@ -202,6 +213,11 @@ namespace TensorSharp.AgentHost.Mcp
                 case null:
                     if (command != null && url != null)
                         throw new ArgumentException($"{where} has both \"command\" and \"url\"; give one.");
+                    if (builtin != null)
+                    {
+                        transport = McpTransportKind.Builtin;
+                        break;
+                    }
                     if (command == null && url == null)
                         throw new ArgumentException($"{where} has neither \"command\" (a local server) nor \"url\" (a remote one).");
                     transport = command != null ? McpTransportKind.Stdio : McpTransportKind.Http;
@@ -212,13 +228,27 @@ namespace TensorSharp.AgentHost.Mcp
                 case "http":
                     transport = McpTransportKind.Http;
                     break;
+                case "builtin":
+                    transport = McpTransportKind.Builtin;
+                    break;
                 default:
                     throw new ArgumentException(
                         $"{where}: \"type\" is '{type}'; this host speaks \"stdio\" and \"http\" (Streamable HTTP).");
             }
 
+            if (builtin != null && transport != McpTransportKind.Builtin)
+                throw new ArgumentException($"{where} has \"builtin\" and also the \"type\" '{type}'; a built-in server is part of this program.");
+
             Uri? endpoint = null;
-            if (transport == McpTransportKind.Stdio)
+            if (transport == McpTransportKind.Builtin)
+            {
+                if (command != null || url != null)
+                    throw new ArgumentException($"{where} is a built-in server and also has a \"{(command != null ? "command" : "url")}\".");
+                if (builtin == null || !McpBuiltinServers.Names.Contains(builtin))
+                    throw new ArgumentException($"{where}: \"builtin\" must name a server this program has: "
+                        + string.Join(", ", McpBuiltinServers.Names) + ".");
+            }
+            else if (transport == McpTransportKind.Stdio)
             {
                 if (string.IsNullOrWhiteSpace(command))
                     throw new ArgumentException($"{where} is a stdio server with no \"command\".");
@@ -250,6 +280,7 @@ namespace TensorSharp.AgentHost.Mcp
                 EnvVars = ReadStringList(entry, "envVars", where) ?? Array.Empty<string>(),
                 Cwd = ReadString(entry, "cwd", where) is { } cwd ? Path.GetFullPath(Expand(cwd, environment, where)) : null,
                 Url = endpoint,
+                Builtin = builtin,
                 Headers = ReadStringMap(entry, "headers", where, environment),
                 EnabledTools = enabled == null ? null : new HashSet<string>(enabled, StringComparer.Ordinal),
                 DisabledTools = new HashSet<string>(ReadStringList(entry, "disabledTools", where) ?? Array.Empty<string>(), StringComparer.Ordinal),

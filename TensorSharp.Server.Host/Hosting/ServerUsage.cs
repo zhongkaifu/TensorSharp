@@ -660,9 +660,9 @@ namespace TensorSharp.Server.Host.Hosting
                 new OptionHelp("--skills-max-rounds <N>",
                     "How many times a model may fetch skill content - or run, read and fix code - in one turn before " +
                     "it must answer (1-64). Each round is a full generation, so this bounds what one " +
-                    "malfunctioning request costs. Default: 8, or 24 when --code-exec is on, because " +
+                    "malfunctioning request costs. Default: 8; 24 when --code-exec is on, because " +
                     "writing a file, running it and fixing the traceback takes more steps than reading " +
-                    "files. A value set here is used as given, either way " +
+                    "files; 48 for a request with MCP servers, where each click in a browser is one. A value set here is used as given, either way " +
                     "(TS_SKILLS_MAX_ROUNDS env var overrides).",
                     "--skills-max-rounds 4"),
             }),

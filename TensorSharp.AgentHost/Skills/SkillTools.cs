@@ -666,7 +666,7 @@ namespace TensorSharp.AgentHost.Skills
 
                     // A tool of an MCP server (--mcp, --mcp-config), its result held to the read cap.
                     _ when context.Mcp is { } mcp && mcp.Owns(call.Name) =>
-                        mcp.Execute(call, context.Workspace, cancellationToken, context.MaxReadBytes),
+                        mcp.Execute(call, context.Workspace, cancellationToken, context.MaxReadBytes, context.KeepPicture, context.Conversation),
 
                     _ => SkillToolResult.Failure($"'{call.Name}' is not a tool this host answers."),
                 };
@@ -1379,6 +1379,13 @@ namespace TensorSharp.AgentHost.Skills
         /// </summary>
         public IReadOnlyList<SkillProducedFile> Files { get; init; } = Array.Empty<SkillProducedFile>();
 
+        /// <summary>
+        /// The file of a picture that belongs to the result and is shown to the model with <see cref="Content"/>
+        /// (<see cref="ChatMessage.ImagePaths"/> of the tool message); null when there is none, or the model cannot
+        /// see it (<see cref="SkillToolContext.KeepPicture"/>).
+        /// </summary>
+        public string? Picture { get; init; }
+
         internal static SkillToolResult Success(string content, string? skillId = null, string? path = null) =>
             new(true, content, skillId, path);
 
@@ -1448,6 +1455,19 @@ namespace TensorSharp.AgentHost.Skills
         /// null when it does not.
         /// </summary>
         public Mcp.McpToolHost? Mcp { get; set; }
+
+        /// <summary>
+        /// Takes the bytes of a picture that a tool returned and gives the file to show the model, or null for one it
+        /// cannot see. Set by a host whose loaded model sees pictures and whose prompt can hold one in a tool's result;
+        /// null otherwise, and the model gets the result's text alone.
+        /// </summary>
+        public Func<byte[], string?>? KeepPicture { get; set; }
+
+        /// <summary>
+        /// The conversation of this request, by any name that all its requests have and no other's: what one has looked
+        /// at with a tool is not what another one means. A host that does not set it gives each request its own.
+        /// </summary>
+        public string Conversation { get; set; } = Guid.NewGuid().ToString("N");
 
         /// <summary>Whether <paramref name="name"/> is a tool of an MCP server this request offers.</summary>
         public bool IsMcpTool(string? name) => Mcp?.Owns(name) == true;

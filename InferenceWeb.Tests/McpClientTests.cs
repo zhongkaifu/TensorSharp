@@ -105,12 +105,31 @@ public sealed class McpClientTests : IDisposable
     [InlineData("""{ "mcpServers": { "x": { "command": "a", "toolTimeoutSec": 0 } } }""", "toolTimeoutSec")]
     [InlineData("""{ "mcpServers": { "x": { "command": "a", "args": "--flag" } } }""", "\"args\" must be an array")]
     [InlineData("""{ "mcpServers": { "x": { "url": "http://h/mcp", "headers": { "A": "${env:TS_MCP_TEST_UNSET_VAR}" } } } }""", "TS_MCP_TEST_UNSET_VAR")]
+    [InlineData("""{ "mcpServers": { "x": { "builtin": "toaster" } } }""", "must name a server this program has: computer")]
+    [InlineData("""{ "mcpServers": { "x": { "type": "builtin" } } }""", "must name a server this program has: computer")]
+    [InlineData("""{ "mcpServers": { "x": { "builtin": "computer", "command": "a" } } }""", "built-in server and also has a \"command\"")]
+    [InlineData("""{ "mcpServers": { "x": { "builtin": "computer", "type": "stdio" } } }""", "a built-in server is part of this program")]
     [InlineData("""not json""", "not valid JSON")]
     public void AMistakeInTheConfigurationIsAnErrorThatSaysWhere(string json, string expected)
     {
         var error = Assert.Throws<ArgumentException>(() => McpConfig.Parse(json, "bad.json", _ => null));
         Assert.Contains(expected, error.Message);
         Assert.Contains(McpConfig.Flag, error.Message);
+    }
+
+    [Fact]
+    public void AServerOfThisProgramIsNamedAndTakesTheSameOptions()
+    {
+        McpConfig config = McpConfig.Parse("""
+            { "mcpServers": { "computer": { "builtin": "computer", "disabledTools": ["drag"], "toolTimeoutSec": 30 } } }
+            """, "test.json", _ => null);
+        McpServerConfig computer = Assert.Single(config.Servers);
+        Assert.Equal((McpTransportKind.Builtin, "computer"), (computer.Transport, computer.Builtin));
+        Assert.Null(computer.Command);
+        Assert.Null(computer.Url);
+        Assert.False(computer.Allows("drag"));
+        Assert.Equal(TimeSpan.FromSeconds(30), computer.ToolTimeout);
+        Assert.Empty(config.IgnoredKeys);
     }
 
     [Fact]
@@ -258,6 +277,7 @@ public sealed class McpClientTests : IDisposable
         public int Initializations;
         public bool ExpireOnNextCall;
         public bool Deleted;
+        public JsonNode? Called;
         public readonly List<string?> ProtocolHeaders = new();
         private string? _session;
 
@@ -330,7 +350,8 @@ public sealed class McpClientTests : IDisposable
                         ExpireOnNextCall = false;
                         return new HttpResponseMessage(HttpStatusCode.NotFound);
                     }
-                    string word = message["params"]?["arguments"]?["word"]?.GetValue<string>() ?? "";
+                    Called = message["params"];
+                    string word = Called?["arguments"]?["word"]?.GetValue<string>() ?? "";
                     return Json(Respond(new JsonObject
                     {
                         ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = word + ": a definition" }),
@@ -384,7 +405,9 @@ public sealed class McpClientTests : IDisposable
         Assert.Equal("mcp__dict__lookup", lookup.Name);
         Assert.Equal(new[] { "word" }, lookup.Required);
 
-        Assert.Equal("cat: a definition", host.Execute(Call("mcp__dict__lookup", new { word = "cat" }), null, default).Content);
+        Assert.Equal("cat: a definition", host.Execute(Call("mcp__dict__lookup", new { word = "cat" }), null, default, conversation: "a chat").Content);
+        // Which of the host's chats calls is not told to a server outside of it.
+        Assert.Equal("{\"name\":\"lookup\",\"arguments\":{\"word\":\"cat\"}}", server.Called?.ToJsonString());
         Assert.Equal(1, server.Initializations);
         // Every request after initialize carries the agreed protocol version.
         Assert.All(server.ProtocolHeaders, version => Assert.Equal("2025-06-18", version));
@@ -420,6 +443,12 @@ public sealed class McpClientTests : IDisposable
         Assert.Empty(theirs);
         Assert.Empty(unknown);
         Assert.Equal("owl: a definition", SkillTools.Execute(call, plan.ToolContext).Content);
+
+        // In a browser or a program each click is a round. An operator's own number is kept.
+        Assert.Equal(SkillHostOptions.McpRounds, plan.LoopOptions.MaxRounds);
+        ServerHostingOptions few = ServerOptionsBuilder.Build(new[] { "--no-skills", "--skills-max-rounds", "3" }, _root);
+        few.AttachMcp(host);
+        Assert.Equal(3, Assert.IsType<SkillRequestPlan>(SkillRequestPlan.Create(null!, null, null, null, "qwen35", 32768, few, out _)).LoopOptions.MaxRounds);
 
         // An API request (with or without tools of its own) gets this host's tools only on request: no MCP tool
         // unless it names the server in mcp_servers (an empty list names none).

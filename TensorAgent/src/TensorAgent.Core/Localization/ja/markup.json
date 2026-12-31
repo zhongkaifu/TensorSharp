@@ -64,6 +64,7 @@
   "markup.mcpEdit.kindLocal": "ローカルのプログラム",
   "markup.mcpEdit.kindRemote": "リモートの URL",
   "markup.mcpEdit.phoneLocal": "このデバイスではローカルのプログラムを起動できません。ここで起動できるのはリモートのサーバーだけです。ローカルのプログラムはコンピューター上の TensorAgent で動作します。",
+  "markup.mcpEdit.builtin": "このサーバーはアプリの一部です。起動するプログラムも、設定するアドレスもありません。",
   "markup.mcpEdit.command": "コマンド",
   "markup.mcpEdit.args": "引数（1 行に 1 つ）",
   "markup.mcpEdit.env": "環境変数（1 行に 1 つ、NAME=値）",

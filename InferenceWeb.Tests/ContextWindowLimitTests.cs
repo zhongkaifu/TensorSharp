@@ -242,21 +242,24 @@ public sealed class ContextWindowLimitTests : IDisposable
         Assert.False(left);
     }
 
-    [Fact]
-    public void ASkillsRoundWithAPictureLeavesTheReplyItsRoomOnceThePictureExpands()
+    [Theory]
+    [InlineData("photo.png", null)]
+    [InlineData(null, "screen.png")]   // one that came with the tool's result
+    public void ASkillsRoundWithAPictureLeavesTheReplyItsRoomOnceThePictureExpands(string? attached, string? returned)
     {
         // The template writes one placeholder per picture; the injector grows it to the
         // encoder's rows. Fitted to the rendered prompt alone, the results left a 4,096 window
         // 3,996 + 767 tokens of prompt, which the engine refused.
         using var model = new PictureModel(_gguf);
-        var images = new List<string> { "photo.png" };
+        List<string>? images = attached == null ? null : [attached];
         var priorTurns = new List<ChatMessage> { SkillsReadCall() };
 
         TensorSharp.Cli.Program.AddSkillResultsWithinContext(model, "What does the skill say about this photo?",
-            images, null, false, null, priorTurns, [(SkillFile(20_000), "skills_read")], null,
+            images, null, false, null, priorTurns, [(SkillFile(20_000), "skills_read", returned)], null,
             enableThinking: false, maxTokens: 100, toolResultsRendered: true, round: 1);
 
         Assert.Contains("[Truncated by the host", priorTurns[^1].Content);
+        Assert.Equal(returned, priorTurns[^1].ImagePaths?.Single());
         int prefill = Prefill(model, "What does the skill say about this photo?", images, priorTurns);
         Assert.True(prefill <= PictureModel.Window - 100, $"the next prefill is {prefill} tokens");
         Assert.True(prefill > PictureModel.Window - 100 - PictureModel.RowsPerPicture,
@@ -278,7 +281,7 @@ public sealed class ContextWindowLimitTests : IDisposable
         };
 
         TensorSharp.Cli.Program.AddSkillResultsWithinContext(model, "Summarise the skill.", null, null, false, null,
-            priorTurns, [(SkillFile(20_000), "skills_read")], null, enableThinking: false, maxTokens: 16,
+            priorTurns, [(SkillFile(20_000), "skills_read", null)], null, enableThinking: false, maxTokens: 16,
             toolResultsRendered: true, round: 4, trailing: limitNote);
 
         Assert.Same(limitNote, priorTurns[^1]);

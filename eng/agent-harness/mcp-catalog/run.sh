@@ -37,13 +37,15 @@ site=$!
 trap 'kill $site 2>/dev/null || true' EXIT
 
 # Every catalog server whose runtime is on PATH (a machine without Node skips the npx ones, and their
-# cases); the cases of the servers left go to <run>/cases.json.
+# cases); the cases of the servers left go to <run>/cases.json. The built-in computer server would work on
+# the desktop of whoever runs this: ../computer checks it on a desktop of its own.
 ids=$(python3 - "$here/../../../TensorSharp.AgentHost/Mcp/mcp-catalog.json" "$here/cases.json" "$run/cases.json" <<'PY'
 import json, shutil, sys
 text = "".join(line for line in open(sys.argv[1], encoding="utf-8") if not line.lstrip().startswith("//"))
 runner = {"node": "npx", "uv": "uvx"}
-servers = [s for s in json.loads(text)["servers"] if s.get("runtime", "none") not in runner or shutil.which(runner[s["runtime"]])]
-skipped = sorted({s["id"] for s in json.loads(text)["servers"]} - {s["id"] for s in servers})
+listed = [s for s in json.loads(text)["servers"] if s.get("runtime") != "builtin"]
+servers = [s for s in listed if s.get("runtime", "none") not in runner or shutil.which(runner[s["runtime"]])]
+skipped = sorted({s["id"] for s in listed} - {s["id"] for s in servers})
 if skipped:
     print("skipped (runtime not on PATH): " + ", ".join(skipped), file=sys.stderr)
 ready = {s["id"] for s in servers}

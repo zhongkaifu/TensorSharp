@@ -20,7 +20,8 @@ namespace InferenceWeb.Tests;
 /// A small MCP server over stdio for <see cref="McpClientTests"/>: <c>dotnet InferenceWeb.Tests.dll mcp-fixture-server</c>.
 /// It lists its tools three to a page, writes a line of non-JSON to stdout before its first answer (a real server's
 /// stray log), logs to stderr, and has a tool for each thing a client must handle: text, structured content, an error,
-/// an image, a slow call, a crash, a request of its own to the client, and a change of its tool list.
+/// an image, a slow call, a crash, a request of its own to the client, and a change of its tool list. Names after the verb are
+/// more tools: <c>where</c> answers with the directory the server runs in.
 /// </summary>
 internal static class McpFixtureServer
 {
@@ -38,7 +39,7 @@ internal static class McpFixtureServer
         var stdin = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
         Console.Error.WriteLine("fixture: starting");
         stdout.WriteLine("this line is not JSON");
-        var tools = new List<string>(BaseTools);
+        var tools = new List<string>(BaseTools.Concat(args));
 
         void Send(JsonNode message) => stdout.WriteLine(message.ToJsonString());
 
@@ -84,6 +85,9 @@ internal static class McpFixtureServer
                     {
                         case "echo":
                             Send(Result(Text(arguments?["text"]?.GetValue<string>() ?? "")));
+                            break;
+                        case "where":
+                            Send(Result(Text(Environment.CurrentDirectory)));
                             break;
                         case "add":
                         {
