@@ -2409,9 +2409,9 @@ namespace
             && ggml_is_contiguous(t) && t->ne[0] == p->ne[0] && ggml_nelements(t) == ggml_nelements(p) ? p : nullptr;
     }
 
-    // That product with `more` (tsg::MetalStepRows) after it, which reads `with`; `halves`: as the half rows of the next product. The
-    // node it takes the place of is computed only where something else reads it.
-    ggml_tensor* rows_product_then(TsgGraph* g, ggml_tensor* p, int more, ggml_tensor* with, bool halves)
+    // That product with `more` (tsg::MetalStepRows) after it, which reads `with`; `halves`: as the half rows of the next product; limit: of
+    // METAL_STEP_ROWS_SQUARED. The node it takes the place of is computed only where something else reads it.
+    ggml_tensor* rows_product_then(TsgGraph* g, ggml_tensor* p, int more, ggml_tensor* with, bool halves, float limit = 0.0f)
     {
         const int then = owned_desc(p)->i1 | more;
         const std::int64_t N = p->ne[0], rows = p->ne[1];
@@ -2422,6 +2422,7 @@ namespace
                                        halves ? GGML_TYPE_F16 : GGML_TYPE_F32);
         g->owned_descs.back().i1 = then;
         g->owned_descs.back().i2 = halves ? static_cast<int>(rows) : 0;
+        g->owned_descs.back().f0 = limit;
         return node;
     }
 
@@ -2494,12 +2495,18 @@ namespace
     }
 
     // The F32 rows x as half rows (TSG_GRAPH_HALF_ROWS) that the node of x writes beside them, or in their place where nothing reads
-    // the floats: the mix of a hyper-connection read of many rows, the outputs of a prompt's delta-net layer, a product and its GELU.
+    // the floats: the mix of a hyper-connection read of many rows, the outputs of a prompt's delta-net layer, a product and its GELU or bounded square.
     // Null: another node's rows.
     ggml_tensor* half_rows_beside(TsgGraph* g, const ggml_tensor* x)
     {
         if (ggml_tensor* p = rows_product_of(x); p != nullptr)
             return (owned_desc(p)->i1 & tsg::METAL_STEP_ROWS_GELU) != 0 && p->ne[0] % 16 == 0 ? rows_product_then(g, p, 0, nullptr, true) : nullptr;
+        float limit = 0.0f;
+        if (const ggml_tensor* up = clamped_squared_relu_of(x, limit); up != nullptr)
+        {
+            ggml_tensor* p = rows_product_of(up);
+            return p != nullptr && owned_desc(p)->i1 == 0 && p->ne[0] % 16 == 0 && limit < 0x1p50f ? rows_product_then(g, p, tsg::METAL_STEP_ROWS_SQUARED, nullptr, true, limit) : nullptr;
+        }
         ggml_tensor* made = x->view_src;
         if (ggml_tensor* halves = made != nullptr && owned_kind(made) == TSG_WIDE_RESIDUAL ? wide_half_rows(g, made, x) : nullptr; halves != nullptr) return halves;
         if (made == nullptr || x->view_offs != 0 || x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || x->ne[0] != made->ne[0]) return nullptr;

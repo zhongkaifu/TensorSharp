@@ -631,7 +631,7 @@ kernel void tsg_fe_one(constant TsgFeArgs& a [[buffer(0)]], device const float* 
 
 #endif
 
-// ---- up to eight rows: tile tg.y, or rows 8 tg.y on of a dense product; weight rows 32 tg.x on
+// ---- up to eight rows: tile tg.y, or the rows of a dense product; weight rows 32 tg.x on
 
 #if TSG_FE_FMT == 14
 
@@ -645,7 +645,7 @@ kernel void tsg_fe_tile(constant TsgFeArgs& a [[buffer(0)]], device const float*
 {
     const ushort2 at = tsg_fe_lane(lane);
     const ushort in = at.x, o = in / 4, mine = in >= 8 ? 16 : 0;   // the eight inputs of 32 this lane has, 2 in .., and the set of rows they go to
-    const uint pair = tg.y * 8 + at.y;
+    const uint pair = at.y;
     const bool live = pair < a.rows;
     device const float* row = x + (live ? ulong(pair) * a.width : 0);
     device const uchar* w0 = w + ulong(tg.x * 32) * a.row_bytes;
@@ -749,7 +749,7 @@ kernel void tsg_fe_tile(constant TsgFeArgs& a [[buffer(0)]], device const float*
     const ushort2 at = tsg_fe_lane(lane);
     const ushort in = at.x, o = in / 4;   // the eight inputs of a group this lane has: 2 in ..
 #if TSG_FE_USE == 2
-    const uint pair = tg.y * 8 + at.y, expert = 0;
+    const uint pair = at.y, expert = 0;
     const bool live = pair < a.rows;
     device const float* row = x + (live ? ulong(pair) * a.width : 0);   // past the last row the first one's values, times zero
     const float up = live ? a.unit : 0.0f, back = 1.0f / a.unit;

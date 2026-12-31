@@ -115,7 +115,8 @@ namespace tsg
 {
 std::size_t metal_wide_half_bytes(std::int64_t hidden, std::int64_t rows)
 {
-    return hidden % 32 == 0 && rows > 16 ? static_cast<std::size_t>(hidden * metal_step_half_rows(hidden, rows)) * sizeof(std::uint16_t) : 0;
+    // (From the first row count that a product takes as halves: metal_step_takes_rows, K-quants.)
+    return hidden % 32 == 0 && rows > 8 ? static_cast<std::size_t>(hidden * metal_step_half_rows(hidden, rows)) * sizeof(std::uint16_t) : 0;
 }
 
 bool metal_wide_available(ggml_backend* backend)

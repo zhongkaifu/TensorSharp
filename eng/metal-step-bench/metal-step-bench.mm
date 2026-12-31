@@ -7,8 +7,8 @@
 //
 //   metal-step-bench FORMAT INPUTS COLUMNS ROWS[,ROWS...]
 //
-// Formats: q8_0, q6_K, f16, bf16, f32. Up to 16 rows of q8_0 take the few-row kernels (tsg_step_dense.metal), everything else the tiles of 32
-// rows (tsg_step_rows.metal). A launch multiplies the same rows by one matrix after another, each behind a barrier, for about 30 ms: the
+// Formats: q8_0, q4_K, q5_K, q6_K, f16, bf16, f32. Up to 16 rows of q8_0 take the few-row kernels (tsg_step_dense.metal), everything else the tiles of 32
+// rows, or of 16 for a K-quant's step of no more (tsg_step_rows.metal). A launch multiplies the same rows by one matrix after another, each behind a barrier, for about 30 ms: the
 // weights come from memory as in a model's step, and the GPU reaches the clock it has there. Printed are the GPU's time a product,
 // the median of seven launches, and how far the results are from sums in F64, as a share of their size. Run it alone on the machine.
 //
@@ -31,10 +31,11 @@
 namespace
 {
     struct FewArgs { std::uint32_t K, N, T, row_bytes, ld_x, ld_y; };   // TsgDenseArgs
-    struct RowsArgs { std::uint32_t K, N, T, row_bytes, ld_y; };        // TsgRowsArgs
+    struct RowsArgs { std::uint32_t K, N, T, row_bytes, ld_y; float limit, unit; };   // TsgRowsArgs
 
     struct Format { const char *name, *kernel; int values, bytes; };    // of a block
-    constexpr Format kFormats[] = { { "q8_0", "q8", 32, 34 }, { "q6_K", "q6", 256, 210 }, { "f16", "f16", 1, 2 }, { "bf16", "bf16", 1, 2 }, { "f32", "f32", 1, 4 } };
+    constexpr Format kFormats[] = { { "q8_0", "q8", 32, 34 }, { "q4_K", "q4k", 256, 144 }, { "q5_K", "q5k", 256, 176 }, { "q6_K", "q6", 256, 210 },
+                                    { "f16", "f16", 1, 2 }, { "bf16", "bf16", 1, 2 }, { "f32", "f32", 1, 4 } };
 
     float bf16(std::uint16_t v) { const std::uint32_t bits = std::uint32_t(v) << 16; float f; std::memcpy(&f, &bits, 4); return f; }
     template <typename T> T read(const std::uint8_t* p) { T v; std::memcpy(&v, p, sizeof v); return v; }
@@ -50,7 +51,8 @@ namespace
             for (std::size_t b = 0; b + f.bytes <= bytes; b += f.bytes)
             {
                 const __fp16 d = name == "q8_0" ? 7e-4f + 3e-6f * float(b / f.bytes % 101) : 1e-5f + 1e-7f * float(b / f.bytes % 101);
-                std::memcpy(w + b + (name == "q8_0" ? 0 : 208), &d, 2);
+                std::memcpy(w + b + (name == "q6_K" ? 208 : 0), &d, 2);
+                if (name == "q4_K" || name == "q5_K") { const __fp16 least = 1.3e-5f; std::memcpy(w + b + 2, &least, 2); }
             }
             return;
         }
@@ -76,6 +78,15 @@ namespace
         const std::uint8_t* b = row + k / f.values * f.bytes;
         if (name == "q8_0") return double(read<__fp16>(b)) * double(std::int8_t(b[2 + k % 32]));
         const int e = k % 256, half = e / 128, part = e / 32 % 4, l = e % 32;
+        if (name != "q6_K")
+        {
+            const int g = e / 32, codes = name == "q5_K" ? 48 : 16;
+            const std::uint8_t *s = b + 4, *m = b + 8, *high = b + 12;
+            const int scale = g < 4 ? s[g] & 63 : (high[g - 4] & 15) | (s[g - 4] >> 6) << 4, least = g < 4 ? m[g] & 63 : (high[g - 4] >> 4) | (m[g - 4] >> 6) << 4;
+            int code = b[codes + 32 * (g / 2) + l] >> (4 * (g % 2)) & 15;
+            if (name == "q5_K") code |= (b[16 + l] >> g & 1) << 4;
+            return double(read<__fp16>(b)) * scale * code - double(read<__fp16>(b + 2)) * least;
+        }
         const int low = b[64 * half + 32 * (part & 1) + l], high = b[128 + 32 * half + l];
         const int code = ((part & 2) != 0 ? low >> 4 : low & 15) | (high >> (2 * part) & 3) << 4;
         return double(read<__fp16>(b + 208)) * double(std::int8_t(b[192 + e / 16])) * (code - 32);
@@ -91,10 +102,10 @@ int main(int argc, char** argv)
     {
         const Format* format = nullptr;
         for (const Format& f : kFormats) if (argc == 5 && std::strcmp(argv[1], f.name) == 0) format = &f;
-        if (format == nullptr) fail("metal-step-bench q8_0|q6_K|f16|bf16|f32 INPUTS COLUMNS ROWS[,ROWS...]");
+        if (format == nullptr) fail("metal-step-bench q8_0|q4_K|q5_K|q6_K|f16|bf16|f32 INPUTS COLUMNS ROWS[,ROWS...]");
         const std::uint32_t K = std::uint32_t(std::atoi(argv[2])), N = std::uint32_t(std::atoi(argv[3]));
-        const bool q6 = std::strcmp(format->name, "q6_K") == 0, q8 = std::strcmp(format->name, "q8_0") == 0;
-        if (K == 0 || N == 0 || K % (q6 ? 256 : 32) != 0) fail("a matrix of whole blocks, 32 inputs at least");
+        const bool blocks = format->values == 256, q8 = std::strcmp(format->name, "q8_0") == 0;
+        if (K == 0 || N == 0 || K % (blocks ? 256 : 32) != 0) fail("a matrix of whole blocks, 32 inputs at least");
         std::vector<std::uint32_t> rows;
         std::stringstream list(argv[4]);
         for (std::string part; std::getline(list, part, ',');) rows.push_back(std::uint32_t(std::max(1, std::atoi(part.c_str()))));
@@ -116,7 +127,7 @@ int main(int argc, char** argv)
         options.languageVersion = (MTLLanguageVersion) (4 << 16);
         id<MTLLibrary> library = [device newLibraryWithSource:source options:options error:&error];
         if (library == nil) fail(text(error));
-        const auto pipeline = [&](const std::string& name, int simdgroups) {
+        const auto pipeline = [&](const std::string& name, int simdgroups, bool low) {
             MTLFunctionConstantValues* constants = [MTLFunctionConstantValues new];
             const std::uint16_t sums = std::uint16_t(simdgroups), then = 0;
             const bool ragged = N % (name.find("tsg_step") == 0 ? 16 : 32) != 0, no = false;
@@ -125,6 +136,7 @@ int main(int argc, char** argv)
             [constants setConstantValue:&no type:MTLDataTypeBool atIndex:2];
             [constants setConstantValue:&then type:MTLDataTypeUShort atIndex:3];
             [constants setConstantValue:&no type:MTLDataTypeBool atIndex:4];
+            [constants setConstantValue:&low type:MTLDataTypeBool atIndex:5];
             id<MTLFunction> f = [library newFunctionWithName:[NSString stringWithUTF8String:name.c_str()] constantValues:constants error:&error];
             id<MTLComputePipelineState> p = f == nil ? nil : [device newComputePipelineStateWithFunction:f error:&error];
             if (p == nil) fail(name + ": " + text(error));
@@ -160,9 +172,9 @@ int main(int argc, char** argv)
             std::printf("%5u rows:", T);
             for (int s = 1; s <= 32; s *= 2)
             {
-                const std::size_t part = few ? std::size_t(s) * (T <= 8 ? 1 : 2) * 512 : std::size_t(s) * (q6 ? 6144 : 4096);
-                if (s > int(K / (q6 ? 256 : 32)) || part > 32768) continue;
-                id<MTLComputePipelineState> p = pipeline(few ? (T <= 8 ? "tsg_step_dense_q8_8" : "tsg_step_dense_q8_16") : std::string("tsg_rows_dense_") + format->kernel, s);
+                const std::size_t part = few ? std::size_t(s) * (T <= 8 ? 1 : 2) * 512 : std::size_t(s) * (blocks ? 6144 : 4096);
+                if (s > int(K / (blocks ? 256 : 32)) || part > 32768) continue;
+                id<MTLComputePipelineState> p = pipeline(few ? (T <= 8 ? "tsg_step_dense_q8_8" : "tsg_step_dense_q8_16") : std::string("tsg_rows_dense_") + format->kernel, s, blocks && T <= 16);
                 if (p.maxTotalThreadsPerThreadgroup < NSUInteger(32 * s)) continue;
                 const auto launch = [&](std::size_t products) {   // GPU seconds
                     id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -174,11 +186,11 @@ int main(int argc, char** argv)
                     if (few) { const FewArgs a{ K, N, T, std::uint32_t(row_bytes), K, N }; [enc setBytes:&a length:sizeof a atIndex:0]; }
                     else
                     {
-                        const RowsArgs a{ K, N, T, std::uint32_t(row_bytes), N };
+                        const RowsArgs a{ K, N, T, std::uint32_t(row_bytes), N, 0.0f, 1.0f };
                         [enc setBytes:&a length:sizeof a atIndex:0];
                         [enc setBuffer:input offset:std::size_t(K) * whole * 2 atIndex:4];
                         for (int unused : { 5, 6, 7 }) [enc setBuffer:input offset:0 atIndex:NSUInteger(unused)];
-                        if (q6) [enc setThreadgroupMemoryLength:std::size_t(s) * 2048 atIndex:1];
+                        if (blocks) [enc setThreadgroupMemoryLength:std::size_t(s) * 2048 atIndex:1];
                     }
                     for (std::size_t i = 0; i < products; i++)
                     {

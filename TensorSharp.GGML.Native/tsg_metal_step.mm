@@ -25,7 +25,7 @@ namespace
 {
     constexpr const char* kWho = "step kernels";
     constexpr std::int64_t kDenseRows = 16;      // the rows of a step that the dense kernels take
-    constexpr std::int64_t kQ6Rows = 8;          // the rows of a Q6_K product that stay ggml-metal's
+    constexpr std::int64_t kBlockRows = 8;       // the rows of a K-quant product that stay the few-row kernels' (tsg_metal_few_rows.h) or ggml-metal's
     constexpr std::int64_t kTileColumns = 16;    // the weight rows of a threadgroup
     constexpr std::int64_t kMoeRows = 16, kMoePairs = 128, kMoeExperts = 1024, kMoeRoutes = 32;   // tsg_step_select's bounds
     constexpr std::int64_t kExpertColumns = 32;  // the weight rows of a threadgroup of an expert product
@@ -38,7 +38,7 @@ namespace
     struct DenseArgs { std::uint32_t K, N, T, row_bytes, ld_x, ld_y; };
     struct HalvesArgs { std::uint32_t K, ld, T; };                  // tsg_step_rows.metal
     struct NormedArgs { std::uint32_t K, ld, T, rms; float eps; };
-    struct RowsArgs { std::uint32_t K, N, T, row_bytes, ld_y; };
+    struct RowsArgs { std::uint32_t K, N, T, row_bytes, ld_y; float limit, unit; };
     struct RowsGatedArgs { std::uint32_t K, N, T, row_bytes, again; };
     struct SplitArgs { std::uint32_t K, ld; };
     struct SelectArgs { std::uint32_t T, E, R, normalize, ld, gated_groups, down_groups; float least, scale; };
@@ -71,7 +71,7 @@ namespace
         int gdn_blocks = 0;   // the same of tsg_gdn_blocks.metal's, where the others run
         bool withdrawn = false;   // a kernel that a node asked for cannot be made here: graphs built from then on have ggml's ops
         bool direct = false;  // and tsg_rows_direct keeps its sums where it looks for them; else the other tiles take its products
-        std::map<std::tuple<std::string, int, bool, bool, int>, id<MTLComputePipelineState>> pipelines;   // by kernel and Constants
+        std::map<std::tuple<std::string, int, bool, bool, int, bool>, id<MTLComputePipelineState>> pipelines;   // by kernel and Constants
         std::map<std::tuple<const void*, int, int, int, bool>, Sharing> sharing;   // by what `sharing_kernels` and `sharing_experts` are asked
         int test_room = 0;   // the state of tsg::metal::test_room() that these hold for
         std::atomic<std::int64_t> nodes{0}, ngram_nodes{0}, gdn_layers{0};
@@ -102,10 +102,10 @@ namespace
     }
 
     // Under s.mu. A kernel of the library whose TSG_STEP_S is `simdgroups`, whatever room its threadgroups have. then: what follows a dense
-    // product (tsg_rows_after), or that normed rows have a beta.
-    id<MTLComputePipelineState> compiled(State& s, const std::string& name, int simdgroups, bool ragged, bool tail = false, int then = 0)
+    // product (tsg_rows_after), or that normed rows have a beta; low: in tiles of 16 rows (TSG_ROWS_SHORT).
+    id<MTLComputePipelineState> compiled(State& s, const std::string& name, int simdgroups, bool ragged, bool tail = false, int then = 0, bool low = false)
     {
-        const auto key = std::make_tuple(name, simdgroups, ragged, tail, then);
+        const auto key = std::make_tuple(name, simdgroups, ragged, tail, then, low);
         auto it = s.pipelines.find(key);
         if (it != s.pipelines.end()) return it->second;
         MTLFunctionConstantValues* constants = [MTLFunctionConstantValues new];
@@ -117,6 +117,7 @@ namespace
         const bool beta = then != 0;
         [constants setConstantValue:&after type:MTLDataTypeUShort atIndex:3];
         [constants setConstantValue:&beta type:MTLDataTypeBool atIndex:4];
+        [constants setConstantValue:&low type:MTLDataTypeBool atIndex:5];
         NSError* error = nil;
         id<MTLFunction> f = [s.library newFunctionWithName:[NSString stringWithUTF8String:name.c_str()] constantValues:constants error:&error];
         if (f == nil) throw withdraw(s, "no kernel " + name + ": " + (error ? error.localizedDescription.UTF8String : "?"));
@@ -126,9 +127,9 @@ namespace
     }
 
     // The same with room for `groups` simdgroups a threadgroup (0: TSG_STEP_S of them).
-    id<MTLComputePipelineState> pipeline(State& s, const std::string& name, int simdgroups, bool ragged, int groups = 0, bool tail = false, int then = 0)
+    id<MTLComputePipelineState> pipeline(State& s, const std::string& name, int simdgroups, bool ragged, int groups = 0, bool tail = false, int then = 0, bool low = false)
     {
-        id<MTLComputePipelineState> p = compiled(s, name, simdgroups, ragged, tail, then);
+        id<MTLComputePipelineState> p = compiled(s, name, simdgroups, ragged, tail, then, low);
         if (has_room(name, p, groups > 0 ? groups : simdgroups)) return p;
         throw withdraw(s, name + " runs in " + std::to_string(tsg::metal::room_of(name, p)) + " threads a threadgroup, "
                               + std::to_string(p.threadExecutionWidth) + " a simdgroup here");
@@ -257,26 +258,30 @@ namespace
     std::int64_t tiles(std::int64_t n) { return (n + kRowTile - 1) / kRowTile; }
     std::size_t halves(std::int64_t n) { return static_cast<std::size_t>(n) * 2; }
 
-    // A weight type of tsg_step_rows.metal's kernels and the bytes of K of its weights; null and 0 for any other. Q6_K for dense
+    // A weight type of tsg_step_rows.metal's kernels and the bytes of K of its weights; null and 0 for any other. K-quants for dense
     // products alone.
+    bool k_quant(int type) { return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K; }
     const char* rows_type(int type)
     {
-        return type == GGML_TYPE_Q8_0 ? "q8" : type == GGML_TYPE_F32 ? "f32" : type == GGML_TYPE_F16 ? "f16" : type == GGML_TYPE_BF16 ? "bf16" : type == GGML_TYPE_Q6_K ? "q6" : nullptr;
+        return type == GGML_TYPE_Q8_0 ? "q8" : type == GGML_TYPE_F32 ? "f32" : type == GGML_TYPE_F16 ? "f16" : type == GGML_TYPE_BF16 ? "bf16" : type == GGML_TYPE_Q6_K ? "q6"
+            : type == GGML_TYPE_Q5_K ? "q5k" : type == GGML_TYPE_Q4_K ? "q4k" : nullptr;
     }
     // The bytes of a weight row of K inputs, 0 where the kernels do not take it: runs of 32 inputs, of which floats may end in a half.
     std::int64_t rows_type_bytes(int type, std::int64_t K)
     {
         if (K % 16 == 0 && (type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16)) return K * (type == GGML_TYPE_F32 ? 4 : 2);
-        return type == GGML_TYPE_Q8_0 && K % 32 == 0 ? K / 32 * 34 : type == GGML_TYPE_Q6_K && K % 256 == 0 ? K / 256 * 210 : 0;
+        if (type == GGML_TYPE_Q8_0) return K % 32 == 0 ? K / 32 * 34 : 0;
+        return k_quant(type) && K % 256 == 0 ? K / 256 * (type == GGML_TYPE_Q6_K ? 210 : type == GGML_TYPE_Q5_K ? 176 : 144) : 0;
     }
 
-    // The simdgroups that share a threadgroup's K inputs, a Q6_K matrix's in whole blocks: as few as keep the GPU full (measured on an M5
-    // Pro, eng/metal-step-bench).
+    // The simdgroups that share a threadgroup's K inputs, a K-quant matrix's in whole blocks: as few as keep the GPU full, and a step's of one
+    // tile of rows enough to keep the weights' reads going (measured on an M5 Pro, eng/metal-step-bench).
     int rows_simdgroups(int type, std::int64_t K, std::int64_t N, std::int64_t T)
     {
         const std::int64_t groups = tiles(N) * tiles(T);
-        const std::int64_t s = type == GGML_TYPE_Q6_K ? groups > 256 ? (T <= kRowTile ? 2 : 1) : groups > 48 ? 2 : 4 : groups > 1536 ? 1 : groups > 640 ? 2 : groups > 48 ? 4 : 8;
-        return static_cast<int>(std::max<std::int64_t>(1, std::min(s, K / (type == GGML_TYPE_Q6_K ? 256 : 32))));
+        const std::int64_t s = !k_quant(type) ? groups > 1536 ? 1 : groups > 640 ? 2 : groups > 48 ? 4 : 8
+            : T > kRowTile ? groups > 128 ? 1 : groups > 64 ? 2 : 4 : groups > 48 && (groups <= 512 || type == GGML_TYPE_Q6_K) ? 2 : 4;
+        return static_cast<int>(std::max<std::int64_t>(1, std::min(s, K / (k_quant(type) ? 256 : 32))));
     }
 
     // Whether a float matrix's product runs where the matrix lies (tsg_rows_direct): of tiles enough to fill the GPU, for fewer share K.
@@ -336,19 +341,22 @@ namespace
         const bool half_sums = node->type == GGML_TYPE_F16, next = d.i2 > 0;   // next: the half rows of the next product
         if (w->ne[2] != 1 || w->ne[3] != 1 || (node->type != GGML_TYPE_F32 && !half_sums) || node->ne[0] != N || !ggml_is_contiguous(node) || !ggml_is_contiguous(x)
             || !tsg::metal_step_takes_rows(w->type, K, N, static_cast<std::int64_t>(w->nb[1]), T) || x->ne[0] != K || x->ne[1] != tsg::metal_step_half_rows(K, T)
-            || (next && (!half_sums || node->ne[1] != tsg::metal_step_half_rows(N, T))) || (d.i1 != 0 && N % 4 != 0))
+            || (next && (!half_sums || node->ne[1] != tsg::metal_step_half_rows(N, T))) || (d.i1 != 0 && N % 4 != 0)
+            || ((d.i1 & tsg::METAL_STEP_ROWS_SQUARED) != 0 && (!next || !(d.f0 > 0.0f && d.f0 < 0x1p50f))))
             throw std::runtime_error("a dense product of another shape");
         const std::pair<const ggml_tensor*, std::int64_t> added[] = { { bias, N }, { residual, N * T } };
         for (const auto& [t, n] : added)
             if (t != nullptr && (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || ggml_nelements(t) != n)) throw std::runtime_error("a dense product with a sum of another shape");
-        const RowsArgs a{ static_cast<std::uint32_t>(K), static_cast<std::uint32_t>(N), static_cast<std::uint32_t>(T), static_cast<std::uint32_t>(w->nb[1]), static_cast<std::uint32_t>(N) };
+        const RowsArgs a{ static_cast<std::uint32_t>(K), static_cast<std::uint32_t>(N), static_cast<std::uint32_t>(T), static_cast<std::uint32_t>(w->nb[1]), static_cast<std::uint32_t>(N), d.f0,
+                          (d.i1 & tsg::METAL_STEP_ROWS_SQUARED) != 0 ? std::ldexp(1.0f, 14 - std::ilogb(d.f0 * d.f0)) : 1.0f };   // squares below 2^15
         const bool direct = s.direct && rows_direct(w->type, N, T);
         const int groups = direct ? 2 : rows_simdgroups(w->type, K, N, T), then = d.i1 | (next ? 8 : 0);
         const ggml_metal_buffer_id h = bytes_of(x, kWho), weights = bytes_of(w, kWho), y = bytes_of(node, kWho), b = bias != nullptr ? bytes_of(bias, kWho) : h, r = residual != nullptr ? bytes_of(residual, kWho) : h;
         id<MTLComputeCommandEncoder> enc = node_encoder().next(dev, { range_of(h, ggml_nbytes(x)), range_of(weights, static_cast<std::size_t>(N) * w->nb[1]), range_of(b, bias != nullptr ? floats(N) : 1),
             range_of(r, residual != nullptr ? floats(N * T) : 1) }, { range_of(y, ggml_nbytes(node)) });
         const std::string kernel = std::string(direct ? "tsg_rows_direct_" : "tsg_rows_dense_") + rows_type(w->type) + (half_sums ? "_halves" : "");
-        [enc setComputePipelineState:direct ? pipeline(s, kernel, 1, false, 2, false, then) : pipeline(s, kernel, groups, N % kRowTile != 0, 0, K % 32 != 0, then)];
+        [enc setComputePipelineState:direct ? pipeline(s, kernel, 1, false, 2, false, then)
+                                            : pipeline(s, kernel, groups, N % kRowTile != 0, 0, K % 32 != 0, then, k_quant(w->type) && T <= kRowTile / 2)];
         [enc setBytes:&a length:sizeof(a) atIndex:0];
         bind(enc, h, 1);
         bind(enc, weights, 2);
@@ -363,7 +371,7 @@ namespace
             return;
         }
         [enc setThreadgroupMemoryLength:static_cast<NSUInteger>(groups) * 4096 atIndex:0];
-        if (w->type == GGML_TYPE_Q6_K) [enc setThreadgroupMemoryLength:static_cast<NSUInteger>(groups) * 2048 atIndex:1];
+        if (k_quant(w->type)) [enc setThreadgroupMemoryLength:static_cast<NSUInteger>(groups) * 2048 atIndex:1];
         [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(tiles(T)), static_cast<NSUInteger>(tiles(N)), 1) threadsPerThreadgroup:MTLSizeMake(static_cast<NSUInteger>(32 * groups), 1, 1)];
     }
 
@@ -1031,9 +1039,9 @@ bool metal_step_takes_dense(int type, std::int64_t K, std::int64_t N, std::int64
 
 bool metal_step_takes_rows(int type, std::int64_t K, std::int64_t N, std::int64_t row_bytes, std::int64_t rows)
 {
-    // A Q6_K matrix from where ggml-metal's products become its prompt's, which round the rows further and read the matrix's blocks slower.
+    // A K-quant matrix from where ggml-metal's products become its prompt's, which round the rows further and read the matrix's blocks slower.
     const std::int64_t bytes = rows_type_bytes(type, K);
-    return rows > (type == GGML_TYPE_Q6_K ? kQ6Rows : kDenseRows) && bytes > 0 && row_bytes == bytes && K >= 128 && N >= 1 && rows * std::max(K, N) < (std::int64_t(1) << 31);
+    return rows > (k_quant(type) ? kBlockRows : kDenseRows) && bytes > 0 && row_bytes == bytes && K >= 128 && N >= 1 && rows * std::max(K, N) < (std::int64_t(1) << 31);
 }
 
 std::int64_t metal_step_half_rows(std::int64_t K, std::int64_t rows)

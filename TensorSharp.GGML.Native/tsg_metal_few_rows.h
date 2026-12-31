@@ -1,7 +1,7 @@
 // Copyright (c) Zhongkai Fu. All rights reserved.
 // Licensed under the BSD-3-Clause license in the repository root.
 //
-// Block-quantized weights of a decode or verify step on ggml_metal, read once for every eight rows of a step (tsm/kernels/tsg_few_rows.metal tells how),
+// Block-quantized weights of a decode or verify step on ggml_metal, read once for up to eight rows (tsm/kernels/tsg_few_rows.metal tells how),
 // as three nodes of TensorSharp's own:
 //
 //   * The routed experts of up to 64 rows, for experts of two projections with a clamped squared ReLU between them (Mistral 5's): up, activation, down
@@ -10,8 +10,8 @@
 //     every expert as a prompt's: 73 ms a step of 24 rows where this one takes 59, 111 to 97 of 48 and 128 to 121 of 64 (Mistral 5 Nano, UD-IQ2_XXS).
 //   * Their router: its product, the picks and what they weigh, so that a layer's kernels all go through one encoder (tsg_metal_encoder.h), which runs what
 //     does not wait for each other side by side.
-//   * A dense product of 2 to 48 rows and a Q4_K or Q5_K matrix, or of 2 to 8 and a Q6_K one, eight rows a pass over it. On an M5 Pro ggml-metal's matrix-matrix kernels, which round
-//     the rows to halves, take 1.1 to 1.5 times as long up to 16 rows, about twice as long up to 32 and as long at 64.
+//   * A dense product of 2 to 8 rows and a Q4_K, Q5_K or Q6_K matrix in one pass over it. On an M5 Pro ggml-metal's matrix-matrix kernels, which round the
+//     rows to halves, take 1.1 to 1.5 times as long. Of more rows, 32 share a pass in halves (tsg_metal_step.h, metal_step_takes_rows).
 #pragma once
 
 #include <cstdint>
@@ -36,7 +36,7 @@ enum tsg_metal_few_rows_kind : std::int32_t
 
 namespace tsg
 {
-constexpr std::int64_t kMetalFewExpertsRows = 64, kMetalFewDenseRows = 48, kMetalFewQ6Rows = 8;   // a step's at most
+constexpr std::int64_t kMetalFewExpertsRows = 64, kMetalFewDenseRows = 8;   // a step's at most
 constexpr std::int64_t kMetalFewQ6Columns = 8192;   // of a Q6_K matrix: ggml-metal's kernel reads a large one faster (95,744 in 624 us of 7 rows, not 739), but in an encoder of its own
 
 // The kernels run on this backend: an M5-class GPU, or another Metal 4 device with TS_METAL_TENSOR_ENABLE=1.

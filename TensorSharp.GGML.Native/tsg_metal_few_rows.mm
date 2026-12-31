@@ -233,8 +233,7 @@ namespace
         bind(enc, bx, 4);
         bind(enc, own, 5);
         [enc setThreadgroupMemoryLength:4096 atIndex:0];
-        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(N / kTileColumns), static_cast<NSUInteger>((rows + 7) / 8), 1)
-            threadsPerThreadgroup:MTLSizeMake(32 * static_cast<NSUInteger>(dense_simdgroups(w)), 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(N / kTileColumns), 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * static_cast<NSUInteger>(dense_simdgroups(w)), 1, 1)];
     }
 
     void run_routes(State& s, ggml_metal_device_t dev, const ggml_tensor* node, const tsg_dsv4_fused_desc& d)
@@ -454,7 +453,7 @@ bool metal_few_dense_takes(const ggml_tensor* w, std::int64_t rows)
 {
     // Of two rows ggml-metal has a Q4_K matrix in 68 us where the node takes 73 ([3072, 9216] on an M5 Pro), and a Q5_K one in 66 where it takes 49.
     if ((w->type != GGML_TYPE_Q4_K && w->type != GGML_TYPE_Q5_K && w->type != GGML_TYPE_Q6_K) || rows < (w->type == GGML_TYPE_Q4_K ? 3 : 2)
-        || rows > (w->type == GGML_TYPE_Q6_K ? kMetalFewQ6Rows : kMetalFewDenseRows) || (w->type == GGML_TYPE_Q6_K && w->ne[1] > kMetalFewQ6Columns) || w->ne[0] % kBlock != 0
+        || rows > kMetalFewDenseRows || (w->type == GGML_TYPE_Q6_K && w->ne[1] > kMetalFewQ6Columns) || w->ne[0] % kBlock != 0
         || w->ne[1] % kTileColumns != 0
         || w->ne[2] != 1 || w->ne[3] != 1 || w->nb[0] != ggml_type_size(w->type) || w->nb[1] != ggml_row_size(w->type, w->ne[0]) || w->view_offs % 4 != 0)
         return false;

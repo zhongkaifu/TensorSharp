@@ -613,7 +613,7 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
 
     /// <summary>The sums that only an RMS norm and a gain read, before a dense product of a few rows (Mistral 5's, whose experts read and write a narrower
     /// stream), come normed out of the experts' last pass; somebody else who reads the sums has them from a node of their own. Rows of no weight and of tiny
-    /// sums keep the norm's epsilon.</summary>
+    /// sums keep the norm's epsilon. (The product of more than eight rows is not a few-row kernel's: it rounds the normed rows to halves.)</summary>
     [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.PromptExperts)]
     [InlineData(768, 1e-5f)]
     [InlineData(1536, 1e-3f)]      // (wider than a threadgroup has values)
@@ -625,6 +625,7 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
         float[] gain = Rows(32, h, 1);
         foreach (int rows in new[] { 2, 3, 8, 20 })
         {
+            int few = rows <= 8 ? 1 : 0;   // of the matrix's products, on the few-row kernels
             (int[] ids, float[] weights) = Routes(rows, rows, routes, (t, r, rng) => (t + r * 4 + rng.Next(3)) % experts);
             weights.AsSpan(routes, routes).Clear();
             for (int r = 0; r < routes && rows > 2; r++) weights[2 * routes + r] *= 1e-6f;
@@ -636,9 +637,9 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
             });
             long before = GgmlMetalPromptExperts.Layers, products = GgmlMetalStepKernels.KQuantProducts, undeclared = GgmlMetalStepKernels.Encoder.Undeclared;
             float[][] both = Steps(read: true);
-            Assert.Equal((before + 2, products + 1), (GgmlMetalPromptExperts.Layers, GgmlMetalStepKernels.KQuantProducts));
+            Assert.Equal((before + 2, products + few), (GgmlMetalPromptExperts.Layers, GgmlMetalStepKernels.KQuantProducts));
             float[] alone = Steps(read: false)[0];
-            Assert.Equal((before + 3, products + 2), (GgmlMetalPromptExperts.Layers, GgmlMetalStepKernels.KQuantProducts));
+            Assert.Equal((before + 3, products + 2 * few), (GgmlMetalPromptExperts.Layers, GgmlMetalStepKernels.KQuantProducts));
             Assert.Equal(undeclared, GgmlMetalStepKernels.Encoder.Undeclared);
             Assert.True(Same(alone, both[0]));
             double worst = 0;
@@ -655,7 +656,7 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
                 else worst = Math.Max(worst, Math.Sqrt(off / all));
             }
             output.WriteLine($"{h} values, {rows} rows: within {worst:E2}");
-            Assert.InRange(worst, 0, 2e-6);
+            Assert.InRange(worst, 0, few == 1 ? 2e-6 : 5e-4);
         }
     }
 
