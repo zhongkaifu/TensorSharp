@@ -262,6 +262,27 @@ namespace InferenceWeb.Tests
             Assert.InRange(LongestSilence(model), 0, s_policy.SilenceSeconds);
         }
 
+        /// <summary>Nor does its model hear of what the listener was told: it took "I need a little longer" for the end of the reply. Where it says nothing new all the same,
+        /// it is made to conclude: a question does not stay without its answer.</summary>
+        [Theory]
+        [InlineData("en", "Let me work that out.\n\n", "", " Let me work that out.", " Friday.",
+            "Let me work that out.\n\n I'm still thinking. Bear with me. I need a little longer. So the answer is Friday.")]
+        [InlineData("en", "Let me work that out.", "\n\nSo the answer is Friday.", null, null,
+            "Let me work that out. I'm still thinking. Bear with me. I need a little longer.\n\nSo the answer is Friday.")]
+        [InlineData("en", "Let me work that out.\n\n", "It is a Friday.", null, null,
+            "Let me work that out.\n\n I'm still thinking. Bear with me. I need a little longer. It is a Friday.")]
+        [InlineData("zh", "让我算一下。", "", "让我算一下。", "星期五。", "让我算一下。我还在想。请再等一下。还需要一点时间。所以答案是星期五。")]
+        public void AQuestionDoesNotStayWithoutItsAnswer(string language, string says, string first, string goesOn, string concludes, string said)
+        {
+            var model = new Model { Thought = Enumerable.Range(1, 300).Select(i => (i * 0.07, " so")).ToArray(), WholeAfter = 21, Else = language == "zh" ? "是17，" : " it is 17," };
+            foreach (string rest in new[] { first, goesOn, concludes }) if (rest != null) model.Rests.Enqueue(rest);
+            ThoughtfulReply reply = Reply(model, out ReplyVoice voice, says, likely: language, isSpeaking: true);
+            Assert.Equal(said, says + Speak(model, reply, voice));
+            Assert.Equal(said, reply.Said);
+            Assert.All(model.Asked, asked => Assert.DoesNotContain(language == "zh" ? "还" : "longer", asked.Said));
+            Assert.Empty(model.Rests);
+        }
+
         /// <summary>What a reply has told its listener while it waited, its model writes again of its own accord. That is no answer: the reply is not over before it has given
         /// one.</summary>
         [Fact]

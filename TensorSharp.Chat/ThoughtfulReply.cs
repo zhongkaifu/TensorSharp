@@ -286,8 +286,8 @@ namespace TensorSharp.Server
         private readonly bool _isSpeaking, _wantsTime, _mayCall;
         private SpokenThinking _thinking;
         private double _writing;
-        private bool _passageIsOpen, _hasAsked, _wouldCall, _answeredAgain;
-        private string _asked;
+        private bool _passageIsOpen, _hasAsked, _wouldCall, _answeredAgain, _isApart;
+        private string _asked, _written;
         private int _passageFrom, _openings, _stills;
         private IReadOnlyList<string> _stillThinking = [];
 
@@ -314,7 +314,7 @@ namespace TensorSharp.Server
             _wantsTime = wantsTime;
             _mayCall = mayCall;
             _clock = clock ?? new ReplyClock();
-            Said = said ?? "";
+            Said = _written = said ?? "";
             _passageFrom = Said.Length;
             // (Whoever said that may not have ended it: then its last word waits for the next one, and who waits for its end waits for good.)
             _passageIsOpen = isSpeaking;
@@ -409,9 +409,9 @@ namespace TensorSharp.Server
                 }
                 else if (spoken)
                 {
-                    (clause, ended) = await ClauseAsync(thought, Said, _policy.ClauseEnd, _policy.ClauseTokens, cancellationToken).ConfigureAwait(false);
+                    (clause, ended) = await ClauseAsync(thought, _written, _policy.ClauseEnd, _policy.ClauseTokens, cancellationToken).ConfigureAwait(false);
                     // One that says a whole clause again knows nothing new before its thought does: a listener would hear it again and again. Nor does one that says of its own
-                    // accord that it is still thinking, as it has read that it did.
+                    // accord that it is still thinking.
                     if (again = !concluded && (_policy.ClauseEnd(clause + " ") > 0 && WasSaid(clause) || _stillThinking.Any(words => Plain(words) == Plain(clause))))
                     {
                         Unsaid++;
@@ -472,8 +472,7 @@ namespace TensorSharp.Server
                         Fillers++;
                         Clauses++;
                         spoken = boughtTime = true;
-                        Say(notice);
-                        yield return notice;
+                        yield return Say(notice);
                         // (Heard at once: a talker that knows of nothing more to say waits for nothing.)
                         EndPassage();
                         continue;
@@ -494,8 +493,7 @@ namespace TensorSharp.Server
                     if (said == 0) Clauses++;
                     spoken = true;
                     boughtTime = isFiller && _policy.Promises(clause);
-                    Say(clause);
-                    yield return clause;
+                    yield return Say(clause);
                 }
                 EndPassageAfterSentence();
                 if (_thinking == null)
@@ -524,11 +522,19 @@ namespace TensorSharp.Server
             WasCut = true;
         }
 
-        /// <summary>What a reply says that owes an answer (<see cref="OwesAnswer"/>): the model may not end it right away.</summary>
-        public IAsyncEnumerable<string> GoOnAsync(CancellationToken cancellationToken)
+        /// <summary>What a reply says that owes an answer (<see cref="OwesAnswer"/>): the model may not end it right away, and where it only says again what it has said it is
+        /// made to conclude.</summary>
+        public async IAsyncEnumerable<string> GoOnAsync([EnumeratorCancellation] CancellationToken cancellationToken)
         {
             OwesAnswer = false;
-            return WriteOnAsync(_thinking.Now, mustGoOn: true, cancellationToken);
+            int before = Said.Length;
+            await foreach (string words in WriteOnAsync(_thinking.Now, mustGoOn: true, cancellationToken).ConfigureAwait(false)) yield return words;
+            if (Said.Length > before || WasCut || _answeredAgain) yield break;
+            string language = await LanguageOfAsync(Said, cancellationToken).ConfigureAwait(false);
+            if ((language == null ? null : _policy.ConcludesIn?.Invoke(language)) is not { } conclusion && (conclusion = _policy.Concludes) == null) yield break;
+            _isApart = true;
+            yield return Say(conclusion);
+            await foreach (string words in WriteOnAsync(_thinking.Now, mustGoOn: true, cancellationToken).ConfigureAwait(false)) yield return words;
         }
 
         private void Think() => _thinking ??= _writer.Think();
@@ -540,10 +546,19 @@ namespace TensorSharp.Server
             return _asked;
         }
 
-        private void Say(string words)
+        /// <summary>The reply says these words. What a listener was told while it waited, its model does not hear of: having read "I need a little longer" it ends there, or says
+        /// so again.</summary>
+        /// <returns>The words, apart from those before them.</returns>
+        private string Say(string words, bool isTold = false)
         {
+            if (!isTold) _written += words;
+            // (Chinese has no space there.)
+            if (_isApart && words.Length > 0 && Said.Length > 0 && char.IsAscii(words[0]) && char.IsAscii(Said[^1]) && !char.IsWhiteSpace(words[0]) && !char.IsWhiteSpace(Said[^1]))
+                words = " " + words;
+            _isApart = isTold;
             Said += words;
             _passageIsOpen = true;
+            return words;
         }
 
         private void EndPassage()
@@ -575,7 +590,7 @@ namespace TensorSharp.Server
         private async IAsyncEnumerable<string> SayAsItComesAsync(ClauseAsItComes clause, SpokenThought thought, [EnumeratorCancellation] CancellationToken cancellationToken)
         {
             double began = _clock.Seconds;
-            await foreach (WrittenWords written in _writer.WriteAsync(thought, Said, mustGoOn: false, Most(clause.MostTokens), cancellationToken).ConfigureAwait(false))
+            await foreach (WrittenWords written in _writer.WriteAsync(thought, _written, mustGoOn: false, Most(clause.MostTokens), cancellationToken).ConfigureAwait(false))
             {
                 bool whole = Add(written, clause.End, ref clause.Text, ref clause.Ended);
                 if (!clause.MaySayAll && _policy.Conclusion(clause.Text) >= 0) break;
@@ -584,8 +599,7 @@ namespace TensorSharp.Server
                 {
                     string words = clause.Text[clause.Said..sayable];
                     clause.Said = sayable;
-                    Say(words);
-                    yield return words;
+                    yield return Say(words);
                 }
                 if (whole) break;
             }
@@ -600,8 +614,7 @@ namespace TensorSharp.Server
             Clauses++;
             IReadOnlyList<string> openings = _policy.Fillers(language);
             string opening = openings == null ? _policy.CallNotice(language) : openings[_openings++].TrimStart();
-            Say(opening);
-            yield return opening;
+            yield return Say(opening);
             if (openings == null) yield break;
             var rest = new ClauseAsItComes(_policy.FillerEnd, _policy.FillerTokens, maySayAll: false);
             await foreach (string words in SayAsItComesAsync(rest, SpokenThought.None, cancellationToken).ConfigureAwait(false)) yield return words;
@@ -649,7 +662,7 @@ namespace TensorSharp.Server
             while (_openings < openings.Count)
             {
                 string opening = openings[_openings++];
-                string words = (await ClauseAsync(thought, Said + opening, _policy.FillerEnd, _policy.FillerTokens, cancellationToken).ConfigureAwait(false)).Text;
+                string words = (await ClauseAsync(thought, _written + opening, _policy.FillerEnd, _policy.FillerTokens, cancellationToken).ConfigureAwait(false)).Text;
                 if (!string.IsNullOrWhiteSpace(words) && !WasSaid(words))
                 {
                     Fillers++;
@@ -716,7 +729,7 @@ namespace TensorSharp.Server
                 if (_isNew || IsOver || string.IsNullOrWhiteSpace(_waiting)) return "";
                 bool repeats = _sentences.Contains(Plain(_waiting));
                 HasOnlyRepeated |= repeats;
-                if (repeats || IsInAnotherLanguage()) return "";
+                if (repeats || (IsOver = IsInAnotherLanguage())) return "";
                 HasOnlyRepeated = false;
                 return _waiting;
             }
@@ -743,7 +756,7 @@ namespace TensorSharp.Server
         {
             bool ended = false, concluded = _policy.Conclusion(Said) >= 0;
             NotAgain again = mustGoOn || concluded ? new NotAgain(Said, mustGoOn && concluded ? _languageOf : null) : null;
-            await foreach (WrittenWords written in _writer.WriteAsync(thought, Said, mustGoOn, Most(_policy.MostCharacters), cancellationToken).ConfigureAwait(false))
+            await foreach (WrittenWords written in _writer.WriteAsync(thought, _written, mustGoOn, Most(_policy.MostCharacters), cancellationToken).ConfigureAwait(false))
             {
                 Tokens += written.Tokens;
                 ended |= written.Ended;
@@ -759,16 +772,11 @@ namespace TensorSharp.Server
                 char next = words[0];
                 if (char.IsWhiteSpace(next) || char.IsLetterOrDigit(next) && !char.IsAscii(next)) EndPassageAfterSentence();
                 if (Said.Length > _policy.MostCharacters + (_passageIsOpen ? RestOfSentence : 0)) break;
-                Say(words);
-                yield return words;
+                yield return Say(words);
             }
             WasCut = !ended;
-            if (again?.End() is { Length: > 0 } last)
-            {
-                Say(last);
-                yield return last;
-            }
-            _answeredAgain = concluded && again.HasOnlyRepeated;
+            if (again?.End() is { Length: > 0 } last) yield return Say(last);
+            _answeredAgain = concluded && (again.HasOnlyRepeated || again.IsOver);
         }
 
         // ================================================================ waiting
@@ -817,9 +825,7 @@ namespace TensorSharp.Server
                 double silence = _policy.SilenceSeconds * (_stills < told.Count ? 1 : 2) - silent;
                 await HoldAsync(Math.Min(Math.Max(0, silence) + _voice.SecondsToHear, Left()), cancellationToken, orElse: IsOver).ConfigureAwait(false);
                 if (IsOver()) yield break;
-                string words = told[_stills++ % told.Count];
-                Say(words);
-                yield return words;
+                yield return Say(told[_stills++ % told.Count], isTold: true);
                 silent = 0;
             }
         }
