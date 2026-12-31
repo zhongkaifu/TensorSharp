@@ -79,6 +79,7 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --config config/sophon-realtime-v
 36.1 GiB 与 42.0 GiB。前缀缓存保留的内容在需要内存时会让出来。只有 23.0 GiB 可用时（相当于一块 24 GB 的显卡），Q4_K_M 加载后会占满它：
 单个对话回答得一样快；四个对话同时进行时，逻辑题回答的第一声从 1.1 秒变为 1.5 秒（中位数）。在 Mac 上，
 Q4_K_M 的配置在四个对话同时进行时最多用了 25.4 GiB。测试用的是 48 GB 的 Mac，更小的没有测试。
+`--kv-cache-dtype q4_0` 或 `q8_0` 可以缩小 thinker 的缓存；要求 q4_0 时 talker 仍用 f16，因为用 q4_0 时它会把字拖得很长。
 
 ## 一次实时对话
 

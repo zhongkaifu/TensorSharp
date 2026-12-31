@@ -86,12 +86,13 @@ speech lacks. Without the picture encoder it refuses pictures; the rest works.
 conclusions. Q8_0 is closer to the original weights: in 66 spoken conversations
 its likeliest next word was that of the BF16 weights in 98.9% of 10,685 places, Q4_K_M's in 95.7%.
 
-**Memory.** Everything runs on one device. On an A40 the Q4_K_M preset takes 23.8 GiB of GPU memory once it is loaded and
-at most 30.0 GiB with four conversations at once; the Q8_0 preset takes 36.1 GiB and 42.0 GiB. What the prefix cache keeps
-is given up when the memory is needed. With 23.0 GiB free, what a card with 24 GB has, Q4_K_M fills them once it is loaded:
-one conversation is answered as fast, and of four at once each hears the answer to a puzzle begin after 1.5 s instead of 1.1 s
-(median). On a Mac the Q4_K_M preset used up to 25.4 GiB, with four conversations at once. It was tested on 48 GB; smaller
-Macs were not.
+**Memory.** Everything runs on one device. On an A40 the Q4_K_M preset takes 23.8 GiB of GPU memory once it is loaded
+and at most 30.0 GiB with four conversations at once; the Q8_0 preset takes 36.1 GiB and 42.0 GiB. What the prefix cache
+keeps is given up when the memory is needed. With 23.0 GiB free, what a card with 24 GB has, Q4_K_M fills them once it
+is loaded: one conversation is answered as fast, and of four at once each hears the answer to a puzzle begin after 1.5 s
+instead of 1.1 s (median). On a Mac the Q4_K_M preset used up to 25.4 GiB, with four conversations at once. It was
+tested on 48 GB; smaller Macs were not. `--kv-cache-dtype q4_0` or `q8_0` makes the thinker's cache smaller; the talker
+keeps f16 where q4_0 is asked for, over which it draws its words out.
 
 ## A live conversation
 

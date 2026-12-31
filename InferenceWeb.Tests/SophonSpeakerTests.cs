@@ -446,6 +446,19 @@ public sealed class SophonSpeakerTests : IClassFixture<SophonSyntheticCompanion>
         Assert.Equal(alone[1], (await Listen(Say(model, 1))).Codes);
     }
 
+    /// <summary>A cache of four bits is the thinker's alone: over one, the voice draws its words out.</summary>
+    [Theory]
+    [InlineData(KvCacheDtype.Q4_0, KvCacheDtype.F16)]
+    [InlineData(KvCacheDtype.Q8_0, KvCacheDtype.Q8_0)]
+    [InlineData(KvCacheDtype.F16, KvCacheDtype.F16)]
+    public void TheVoiceKeepsNoCacheOfFourBits(KvCacheDtype asked, KvCacheDtype kept)
+    {
+        SophonCompanion companion = SophonCompanion.Locate(_files.Ear);
+        using IDisposable flow = KvCacheDtypeConfig.ForCurrentFlowInTests(asked);
+        using var talker = new SophonTalkerModel(companion.TalkerPath, companion.OpenTalker(), BackendType.Cpu, asQ8: false);
+        Assert.Equal(kept, talker.KvCacheDtype);
+    }
+
     /// <summary>The device has memory for two contexts' prompts at a time: the other replies wait for theirs, and all are spoken.
     /// One that finds none although no other reply holds any ends with that.</summary>
     [Fact]
