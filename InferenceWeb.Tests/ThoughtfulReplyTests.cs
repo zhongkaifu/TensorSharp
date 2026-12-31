@@ -128,6 +128,18 @@ namespace InferenceWeb.Tests
                 _ => { model.LanguageAsked++; return Task.FromResult(likely); }, mostTokens, model.Clock, isSpeaking, wantsTime, mayCall);
         }
 
+        /// <summary>For how long the listener of a reply that was spoken so heard nothing between two of its words.</summary>
+        private static double LongestSilence(Model model)
+        {
+            double longest = 0, heard = double.PositiveInfinity;
+            foreach ((double at, string what) in model.Voiced.Where(voiced => voiced.What != "|"))
+            {
+                longest = Math.Max(longest, at - heard);
+                heard = Math.Max(at, heard < double.PositiveInfinity ? heard : 0) + s_policy.SecondsOf(what);
+            }
+            return longest;
+        }
+
         /// <summary>The reply, spoken at once: a listener hears each word as long as it takes to say.</summary>
         private static string Speak(Model model, ThoughtfulReply reply, ReplyVoice voice)
         {
@@ -190,7 +202,7 @@ namespace InferenceWeb.Tests
         }
 
         /// <summary>A reply that has said no more than that it thinks is not over before it has answered, however long the thought is and however often the
-        /// model has nothing to say yet. Its listener hears from it again, but never the same.</summary>
+        /// model has nothing to say yet. Its listener hears from it again and again.</summary>
         [Theory]
         [InlineData(true)]
         [InlineData(false)]
@@ -205,7 +217,9 @@ namespace InferenceWeb.Tests
                 voice.Say(first);
                 voice.Add(3);
             }
-            Assert.Equal((hasSaidSo ? "" : "Let me") + " I'm still thinking. Bear with me. I need a little longer. No, you end up elsewhere.", Speak(model, reply, voice));
+            Assert.Equal((hasSaidSo ? "" : "Let me") + " I'm still thinking. Bear with me. I need a little longer. I'm still thinking. Bear with me. No, you end up elsewhere.",
+                Speak(model, reply, voice));
+            Assert.InRange(LongestSilence(model), 9, 2 * s_policy.SilenceSeconds + 1);
             Assert.InRange(model.Asked.Count(asked => asked.Kind == "clause"), 3, 6);
             Assert.False(reply.WasCut);
 
@@ -238,8 +252,10 @@ namespace InferenceWeb.Tests
             var reply = new ThoughtfulReply(s_policy, model, voice, said, null, text => text.Any(c => c > 0x2E80) ? "zh" : "en", _ => Task.FromResult("en"), 1000, model.Clock, isSpeaking: true);
             voice.Say(said);
             voice.Add(first);
-            Assert.Equal(waits + " 4.", Speak(model, reply, voice));
+            Assert.StartsWith(waits, Speak(model, reply, voice));
+            Assert.EndsWith(" 4.", model.Voiced[^1].What);
             Assert.True(isOver);
+            Assert.InRange(LongestSilence(model), 9, 2 * s_policy.SilenceSeconds + 1);
             // After the silence that a listener is let wait, not after the thought.
             Assert.InRange(model.Voiced[0].At, s_policy.SilenceSeconds, s_policy.SilenceSeconds + inAll + 2);
         }
@@ -502,7 +518,7 @@ namespace InferenceWeb.Tests
         /// <summary>What is concluded from half a thought is a guess: it is said only where the thought is stuck or has no end, and whoever hears nothing
         /// for long is told that the reply goes on.</summary>
         [Theory]
-        [InlineData(0, 30, " I'm still thinking. Bear with me. I need a little longer.")]
+        [InlineData(0, 30, " I'm still thinking. Bear with me. I need a little longer. I'm still thinking.")]
         [InlineData(0.04, 16, " I'm still thinking. Bear with me.")]
         [InlineData(0.01, 4, "")]
         public void AConclusionThatNoThoughtComesForIsSaidInTheEnd(double pace, double held, string told)
@@ -843,7 +859,12 @@ namespace InferenceWeb.Tests
             Assert.Equal(3, voice.SecondsToHear, 6);
             released.SetResult();
             clock.Pass(1);
-            Assert.Equal(2, voice.SecondsToHear, 6);
+            Assert.Equal((2.0, 0.0), (Math.Round(voice.SecondsToHear, 6), voice.SilentSeconds));
+            clock.Pass(6);
+            Assert.Equal((0.0, 4.0), (voice.SecondsToHear, Math.Round(voice.SilentSeconds, 6)));
+            // What is to be said is no silence any more.
+            voice.Say("some words");
+            Assert.Equal((5.0, 0.0), (voice.SecondsToHear, voice.SilentSeconds));
         }
 
         // ================================================================ the thought

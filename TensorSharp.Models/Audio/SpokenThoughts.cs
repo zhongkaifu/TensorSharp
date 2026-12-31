@@ -111,7 +111,8 @@ namespace TensorSharp.Models.Audio
         /// <summary>Whether such words, with what the model made of them, say that more is to come. After an invitation to the user the reply may be over.</summary>
         public Func<string, bool> Promises { get; init; }
 
-        /// <summary>What a listener who has heard nothing for <see cref="SilenceSeconds"/> is told while a conclusion waits, each once, in a language.</summary>
+        /// <summary>What a listener who has heard nothing for <see cref="SilenceSeconds"/> is told while a conclusion waits, one after the other, in a language.
+        /// Once all of it has been told it begins again, after twice as long a silence each time.</summary>
         public Func<string, IReadOnlyList<string>> StillThinking { get; init; }
 
         /// <summary>What is said before a function is called.</summary>

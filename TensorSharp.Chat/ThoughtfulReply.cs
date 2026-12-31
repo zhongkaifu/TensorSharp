@@ -125,6 +125,9 @@ namespace TensorSharp.Server
         /// where all of it has been made, else about.</summary>
         double SecondsToHear { get; }
 
+        /// <summary>For how long the listener has heard nothing, and has nothing to hear.</summary>
+        double SilentSeconds { get; }
+
         /// <summary>Nothing follows for a while: what has been said is spoken to its end.</summary>
         void EndPassage();
     }
@@ -216,6 +219,15 @@ namespace TensorSharp.Server
                     if (waits && !_open) _toMake = 0;
                     return Ready + Math.Max(0, _toMake);
                 }
+            }
+        }
+
+        public double SilentSeconds
+        {
+            get
+            {
+                if (SecondsToHear > 0) return 0;
+                lock (_gate) return Math.Max(0, _clock.Seconds - _heardAt);
             }
         }
 
@@ -768,15 +780,18 @@ namespace TensorSharp.Server
             double Left() => _policy.HoldSeconds - (_clock.Seconds - began);
             bool IsOver() => _thinking.IsWhole || _thinking.Count - from >= _policy.HoldTokens || Left() <= 0;
             IReadOnlyList<string> told = _policy.StillThinking(await LanguageOfAsync(Said, cancellationToken).ConfigureAwait(false));
-            while (_stills < told.Count)
+            // (A wait before this one may have ended in silence.)
+            double silent = _voice.SilentSeconds;
+            while (true)
             {
-                await HoldAsync(Math.Min(_policy.SilenceSeconds + _voice.SecondsToHear, Left()), cancellationToken, orElse: IsOver).ConfigureAwait(false);
+                double silence = _policy.SilenceSeconds * (_stills < told.Count ? 1 : 2) - silent;
+                await HoldAsync(Math.Min(Math.Max(0, silence) + _voice.SecondsToHear, Left()), cancellationToken, orElse: IsOver).ConfigureAwait(false);
                 if (IsOver()) yield break;
-                string words = told[_stills++];
+                string words = told[_stills++ % told.Count];
                 Say(words);
                 yield return words;
+                silent = 0;
             }
-            await HoldAsync(Left(), cancellationToken, orElse: IsOver).ConfigureAwait(false);
         }
 
         /// <summary>Wait for the thought although the listener may hear nothing.</summary>

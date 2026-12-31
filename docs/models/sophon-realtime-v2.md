@@ -105,8 +105,8 @@ rules are those of the project's own server unless this section says otherwise.
   written. Each later clause is written when the listener is about to run out of speech, from as much of the thought as
   there is, and once the thought is whole the rest follows in one go. An answer, a verdict or a number is not said
   before the thought is over: the reply first says a few words such as "Let me …" that buy time and then waits, telling
-  a listener who has heard nothing for 5 s that it is still thinking. It concludes from an unfinished thought only when
-  that has gone on for 400 more tokens or 30 s. The project's server waits for 3 s, which
+  a listener who has heard nothing for 5 s that it is still thinking, and after three times every 10 s. It concludes from
+  an unfinished thought only when that has gone on for 400 more tokens or 30 s. The project's server waits for 3 s, which
   [was too short here](#questions-with-one-right-answer).
 - **The end of a turn.** When the user falls silent, the model is asked within the conversation whether they have
   finished. It is asked 0.2 s into the pause and again at 0.6, 0.9, 1.2, 1.5 and 2.0 s, and each time a lower probability
