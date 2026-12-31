@@ -198,6 +198,13 @@ workflow needs are still yours to provide. The Skills sheet also accepts ZIP fil
 ZIP/list URLs. [Discovery details and validation limits](agent_skills.md#discover-and-install-community-skills)
 include the sampled model-output failures; installation alone is not a task pass.
 
+**Let it use your Mac.** Open **☰ → MCP servers** and switch on **Computer**. The model can then use
+the programs on your Mac: read their windows, click, type and take screenshots. macOS asks for a
+permission first, and the row says where to give it. The model works with your rights and shares the
+pointer and the keyboard with you, so stay near while it works. Read
+[Using the computer](computer_use.md) before you turn it on. It is off by default and not available
+on Windows; the packages up to v2026.12.09 do not have it.
+
 **Make or edit an image.** On a machine with the required memory, download and
 **Use Qwen-Image 2.1**. Describe the picture in the composer, or attach a photo and
 describe the change. Select a region with the image editor when you want a masked
@@ -350,6 +357,7 @@ listed above and any custom model folder only after saving what you need.
 | Download stops or verification fails | Check connectivity, writable folder and free space; use **Resume/Retry**. If it keeps failing, delete that model from Models and download again. |
 | An attached picture cannot be read | Check image input support, add the vision file and choose **Use** again. Wait for all uploads before sending. |
 | Commands or document skills do not run | Check **Run code**, Windows **Run without a sandbox**, required Python/Node/packages and the **Now:** line; restart after installing tools. |
+| The model says that macOS does not let TensorAgent use other programs | Open **☰ → MCP servers**: the **Computer** row says what to allow in System Settings and where. It works as soon as that is done; for screenshots, macOS may want TensorAgent opened again. |
 | A research or package task cannot reach the internet | Check **Allow network access** and any system/organization restrictions. Model download access is separate. |
 | Replies are slow or run out of memory | Close other large apps, select a smaller model, try a new chat and disable Sub-agents. CPU inference and first-load warm-up can be slow. KV cache precision changes require a model reload and are not supported by every model. |
 

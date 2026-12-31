@@ -5,7 +5,8 @@ model beside the host's own (`shell`, `apply_patch`, the skill tools, `spawn_age
 other tool, the host forwards the call to the server, and the answer becomes the tool result. This is how OpenAI Codex
 reaches a browser, a desktop or a service: through an MCP server rather than a tool of its own. TensorSharp does the same,
 in the server (`TensorSharp.Server.Host`, its Web UI and every chat API), the CLI (`TensorSharp.Cli`) and the TensorAgent
-apps.
+apps. One server is part of TensorSharp itself: `computer`, with which the model uses the programs on the machine
+([Using the computer](computer_use.md)).
 
 There are three ways to name servers: `--mcp <id>` picks them from a built-in catalog of free, popular servers (or
 from your own), `--mcp-config <file>` reads any servers from a JSON file, and the Web UI, the CLI's `/mcp` and
@@ -14,14 +15,16 @@ TensorAgent's MCP sheet add, edit and delete servers of your own ([below](#your-
 ## The built-in catalog
 
 `--mcp fetch,time` (or `TS_MCP=fetch,time`) starts catalog servers by id; `TensorSharp.Cli --list-mcp` prints the
-catalog. Every entry is free to use, pinned to the version that was checked end to end with a real model (below), and
-needs nothing to sign up for: a key, where one is listed, only raises a rate limit or unlocks extra tools.
+catalog. Every entry is free to use and needs nothing to sign up for: a key, where one is listed, only raises a rate limit
+or unlocks extra tools. All but `computer`, which has [checks of its own](computer_use.md#how-it-was-checked), are pinned to
+the version that was checked end to end with a real model (below).
 
 | Id | What it does | Runs as | Maintainer |
 |---|---|---|---|
 | `filesystem` | Read, write, edit, move and search files, only inside the workspace directory | `npx @modelcontextprotocol/server-filesystem@2.4.2` | Model Context Protocol |
 | `git` | Status, diffs, log, branches and commits of the workspace's Git repository | `uvx mcp-server-git@2026.12.5` | Model Context Protocol |
 | `fetch` | Download a web page and read it as Markdown | `uvx mcp-server-fetch@2026.12.5` | Model Context Protocol |
+| `computer` | Use the programs on this computer: read their windows as text, click, type, press keys, scroll and take screenshots ([guide](computer_use.md)) | part of TensorSharp (macOS; Linux with X11) | TensorSharp |
 | `playwright` | Drive a headless Google Chrome: open pages, read them as text, click, type, fill forms | `npx @playwright/mcp@0.0.86 --headless --isolated` | Microsoft |
 | `memory` | A knowledge graph of facts the model stores and looks up across chats | `npx @modelcontextprotocol/server-memory@2.2.3` | Model Context Protocol |
 | `time` | The current time in any time zone, and conversions | `uvx mcp-server-time@2026.12.5` | Model Context Protocol |
@@ -56,7 +59,7 @@ By task: **web analysis** `chrome-devtools`, `fetch`, `playwright`, `exa`, `mark
 `akshare`, `coingecko` (with `duckdb`, `excel` and `chart` for the analysis); **content analysis** `markitdown`,
 `youtube-transcript`, `wikipedia`, `arxiv`; **reports** `excel`, `duckdb`, `chart`, `mermaid`, `word`; **slides**
 `powerpoint`; **images** `image-generation`, `image-editing`; **video and audio** `ffmpeg`; **office** `word`,
-`excel`, `powerpoint`, `markitdown`, `calculator`, `weather`, `time`.
+`excel`, `powerpoint`, `markitdown`, `calculator`, `weather`, `time`; **desktop programs** `computer`.
 
 - **Local servers** start through `npx` (Node.js, <https://nodejs.org>) or `uvx` (uv, <https://docs.astral.sh/uv/>),
   which download the pinned package on first use. The launcher is looked for on `PATH` and then where installers put
@@ -95,10 +98,11 @@ By task: **web analysis** `chrome-devtools`, `fetch`, `playwright`, `exa`, `mark
 ### Turning servers on and off
 
 - **Web UI.** The **MCP** button beside **Skills** lists the catalog, your own servers and the servers of `--mcp-config`
-  with their state, tool count and any error, with a filter box. In a browser on the same machine as the server it also
-  turns servers on and off while the server runs (`POST /api/mcp/{id}` with `{"enabled": true}`; refused from other
-  machines and other origins, like Studio's controls); what it turns on is saved and starts again with the server. Each
-  chat can leave out servers that are on, and sends the ones it wants as `mcp_servers`.
+  with their state, tool count, any error, and what a server that is on still needs (macOS's permission for `computer`),
+  with a filter box. In a browser on the same machine as the server it also turns servers on and off while the server runs
+  (`POST /api/mcp/{id}` with `{"enabled": true}`; refused from other machines and other origins, like Studio's controls);
+  what it turns on is saved and starts again with the server. Each chat can leave out servers that are on, and sends the
+  ones it wants as `mcp_servers`.
 - **An API request** on `/v1/chat/completions`, `/v1/responses`, `/v1/messages` or `/api/chat/ollama` opts in with
   `"mcp_servers": ["fetch", "time"]` and is offered the tools of only the servers it lists, and of no other server that is
   on; a listed name the host does not have adds nothing. Without the field (or with `[]`) it gets no MCP tools, as it
@@ -109,7 +113,7 @@ By task: **web analysis** `chrome-devtools`, `fetch`, `playwright`, `exa`, `mark
   is rebuilt, as `/skill` does.
 - **TensorAgent.** The **MCP** sheet lists the catalog and your own servers with a switch per server. The servers turned
   on are saved and started again when the app starts. The phone app runs only remote servers; the Mac app runs local
-  ones too.
+  ones and `computer` too.
 
 ## Your own servers
 
@@ -180,10 +184,11 @@ snippet can be pasted in as it is:
 
 | Key | Meaning |
 |---|---|
-| `command`, `args`, `env`, `cwd` | A local server: the program to start, its arguments, variables set for it, and its working directory. It speaks JSON-RPC over stdin/stdout (MCP's stdio transport); its stderr goes to the host's debug log. |
+| `command`, `args`, `env`, `cwd` | A local server: the program to start, its arguments, variables set for it, and its working directory (default: the directory the host was started in; in TensorAgent, a folder of the server's own, `${state}`). It speaks JSON-RPC over stdin/stdout (MCP's stdio transport); its stderr goes to the host's debug log. |
 | `envVars` | Names of the host's variables the server inherits. As in Codex, a local server inherits only what a program needs to run (`PATH`, `HOME`, `USER`, `LANG`, `TMPDIR`, ... on Windows `PATH`, `SYSTEMROOT`, `USERPROFILE`, `TEMP`, ...) and the certificate-bundle variables (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, ...); the host's other variables, its tokens and API keys among them, reach it only when named here or set in `env`. A .NET server started through its apphost may need `DOTNET_ROOT`. |
 | `url`, `headers` | A remote server over MCP's Streamable HTTP transport, and headers sent with every request (an `Authorization` token, for example). The host keeps the session the server assigns and starts a new one if the server forgets it. |
-| `type` | `stdio` or `http`. Optional: a `command` means stdio and a `url` means http. |
+| `builtin` | A server that is part of TensorSharp, by its name: `computer`. It starts no program, so `args`, `env` and `cwd` mean nothing to it. |
+| `type` | `stdio`, `http` or `builtin`. Optional: a `command` means stdio, a `url` http and a `builtin` a server of TensorSharp's own. |
 | `enabledTools` | When given, only these tools of the server are offered. |
 | `disabledTools` | Tools that are never offered (applied after `enabledTools`). |
 | `startupTimeoutSec` | Seconds the server has to start and list its tools. Default: 30. |
@@ -191,10 +196,10 @@ snippet can be pasted in as it is:
 | `disabled` | `true` keeps the entry in the file without connecting to it. |
 
 `${env:NAME}` anywhere in a string value is replaced by that environment variable, so a token need not be written into
-the file. A variable that is not set is a startup error, as is any other mistake in the file: an unknown `type`, both or
-neither of `command` and `url`, or a value of the wrong kind. The error names the server and the key. A key this host does
-not read (such as Cline's `autoApprove`) is reported as a warning. The flag can also be given as `TS_MCP_CONFIG`, or as
-`"mcp-config"` in a `--config` file.
+the file. A variable that is not set is a startup error, as is any other mistake in the file: an unknown `type`, none or
+two of `command`, `url` and `builtin`, or a value of the wrong kind. The error names the server and the key. A key this
+host does not read (such as Cline's `autoApprove`) is reported as a warning. The flag can also be given as
+`TS_MCP_CONFIG`, or as `"mcp-config"` in a `--config` file.
 
 ## What the model sees
 
@@ -209,7 +214,7 @@ The result the model reads is:
 - the text items of the answer, in order;
 - for an image or audio item, a note giving its type and size. When the request has a workspace (the Web UI, or
   `--code-exec`), the file is saved to `mcp/<server>-<tool>-<n>.<ext>` there and the note names that file, so `shell`
-  or a skill can use it;
+  or a skill can use it. A model that sees also gets the picture itself ([below](#pictures));
 - for an embedded resource, its text (or a note for a binary one); for a resource link, its name and URI;
 - the structured content as JSON when the answer has no text;
 - for an answer with `isError`, a failed tool call carrying the server's message, which the model can read and act on.
@@ -222,6 +227,21 @@ A parameter whose schema says more than a type (an array's `items`, an object's 
 with its whole schema, so the model sees the fields an argument takes. A call the model finished writing but that cannot
 be read (an argument's value running past its closing tag, JSON that does not parse) is not run and not dropped: the host
 answers it with what was wrong, and the model writes it again.
+
+### Pictures
+
+A model that sees gets the first picture of a result in its prompt, in the place where the model's own chat template puts
+the pictures of a tool: a `take_screenshot` of `computer`, a `browser_take_screenshot` of Playwright, a diagram. This needs a
+vision encoder (the model's `--mmproj` file, or its vision download in TensorAgent) and a template with such a place. Any
+other model gets the note alone.
+
+- A picture of more than 1.3 million pixels (1280 x 1024) is made smaller first. It then takes about 1,300 tokens in most
+  model families.
+- The prompt shows one picture for every 5,000 tokens of the context window, and 16 at most. In a longer conversation the
+  older ones become a note, several at a time, so that the KV cache serves the rounds in between. A window of less than
+  5,000 tokens shows none.
+- The copies made for the model lie in a folder of the host below your home folder, which neither other users nor the
+  sandboxed commands of a chat can open. It holds up to 256 MB and is deleted when the host ends.
 
 ## Which requests get the tools
 
@@ -243,18 +263,23 @@ filters to leave out tools with side effects you do not want (deleting files, se
 whose tool descriptions or results are written by someone else (a web page a browser server reads, an issue body a tracker
 server returns) is a prompt-injection channel, just like a web page fetched by a skill.
 
-## Browser and computer use
+The page of the server host and that of TensorAgent, which turn servers on, cannot be shown in a frame of another page.
+There, a click meant for the other page could reach them.
 
-TensorSharp has no browser or desktop tool of its own; an MCP server provides one:
+`computer` reaches further than the others: whatever a click can do on the desktop, the model can do, with your rights.
+[What it does not do](computer_use.md#what-it-does-not-do) and [what to know before you turn it
+on](computer_use.md#before-you-turn-it-on) are in its guide.
+
+## Browser and computer use
 
 - **Browser.** [Playwright MCP](https://github.com/microsoft/playwright-mcp) (`npx @playwright/mcp@latest`) gives the
   model `browser_navigate`, `browser_snapshot` (the page's accessibility tree as text, which suits a text-only model),
   `browser_click`, `browser_type`, `browser_take_screenshot` and more. Add `--headless` on a server without a display,
   and `--isolated` to keep each run's profile in memory; `--allowed-origins` limits the sites it may open. The Playwright *skill* ([playwright_agent.md](playwright_agent.md))
   remains the way to drive a browser from scripts the model writes under `--code-exec`.
-- **Desktop.** Any computer-use MCP server can be configured the same way. Its screenshots are saved to the workspace
-  and named in the result. A text-only model cannot look at them: use a server that also returns a text or
-  accessibility description of the screen.
+- **Desktop.** The catalog's `computer` server uses the programs of a Mac or of a Linux machine with X11, the browser you
+  work in among them. It gives windows as text too, so the model need not see. It has a guide of its own:
+  [Using the computer](computer_use.md). Any other computer-use MCP server can be configured as well.
 
 ## Tested servers
 
@@ -263,6 +288,9 @@ a minute, that every catalog server starts as the Web UI's switch starts it and 
 ([smoke.json](../eng/agent-harness/mcp-catalog/smoke.json): a file read, a fetched page, a workbook created, a CSV summed
 in SQL, a chart drawn, a video trimmed, a stock's history, ...). It catches a server that a moved package or a newly
 released dependency broke.
+
+[eng/agent-harness/computer/computer_e2e.py](../eng/agent-harness/computer/computer_e2e.py) checks `computer` on a desktop of
+its own, without a model ([what it covers](computer_use.md#how-it-was-checked)).
 
 [eng/agent-harness/mcp-catalog/run.sh](../eng/agent-harness/mcp-catalog/run.sh) checks the catalog as users get it: it
 starts every catalog server whose launcher is installed with `--mcp`, turns `time` on through `POST /api/mcp/time`, and
@@ -285,4 +313,5 @@ the server log's `mcp.tool-called` lines, and that a variable set for the Tensor
 - OAuth sign-in for remote servers. Put a token in `headers` instead.
 - Resources and prompts as their own features (`resources/list`, `prompts/get`), sampling, roots and elicitation. A
   server's request for any of these is answered "method not found".
-- Local servers in the TensorAgent phone app, which cannot start programs. Remote catalog servers work there.
+- Local servers in the TensorAgent phone app, which cannot start programs, and `computer`, because a phone does not let an
+  app use the others. Remote catalog servers work there.

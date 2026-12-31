@@ -576,7 +576,7 @@ Bounds:
 
 | Bound | Default | Why |
 |---|---|---|
-| Rounds per turn | 8, or 24 with `--code-exec` (`--skills-max-rounds`, 1–64) | Eight covers the realistic reading case — read a skill, read two references, page through a long one — while bounding a model that loops on a file it keeps mis-naming. Once the same counter also gates writing a file with `write_file`, running it with `shell`, reading the traceback and patching it with `apply_patch`, eight is not enough: a README → internal-comms doc → slide deck run spent three rounds reading skills, two producing the document and three on a deck it was still debugging. An operator's own number is used as given. Each round is a full generation. |
+| Rounds per turn | 8; 24 with `--code-exec`; 48 with MCP servers (`--skills-max-rounds`, 1–64) | Eight covers the realistic reading case — read a skill, read two references, page through a long one — while bounding a model that loops on a file it keeps mis-naming. Once the same counter also gates writing a file with `write_file`, running it with `shell`, reading the traceback and patching it with `apply_patch`, eight is not enough: a README → internal-comms doc → slide deck run spent three rounds reading skills, two producing the document and three on a deck it was still debugging. An operator's own number is used as given. Each round is a full generation. |
 | Skill tool calls per round | 8 | A model emitting fifty reads in one turn is malfunctioning, and answering all of them would blow the context before the next generation. |
 
 When the round budget runs out the model is told so *in the conversation*
@@ -1242,7 +1242,7 @@ front of the prompt.
 | `--skills-allow-exec` | `TS_SKILLS_ALLOW_EXEC` (anything but `0`) | Allow `skills_run`. Off by default. |
 | `--skills-sandbox <mode>` | `TS_SKILLS_SANDBOX` | `off`, `preferred`, or the default `required`. |
 | `--skills-allow-network` | `TS_SKILLS_ALLOW_NETWORK` | Let bundled `skills_run` scripts reach the network. Off by default; separate from code execution. |
-| `--skills-max-rounds <n>` | `TS_SKILLS_MAX_ROUNDS` | Skill lookups — and shell commands — per turn, 1–64. Default 8, or 24 with `--code-exec`, where one fix is a write, a run, a read of the traceback and a patch. |
+| `--skills-max-rounds <n>` | `TS_SKILLS_MAX_ROUNDS` | Skill lookups — and shell commands — per turn, 1–64. Default 8; 24 with `--code-exec`, where one fix is a write, a run, a read of the traceback and a patch; 48 for a request with MCP servers, where each click in a browser or a program is one. |
 
 The server (`TensorSharp.Server.Host`) accepts exactly the same spellings, and a config-file key
 *is* a CLI flag (`"skills-dir": ["/srv/skills"]`), so one config file drives
