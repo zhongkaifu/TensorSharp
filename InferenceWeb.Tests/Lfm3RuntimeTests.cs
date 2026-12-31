@@ -440,7 +440,7 @@ public sealed partial class Lfm3RuntimeTests : IDisposable
 
         List<float[]> Run(bool advance, out int advances)
         {
-            using var model = Create(path, backend: backend);
+            using var model = Create(path, backend: backend).WithNarrowWindows(backend);
             model.DecodeAdvanceDisabled = !advance;
             var unified = (IUnifiedBatchModel)model;
             var trace = new List<float[]>();

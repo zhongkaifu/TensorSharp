@@ -209,6 +209,33 @@ namespace TensorSharp.Models
             if (wait) _hostWarm.Wait();
         }
 
+        /// <summary>
+        /// The token table's pages in memory once the warm-up is over, where the host reads a step's rows from the file's mapping
+        /// (<see cref="ModelBase.Embedding(int[])"/>: the device shares the host's memory). The load's page-cache warm-up read them, but
+        /// nothing had used them by then, so the system gives them up first when the warm-up's steps and caches ask for memory, and every
+        /// row a request then embeds waits for the disk: Muse Glimmer 1.5 (0.74 GB of token rows) on an M5 Pro lost 0.9 ms of each
+        /// 16-row verify to it. In the background, beside the first request. Not on a phone, whose memory the weights need.
+        /// </summary>
+        private void WarmTokenRows()
+        {
+            if (_backend is not (BackendType.GgmlMetal or BackendType.GgmlCpu) || _gguf == null || _hostWarm != null || !EmbedsOnThisNode
+                || (OperatingSystem.IsIOS() && !OperatingSystem.IsMacCatalyst())
+                || !_quantWeights.TryGetValue("token_embd.weight", out QuantizedWeight table) || !table.IsFileBacked || table.Data == IntPtr.Zero)
+                return;
+            _hostWarmCancel = new System.Threading.CancellationTokenSource();
+            var cancel = _hostWarmCancel.Token;
+            GgufFile gguf = _gguf;
+            (IntPtr rows, long bytes) = (table.Data, table.RawBytes);
+            _hostWarm = System.Threading.Tasks.Task.Run(() =>
+            {
+                TokenRowsRead = gguf.WarmMappedRanges([(rows, bytes)], GgufFile.DefaultWarmThreads(), cancel);
+                MappedTableWarm.Touch(rows, bytes, cancel);
+            });
+        }
+
+        /// <summary>The bytes <see cref="WarmTokenRows"/> found in memory or read (tests).</summary>
+        internal long TokenRowsRead { get; private set; }
+
         /// <summary>Host memory left beside the experts' page locks (the direct engines' HostPinReserve).</summary>
         private const long HostPinReserve = 4L << 30;
 

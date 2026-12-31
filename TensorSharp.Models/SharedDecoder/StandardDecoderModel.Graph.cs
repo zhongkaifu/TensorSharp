@@ -5226,9 +5226,9 @@ namespace TensorSharp.Models
                         step.EndFused(stackalloc[] { q });
                         qPerm = step.Permute(qs, 0, 2, 1, 3);
                     }
-                    int stepRows = DecodeWindowStep;
+                    int stepRows = WindowStep(count);
                     bool capacity = CapacityWindow(step, d, dv, kvType);
-                    int window = whole ? Math.Min(cap, wholeWindow) : WindowEnd(start + count, cap, capacity);
+                    int window = whole ? Math.Min(cap, wholeWindow) : WindowEnd(start + count, cap, stepRows, capacity);
                     // A sliding-window layer reads only the cells its rows attend: from the bucket below the first row's
                     // window (so the graph is the same for a bucket's positions, as the window's end is) to the window's end.
                     // A capacity window keeps the slot's whole extent (one graph at every position) and masks the band.
@@ -5510,9 +5510,9 @@ namespace TensorSharp.Models
             }
             else
             {
-                int stepRows = DecodeWindowStep;
+                int stepRows = WindowStep(count);
                 bool capacity = CapacityWindow(step, d, dv, kvType);
-                int window = WindowEnd(start + count, cap, capacity);
+                int window = WindowEnd(start + count, cap, stepRows, capacity);
                 int first = band > 0 && !capacity ? SlidingWindowFirstCell(start, band, stepRows) : 0;
                 if (band > 0 && !capacity) step.LimitAdvance(start, first + stepRows + band - 1, s);
                 int keys = window - first;
@@ -6191,12 +6191,21 @@ namespace TensorSharp.Models
 
         // ---------------------------------------------------------------- the step
 
-        /// <summary>Rows a decode attention window grows by: 64 on Metal, whose padded tail costs
-        /// more than a replay rebuild every 64 tokens (measured with Qwen 3.5's fused decode); 256
-        /// (the flash-attention KV stride) elsewhere. An attention the executor runs as one node of its own
-        /// (<see cref="IGraphExecutor.TakesStepAttention"/>) is planned for the whole cache: neither this nor
-        /// TS_DECODE_WINDOW_ROWS applies to it.</summary>
-        private int DecodeWindowStep => DecodeWindowRowsOverride > 0 ? DecodeWindowRowsOverride : DecodeWindowRows(GraphExecutor?.Capabilities.DecodeWindowRows ?? 256);
+        /// <summary>Cells the attention window of <paramref name="rows"/> rows of a sequence grows by, the executor's
+        /// (<see cref="GraphCapabilities.DecodeWindowRows"/>; <see cref="GraphCapabilities.ChunkWindowRows"/> for more rows than a kept
+        /// step has) or the family's: a kept step moves on within one bucket, so every step width is traced and built again at a
+        /// bucket's end. An attention the executor runs as one node of its own (<see cref="IGraphExecutor.TakesStepAttention"/>) is
+        /// planned for the whole cache: neither this nor TS_DECODE_WINDOW_ROWS applies to it.</summary>
+        private int WindowStep(int rows)
+        {
+            if (DecodeWindowRowsForTests > 0) return DecodeWindowRowsForTests;
+            if (DecodeWindowRowsOverride > 0) return DecodeWindowRowsOverride;
+            if (GraphExecutor?.Capabilities is not { } caps) return DecodeWindowRows(256);
+            return DecodeWindowRows(rows > SmallChunkRows && caps.ChunkWindowRows > 0 ? caps.ChunkWindowRows : caps.DecodeWindowRows);
+        }
+
+        /// <summary>Tests: a bucket small enough that a short run crosses its end; 0 = the executor's.</summary>
+        internal int DecodeWindowRowsForTests { get; set; }
 
         /// <summary>The bucket a decode row's or verify window's attention window is padded to, given the executor's
         /// (<paramref name="executorRows"/>): a family whose attention finds its keys from the positions may take wider
@@ -6212,7 +6221,7 @@ namespace TensorSharp.Models
         /// kernels compute from the written length what the bucket window around it computes
         /// (<see cref="IGraphExecutor.AttendsCapacityWindows"/>), so the step's graph is the same at every position of the slot and
         /// one recorded step of a width replays at all of them. Bucket windows had made a new graph - a trace, a compile and a
-        /// recording, 25-100 ms - every <see cref="DecodeWindowStep"/> positions and for every verify width (and a batched step
+        /// recording, 25-100 ms - every <see cref="WindowStep"/> positions and for every verify width (and a batched step
         /// whenever any of its sequences crossed one). Only the steps that are kept and recorded (every sequence the same rows, up
         /// to <see cref="MaxAdvancedWindowRows"/>, no more sequences than the recorder batches): the others run as they are
         /// traced, and a capacity's mask is filled, widened and classified on the host at every run of them.
@@ -6227,12 +6236,9 @@ namespace TensorSharp.Models
         }
 
         /// <summary>The cells of the window that rows written by index attend, those up to cell <paramref name="end"/> of a cache of
-        /// <paramref name="cells"/>: the whole cache (<see cref="CapacityWindow"/>), or the bucket around them.</summary>
-        private int WindowEnd(int end, int cells, bool capacity)
-        {
-            int bucket = DecodeWindowStep;
-            return capacity ? cells : Math.Min(cells, (end + bucket - 1) / bucket * bucket);
-        }
+        /// <paramref name="cells"/>: the whole cache (<see cref="CapacityWindow"/>), or whole buckets of <paramref name="bucket"/>.</summary>
+        private static int WindowEnd(int end, int cells, int bucket, bool capacity)
+            => capacity ? cells : Math.Min(cells, (end + bucket - 1) / bucket * bucket);
 
         /// <summary>Tests: short chunks attend the bucket window around their length, as before capacity windows.</summary>
         internal bool CapacityWindowsDisabledForTests { get; set; }

@@ -1570,7 +1570,7 @@ public sealed class Qwen35RuntimeTests : IDisposable
     [InlineData("dense")]
     [InlineData("moe")]
     public void AdvancedDecodeStepsMatchTracedOnes(string variant)
-        => AssertAdvancedDecodeMatchesTraced(variant, path => Create(path, backend: TestGates.PinnedGgmlBackend));
+        => AssertAdvancedDecodeMatchesTraced(variant, path => Create(path, backend: TestGates.PinnedGgmlBackend).WithNarrowWindows(TestGates.PinnedGgmlBackend));
 
     /// <summary>The same on the managed tensor executor, whose steps stream: a decode step that could advance runs as
     /// the recorded program, so the next one advances instead of emitting every node again.</summary>

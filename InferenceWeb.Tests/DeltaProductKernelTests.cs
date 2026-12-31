@@ -39,6 +39,7 @@ public sealed class DeltaProductKernelTests(ITestOutputHelper output)
         public int Leaf(GraphProgramBuilder g, GraphLeafRole role, params long[] shape)
             => g.Leaf(role, GraphFormat.F32, shape, _pin.AddrOfPinnedObject(), Floats * values.LongLength);
         public void Changed() => Executor.Invalidate(_pin.AddrOfPinnedObject());
+        public IntPtr Address => _pin.AddrOfPinnedObject();
         public void Dispose()
         {
             Changed();
@@ -462,6 +463,128 @@ public sealed class DeltaProductKernelTests(ITestOutputHelper output)
             for (; row >= 0; row = parents[row]) path.Insert(0, row);
             return [.. path];
         }
+    }
+
+    /// <summary>The executor's own commit of windows: every sequence's rows <paramref name="keeps"/>[s], its first ones or those of a path.</summary>
+    private static bool Direct(Layer layer, Sequence[] sequences, int[] rows, int[][] keeps, bool wait = true)
+    {
+        var paths = new List<int>();
+        var windows = new List<DeltaProductWindowCommit>();
+        for (int s = 0; s < sequences.Length; s++)
+        {
+            bool first = keeps[s].Select((row, i) => row == i).All(same => same);
+            windows.Add(new(sequences[s].Window.Address, sequences[s].State.Address, sequences[s].Saved.Address, sequences[s].History.Address, 0, rows[s], Room,
+                keeps[s].Length, first ? -1 : paths.Count));
+            if (!first) paths.AddRange(keeps[s]);
+        }
+        return Executor.TryCommitDeltaProductWindows(new(K, V, layer.Heads, U, Taps, KeyEps), windows.ToArray(), paths.ToArray(), wait);
+    }
+
+    private static int[] PathTo(int[] parents, int row)
+    {
+        var path = new List<int>();
+        for (; row >= 0; row = parents[row]) path.Insert(0, row);
+        return [.. path];
+    }
+
+    /// <summary>The commit without a program is the program's, bit for bit: of one window and of several in one call, which keep their first
+    /// rows, one row, all of them, or the rows of a path.</summary>
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.DeltaNets)]
+    [InlineData(24, "8")]
+    [InlineData(24, "7,16,3,1")]
+    [InlineData(2, "2,5,4,8,6,16,9")]
+    public void TheExecutorsOwnCommitIsTheProgramsCommit(int heads, string rowCounts)
+    {
+        int[] counts = rowCounts.Split(',').Select(int.Parse).ToArray();
+        using var layer = new Layer(heads);
+        Sequence[] expected = counts.Select((_, s) => new Sequence(layer, 500 + s)).ToArray(), actual = counts.Select((_, s) => new Sequence(layer, 500 + s)).ToArray();
+        var random = new Random(heads);
+        long commits = Executor.DeltaProductCommits;
+        try
+        {
+            for (int round = 0; round < 6; round++)
+            {
+                float[][] rows = layer.Rows(counts.Sum(), 40 + round);
+                // Chains, windows that branch, and both in one step.
+                int[][] parents = counts.Select((n, s) => Enumerable.Range(0, n)
+                    .Select(r => r == 0 ? -1 : round > 0 && (round + s) % 3 != 0 && random.Next(2) == 0 ? random.Next(r) : r - 1).ToArray()).ToArray();
+                int[][] keeps = parents.Select(of => PathTo(of, random.Next(of.Length))).ToArray();
+                Step(layer, expected, counts, rows, windows: true, parents);
+                Step(layer, actual, counts, rows, windows: true, parents);
+                Commit(layer, expected, counts, keeps.Select(rows => rows.Length).ToArray(), keeps);
+                Assert.True(Direct(layer, actual, counts, keeps, wait: round % 2 == 0));
+                for (int s = 0; s < counts.Length; s++)
+                {
+                    ((float[] window, float[] state), (float[] ownWindow, float[] ownState)) = (expected[s].Read(), actual[s].Read());
+                    SameBits(window, ownWindow, $"round {round}, sequence {s}: the convolution's window");
+                    SameBits(state, ownState, $"round {round}, sequence {s}: the state");
+                }
+            }
+            Assert.Equal(commits + 6, Executor.DeltaProductCommits);
+        }
+        finally
+        {
+            foreach (Sequence s in expected.Concat(actual)) s.Dispose();
+        }
+    }
+
+    /// <summary>A commit left queued: the step behind it and the host's copy of the state are taken after it, and one commit's path is not the
+    /// next one's while the device has not run it. The device is held up ahead of each commit, so whoever does not wait reads what was before.</summary>
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.DeltaNets)]
+    public void WhatFollowsAQueuedCommitComesAfterIt()
+    {
+        const int held = 40;
+        using var layer = new Layer(24);
+        using Sequence waited = new(layer, 7), queued = new(layer, 7), other = new(layer, 8);
+        float[][] rows = layer.Rows(9, 13);
+        int[] first = [-1, 0, 0, 1, 2, 4, 3, 5], keepFirst = PathTo(first, 7), keepSecond = PathTo(first, 6);
+        float[] next = null;
+        (float[] Window, float[] State) after = default;
+        foreach (Sequence sequence in new[] { waited, queued })
+        {
+            bool wait = sequence == waited;
+            GgmlBasicOps.DelayQueuedRunsForTests(wait ? 0 : held);
+            try
+            {
+                Step(layer, [sequence], [8], rows[..8], windows: true, [first]);
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                Assert.True(Direct(layer, [sequence], [8], [keepFirst], wait));
+                float[] step = Step(layer, [sequence], [1], [rows[8]])[0];
+                Assert.True(wait || clock.ElapsedMilliseconds >= held, $"the device was held up for {held} ms and the step behind the commit took {clock.ElapsedMilliseconds}");
+                // Two commits in a row, each with a path of its own.
+                Step(layer, [sequence, other], [8, 8], [.. rows[..8], .. rows[..8]], windows: true, [first, first]);
+                Assert.True(Direct(layer, [sequence], [8], [keepSecond], wait));
+                Assert.True(Direct(layer, [other], [8], [keepFirst], wait));
+                (float[] Window, float[] State) read = sequence.Read();
+                if (wait) (next, after) = (step, read);
+                else
+                {
+                    SameBits(next, step, "the step behind the commit");
+                    SameBits(after.State, read.State, "the state behind two commits");
+                    SameBits(after.Window, read.Window, "the convolution's window behind two commits");
+                    Executor.SyncToHost(sequence.State.Address, (long)Floats * layer.State);
+                    SameBits(after.State, sequence.State.Values, "the host's state");
+                }
+            }
+            finally { GgmlBasicOps.DelayQueuedRunsForTests(0); }
+        }
+    }
+
+    /// <summary>What a commit cannot take is refused with nothing written: a state that the device has no copy of, more rows than the
+    /// kernels have, and rows that the window does not have.</summary>
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.DeltaNets)]
+    public void ACommitThatTheKernelsDoNotTakeWritesNothing()
+    {
+        using var layer = new Layer(2);
+        using Sequence fresh = new(layer, 7), ran = new(layer, 7);
+        Assert.False(Direct(layer, [fresh], [4], [[0, 1]]));
+        Step(layer, [ran], [4], layer.Rows(4, 3), windows: true);
+        Assert.False(Direct(layer, [ran, fresh], [4, 4], [[0, 1], [0, 1]]));
+        Assert.False(Direct(layer, [ran], [17], [[0, 1]]));
+        Assert.Throws<InvalidOperationException>(() => Direct(layer, [ran], [4], [[0, 4]]));
+        (float[] window, float[] state) = ran.Read();
+        SameBits(ran.Window.Values, window, "the convolution's window");
+        SameBits(ran.State.Values, state, "the state");
     }
 
     /// <summary>A prompt's rows, of one sequence or of several of different lengths, on both sides of a block of 16 rows and of a pass of 32 blocks.</summary>

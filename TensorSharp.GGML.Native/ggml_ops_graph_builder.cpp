@@ -2651,7 +2651,7 @@ namespace
     {
 #if defined(TSG_GGML_USE_METAL)
         const std::int64_t routes = ids->ne[0], rows = ids->ne[1];
-        if (g_backend_type != BACKEND_TYPE_METAL || g->wide_token_products || g->dit_regions != 0 || g->fast_convs != 0
+        if (g_backend_type != BACKEND_TYPE_METAL || g->ranked || g->wide_token_products || g->dit_regions != 0 || g->fast_convs != 0
             || !tsg::metal_kq_takes_experts(as->type, as->ne[0], as->ne[1], static_cast<std::int64_t>(as->nb[1]), routes, rows))
             return nullptr;
         const ggml_tensor* base = as;
@@ -3324,7 +3324,7 @@ namespace
         }
 #if defined(TSG_GGML_USE_METAL)
         // ggml-metal's top-k sorts the whole row: a vocabulary of 248,320 a row and step.
-        if (g_backend_type == BACKEND_TYPE_METAL && tsg::metal_top_k_takes(h.vocab, h.k) && g->host_moe.empty()
+        if (g_backend_type == BACKEND_TYPE_METAL && !g->ranked && tsg::metal_top_k_takes(h.vocab, h.k) && g->host_moe.empty()
             && g->dit_regions == 0 && g->fast_convs == 0 && tsg::metal_graph_ops_available(graph_backend(g)))
             h.ids = owned_node(g, TSG_GRAPH_TOP_K, h.k, h.rows, 1, 1, { picked }, h.k, "a greedy head's candidates", GGML_TYPE_I32);
         else
@@ -3858,7 +3858,7 @@ namespace
                     return full;
             // Query heads that share a key/value head, over a cache long enough: together on TensorSharp's kernel.
             if (g_backend_type == BACKEND_TYPE_METAL && width <= 0 && sinks == nullptr && max_bias == 0.0f && softcap == 0.0f && !exact_f32
-                && !tensor_cores && g->dit_regions == 0 && g->fast_convs == 0 && q->ne[1] >= kGqaAttentionTokens && k->ne[1] >= kGqaAttentionCells && tsg::metal_gqa_attention_takes(q, k, v, mask)
+                && !tensor_cores && !g->ranked && g->dit_regions == 0 && g->fast_convs == 0 && q->ne[1] >= kGqaAttentionTokens && k->ne[1] >= kGqaAttentionCells && tsg::metal_gqa_attention_takes(q, k, v, mask)
                 && tsg::metal_gqa_attention_available(graph_backend(g)))
             {
                 ggml_tensor* out = owned_node(g, TSG_GRAPH_GQA_ATTENTION, q->ne[0], q->ne[2], q->ne[1], 1, { q, k, v, mask }, 0,
@@ -3912,7 +3912,7 @@ namespace
 #if defined(TSG_GGML_USE_METAL)
             // ggml-metal sorts the whole of every row.
             if (g_backend_type == BACKEND_TYPE_METAL && x->type == GGML_TYPE_F32 && ggml_is_contiguous(x)
-                && tsg::metal_top_k_takes(x->ne[0], k) && g->host_moe.empty() && g->dit_regions == 0 && g->fast_convs == 0
+                && tsg::metal_top_k_takes(x->ne[0], k) && !g->ranked && g->host_moe.empty() && g->dit_regions == 0 && g->fast_convs == 0
                 && tsg::metal_graph_ops_available(graph_backend(g)))
                 return owned_node(g, TSG_GRAPH_TOP_K, k, x->ne[1], x->ne[2], x->ne[3], { x }, k, "a wide top-k", GGML_TYPE_I32);
 #endif
@@ -10555,14 +10555,77 @@ TSG_EXPORT int TSGgml_GraphRunQueued(void* handle)
     return graph_run(static_cast<TsgGraph*>(handle), nullptr, nullptr, nullptr, 0, /*queue =*/ true);
 }
 
-// One sequence's verify window on one gated delta-net layer. The pointers are exact host cache keys; the state begins
-// `state_offset` bytes into its buffer.
+// One sequence's verify window on one gated delta-net or delta-product layer. The pointers are exact host cache keys; the state begins
+// `state_offset` bytes into its buffer. `path`: where the rows it keeps begin in the call's paths, -1 where they are its first ones.
 struct TsgDeltaNetWindow
 {
     void *window, *state, *saved, *history;
     std::int64_t state_offset;
-    std::int32_t rows, saved_rows, kept, reserved;
+    std::int32_t rows, saved_rows, kept, path;
 };
+
+#if defined(TSG_GGML_USE_METAL)
+namespace
+{
+    // The states that a command on them alone reads and writes (TSGgml_CommitDeltaNetWindows, TSGgml_CommitDeltaProductWindows).
+    struct CommandStates
+    {
+        std::deque<ggml_tensor> memory;   // on the device
+        std::vector<HostRange> used;      // and on the host: a command buffer keeps no reference, so whoever frees or reads one waits
+
+        // `floats` F32 cells from `offset` bytes on of the state that the host knows by `key`; null where it has no copy on the device
+        // that holds them. Under g_host_buffer_cache_mutex.
+        ggml_tensor* cells(void* key, std::int64_t offset, std::int64_t floats)
+        {
+            constexpr std::int64_t kFloat = sizeof(float);
+            const auto it = g_host_buffer_cache.find(key);
+            if (it == g_host_buffer_cache.end() || it->second.mode != CachedBufferMode::DeviceCopy || it->second.buffer == nullptr
+                || offset < 0 || offset % kFloat != 0 || floats <= 0
+                || static_cast<std::uint64_t>(offset + floats * kFloat) > it->second.bytes)
+                return nullptr;
+            ggml_tensor& t = memory.emplace_back();
+            t.type = GGML_TYPE_F32;
+            t.ne[0] = floats;
+            t.ne[1] = t.ne[2] = t.ne[3] = 1;
+            t.nb[0] = kFloat;
+            t.nb[1] = t.nb[2] = t.nb[3] = static_cast<std::size_t>(floats * kFloat);
+            t.buffer = it->second.buffer;
+            t.data = static_cast<char*>(cached_buffer_addr(it->second)) + offset;
+            used.push_back({ key, it->second.bytes });
+            return &t;
+        }
+    };
+
+    // Runs such a command, whose kernels `encode` puts behind what is encoded: done when this returns (`wait`), or queued as
+    // TSGgml_GraphRunQueued leaves a graph, and held back for a graph that needs none of the states to go ahead where one is likely to
+    // come (g_hold_commits). 1, or -1 when it failed.
+    int run_on_states(ggml_backend_t backend, const char* tag, const CommandStates& states, bool wait, const std::function<bool()>& encode)
+    {
+        const bool hold = !wait && g_hold_commits.load(std::memory_order_relaxed);
+        const bool streamed = tsg::metal_stream_begin(backend, nullptr, tag, hold ? tsg::StreamPlace::Held : tsg::StreamPlace::InTurn),
+                   queue = streamed && !wait;
+        if (queue) tsg::metal_stream_delay();   // (tests)
+        if (!streamed) host_read_barrier();
+        bool ok = encode();
+        tsg::metal_nodes_flush();
+        if (streamed) ok = tsg::metal_stream_end(/*wait =*/ !queue, /*leave =*/ queue) && ok;
+        ok = tsg::metal_nodes_finish() && ok;
+        if (!ok)
+        {
+            stream_failed();
+            return -1;
+        }
+        if (queue)
+        {
+            mark_pending_device_work(states.used);
+            g_queued_runs.fetch_add(1, std::memory_order_relaxed);
+            g_commit_judged.store(false);
+        }
+        clear_last_error();
+        return 1;
+    }
+}
+#endif
 
 // The commit of verify windows that left their state for it (GraphFusion.DeltaNetStep), any number of sequences' on any layers of
 // one shape, without a graph (ggml_metal, tsg_metal_gdn_step.h): each state and convolution window after the rows its window kept,
@@ -10582,25 +10645,9 @@ TSG_EXPORT int TSGgml_CommitDeltaNetWindows(int dk, int key_heads, int dv, int v
         return 0;
     try
     {
-        std::deque<ggml_tensor> memory;   // the states on the device
-        std::vector<HostRange> used;      // and on the host: a command buffer keeps no reference, so whoever frees or reads one waits
+        CommandStates states;
         const auto resolve = [&](void* key, std::int64_t offset, std::int64_t floats, tsg_metal_gdn_cells& cells) {
-            const auto it = g_host_buffer_cache.find(key);
-            if (it == g_host_buffer_cache.end() || it->second.mode != CachedBufferMode::DeviceCopy || it->second.buffer == nullptr
-                || offset < 0 || offset % kFloat != 0 || floats <= 0
-                || static_cast<std::uint64_t>(offset + floats * kFloat) > it->second.bytes)
-                return false;
-            ggml_tensor& t = memory.emplace_back();
-            t.type = GGML_TYPE_F32;
-            t.ne[0] = floats;
-            t.ne[1] = t.ne[2] = t.ne[3] = 1;
-            t.nb[0] = kFloat;
-            t.nb[1] = t.nb[2] = t.nb[3] = static_cast<std::size_t>(floats * kFloat);
-            t.buffer = it->second.buffer;
-            t.data = static_cast<char*>(cached_buffer_addr(it->second)) + offset;
-            cells.leaf = &t;
-            used.push_back({ key, it->second.bytes });
-            return true;
+            return (cells.leaf = states.cells(key, offset, floats)) != nullptr;
         };
         tsg_metal_gdn_step step;
         step.key_heads = key_heads;
@@ -10632,28 +10679,7 @@ TSG_EXPORT int TSGgml_CommitDeltaNetWindows(int dk, int key_heads, int dv, int v
                     return 0;
             }
         }
-        const bool hold = wait == 0 && g_hold_commits.load(std::memory_order_relaxed);
-        const bool streamed = tsg::metal_stream_begin(backend, nullptr, "delta-net commit", hold ? tsg::StreamPlace::Held : tsg::StreamPlace::InTurn),
-                   queue = streamed && wait == 0;
-        if (queue) tsg::metal_stream_delay();   // (tests)
-        if (!streamed) host_read_barrier();
-        bool ok = tsg::metal_gdn_step_commit(backend, step, moves);
-        tsg::metal_nodes_flush();
-        if (streamed) ok = tsg::metal_stream_end(/*wait =*/ !queue, /*leave =*/ queue) && ok;
-        ok = tsg::metal_nodes_finish() && ok;
-        if (!ok)
-        {
-            stream_failed();
-            return -1;
-        }
-        if (queue)
-        {
-            mark_pending_device_work(used);
-            g_queued_runs.fetch_add(1, std::memory_order_relaxed);
-            g_commit_judged.store(false);
-        }
-        clear_last_error();
-        return 1;
+        return run_on_states(backend, "delta-net commit", states, wait != 0, [&] { return tsg::metal_gdn_step_commit(backend, step, moves); });
     }
     catch (const std::exception& ex)
     {
@@ -10662,6 +10688,58 @@ TSG_EXPORT int TSGgml_CommitDeltaNetWindows(int dk, int key_heads, int dv, int v
     }
 #else
     (void) dk; (void) key_heads; (void) dv; (void) value_heads; (void) taps; (void) windows; (void) count; (void) copies; (void) ncopies; (void) wait;
+    return 0;
+#endif
+}
+
+// The same for windows over gated delta-product layers of one shape (GraphFusion.DeltaProduct, tsg_delta_product.h). `paths`: the rows
+// that windows of branching proposals keep, each following the one before (TsgDeltaNetWindow::path).
+TSG_EXPORT int TSGgml_CommitDeltaProductWindows(int dk, int dv, int heads, int updates, int taps, float key_eps, const TsgDeltaNetWindow* windows,
+                                                int count, const std::int32_t* paths, int npaths, int wait)
+{
+#if defined(TSG_GGML_USE_METAL)
+    ggml_backend_t backend = g_backend;
+    if (backend == nullptr || g_backend_type != BACKEND_TYPE_METAL || windows == nullptr || count <= 0 || npaths < 0 || (npaths > 0 && paths == nullptr)
+        || !tsg::metal_delta_product_available(backend) || !tsg::delta_product_takes(dk, dv, updates, taps, heads))
+        return 0;
+    try
+    {
+        CommandStates states;
+        tsg_delta_product step;
+        step.heads = heads;
+        {
+            std::lock_guard<std::mutex> lock(g_host_buffer_cache_mutex);
+            const std::int64_t past = taps - 1, channels = std::int64_t{ heads } * (dk + std::int64_t{ updates } * (dk + dv));
+            for (int i = 0; i < count; i++)
+            {
+                const TsgDeltaNetWindow& w = windows[i];
+                if (w.kept < 1 || w.kept > w.rows || w.rows > w.saved_rows || w.rows > tsg::kDeltaProductWindow || (w.path >= 0 && w.path + w.kept > npaths))
+                    return 0;
+                for (int r = 0; w.path >= 0 && r < w.kept; r++)
+                    if (paths[w.path + r] < 0 || paths[w.path + r] >= w.rows) throw std::runtime_error("graph builder: a window keeps a row that it does not have.");
+                tsg_delta_product_sequence& l = step.sequences.emplace_back();
+                l.window.leaf = states.cells(w.window, 0, past * channels);
+                l.state.leaf = states.cells(w.state, w.state_offset, std::int64_t{ dk } * dv * heads);
+                l.saved.leaf = states.cells(w.saved, 0, w.saved_rows * (channels + (1 + std::int64_t{ updates }) * heads));
+                l.history.leaf = states.cells(w.history, 0, (past + w.rows) * channels);
+                if (l.window.leaf == nullptr || l.state.leaf == nullptr || l.saved.leaf == nullptr || l.history.leaf == nullptr) return 0;
+                l.rows = w.rows;
+                l.saved_rows = w.saved_rows;
+                l.kept = w.kept;
+                l.path = w.path;
+            }
+        }
+        const std::vector<std::int32_t> rows(paths, paths + npaths);
+        return run_on_states(backend, "delta-product commit", states, wait != 0,
+                             [&] { return tsg::metal_delta_product_commit(backend, step, key_eps, rows); });
+    }
+    catch (const std::exception& ex)
+    {
+        set_last_error(ex.what());
+        return -1;
+    }
+#else
+    (void) dk; (void) dv; (void) heads; (void) updates; (void) taps; (void) key_eps; (void) windows; (void) count; (void) paths; (void) npaths; (void) wait;
     return 0;
 #endif
 }
@@ -10816,8 +10894,11 @@ static int graph_run_ranked(void* const* handles, int nranks, const int* const* 
                 else
 #endif
                 {
-                    set_last_error("graph builder: QuantRound and PoolMax1d nodes run in a ranked (tensor-parallel) graph on ggml_cuda "
-                                   "only.");
+                    const ggml_tensor* own = nullptr;
+                    for (int i = 0; i < ggml_graph_n_nodes(g->graph) && own == nullptr; i++)
+                        if (is_owned_node(ggml_graph_node(g->graph, i))) own = ggml_graph_node(g->graph, i);
+                    set_last_error(std::string("graph builder: a ranked (tensor-parallel) graph runs TensorSharp's own nodes on ggml_cuda only, and "
+                                               "this one holds '") + (own != nullptr ? own->name : "?") + "'.");
                     return 0;
                 }
             }

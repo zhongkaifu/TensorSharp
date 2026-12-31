@@ -129,8 +129,7 @@ namespace TensorSharp.Models
         /// <summary>The rows a step writes into a ring, as the rings were built (tests, probes).</summary>
         internal int RingStepRowsInUse { get; private set; } = RingStepRows;
 
-        /// <summary>Ring capacities are multiples of this (ggml-cuda groups a KV head's queries only over 256-multiple K; Metal's
-        /// 64-cell decode windows divide it).</summary>
+        /// <summary>Ring capacities are multiples of this (ggml-cuda groups a KV head's queries only over 256-multiple K).</summary>
         internal const int RingAlignment = 256;
 
         /// <summary>Tests run small rings (rows a step, alignment) on synthetic models: set before the model is constructed.</summary>

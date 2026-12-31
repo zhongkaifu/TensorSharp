@@ -158,7 +158,7 @@ public abstract partial class StandardDecoderModel
 
     private bool SameVerifyWarmupBucket(int width, int end)
     {
-        int bucket = DecodeWindowStep;
+        int bucket = WindowStep(width);
         if ((end - 1) / bucket != end / bucket) return false;
         int[] counts = [width], before = [end - width], after = [end - width + 1];
         return EmissionVariant(counts, before) == EmissionVariant(counts, after)

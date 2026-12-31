@@ -532,6 +532,7 @@ namespace TensorSharp.Models
                 PrepareSpeculation(SpeculationOptions.FromEnvironment());
             using (TensorSharp.Runtime.StartupTimeline.Begin("configured verifier profile"))
                 WarmConfiguredSpeculativeVerifier();
+            WarmTokenRows();
         }
 
         /// <summary>

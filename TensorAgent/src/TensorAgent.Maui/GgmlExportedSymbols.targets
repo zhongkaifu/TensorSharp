@@ -43,6 +43,7 @@
     <ReferenceNativeSymbol Include="TSGgml_ClampF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_ClearHostBufferCache" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_CommitDeltaNetWindows" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_CommitDeltaProductWindows" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GetMetalStepKernels" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphDelayQueuedRuns" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphLateInputNodesAhead" SymbolType="Function" />

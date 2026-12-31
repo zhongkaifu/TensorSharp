@@ -28,7 +28,9 @@ public sealed class KeptStepAdvanceTests(ITestOutputHelper output) : IDisposable
         Directory.Delete(_dir, recursive: true);
     }
 
-    private StandardDecoderModel Open(string family, BackendType backend)
+    private StandardDecoderModel Open(string family, BackendType backend) => OpenAsServed(family, backend).WithNarrowWindows(backend);
+
+    private StandardDecoderModel OpenAsServed(string family, BackendType backend)
     {
         string path = Path.Combine(_dir, family.Replace(' ', '-') + ".gguf");
         bool write = !File.Exists(path);
@@ -107,6 +109,22 @@ public sealed class KeptStepAdvanceTests(ITestOutputHelper output) : IDisposable
             }
             return (rows, model.WindowAdvances);
         }
+    }
+
+    /// <summary>A kept step is traced again where a window of 256 cells ends (GraphCapabilities.DecodeWindowRows), on ggml_metal too: every
+    /// width had been traced and built again each 64 cells there. (An F32 cache, as a halves one of these heads goes to a node of
+    /// TensorSharp's own, which reads the whole cache.)</summary>
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void AKeptStepServesAWindowOf256CellsOnMetal()
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        using StandardDecoderModel model = OpenAsServed("dense", BackendType.GgmlMetal);
+        var unified = (IUnifiedBatchModel)model;
+        unified.EnsureSequenceSlot("a", 768);
+        Assert.True(unified.TryForwardUnified(["a"], [Tokens(0, 20)], [0], new float[1][]));
+        for (int at = 20; at < 600; at++) Assert.True(unified.TryForwardUnified(["a"], [Tokens(at, 1)], [at], new float[1][]));
+        // The steps to 20, 256 and 512 are traced.
+        Assert.Equal(580 - 3, model.DecodeAdvances);
     }
 
     /// <summary>The tokens of a draft of Gemma 4's assistant all stand at the trunk's length: only the first of a request is traced, the others,

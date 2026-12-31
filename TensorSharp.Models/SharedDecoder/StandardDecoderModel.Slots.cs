@@ -140,7 +140,7 @@ namespace TensorSharp.Models
         /// row attends the padded cache window, which the capacity caps, and ggml-cuda groups a KV head's queries only
         /// over K whose length is a multiple of 256: a one-shot request's exact 3,736-cell reservation (a 3.6K prompt
         /// and 128 new tokens) kept Qwen3.8 Flash Next's decode in the ungrouped flash-attention kernel, 133 us a
-        /// layer against 26 (A40, nsys). Metal's 64-cell windows divide it.</summary>
+        /// layer against 26 (A40, nsys). Metal's kernels take K of any length.</summary>
         private const int SlotCapacityAlignment = 256;
 
         private int AlignedSlotCapacity(long cells)

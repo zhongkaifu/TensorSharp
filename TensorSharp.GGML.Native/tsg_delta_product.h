@@ -59,6 +59,7 @@ struct tsg_delta_product_sequence
     int rows = 1;
     int saved_rows = 0;   // the room of a saved plane
     int kept = 0;         // of a commit
+    int path = -1;        // of a commit without a node: where the rows it keeps begin in the call's paths (-1: they are its first ones)
     bool is_window() const { return saved.leaf != nullptr; }
 };
 
@@ -89,6 +90,9 @@ std::int64_t metal_delta_product_rows(const tsg_delta_product& step);
 // Encodes one of the nodes behind what is already encoded. With `wait`, submits and waits. False (with the last error) when it could
 // not be encoded.
 bool metal_delta_product_run(ggml_backend* backend, ggml_tensor* node, bool wait);
+// The commit of windows, which TSG_DELTA_PRODUCT_COMMIT is in a graph, without one: encoded in the open stream's command buffer or in
+// one of its own. `paths` holds the rows that windows with a `path` keep.
+bool metal_delta_product_commit(ggml_backend* backend, const tsg_delta_product& windows, float key_eps, const std::vector<std::int32_t>& paths);
 // Diagnostics: the nodes encoded since the process started.
 std::int64_t metal_delta_product_nodes();
 #endif

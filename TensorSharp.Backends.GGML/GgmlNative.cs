@@ -2214,7 +2214,7 @@ internal enum GgmlIndexReductionOp
 
         [StructLayout(LayoutKind.Sequential)]
         internal readonly record struct DeltaNetWindow(IntPtr Window, IntPtr State, IntPtr Saved, IntPtr History, long StateOffset,
-            int Rows, int SavedRows, int Kept, int Reserved = 0);
+            int Rows, int SavedRows, int Kept, int Path = -1);
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
@@ -2230,6 +2230,23 @@ internal enum GgmlIndexReductionOp
                 result = TSGgml_CommitDeltaNetWindows(shape.KeyDim, shape.KeyHeads, shape.ValueDim, shape.ValueHeads, shape.ConvWidth,
                     w, windows.Length, c, copies.Length, wait ? 1 : 0);
             if (result < 0) throw new InvalidOperationException("GGML delta-net commit failed: " + GgmlBasicOps.LastNativeError());
+            return result == 1;
+        }
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static unsafe partial int TSGgml_CommitDeltaProductWindows(int keyDim, int valueDim, int heads, int updates, int convWidth, float keyEps,
+            DeltaNetWindow* windows, int count, int* paths, int pathRows, int wait);
+
+        internal static unsafe bool TryCommitDeltaProductWindows(in TensorSharp.Graph.DeltaProductShape shape, ReadOnlySpan<DeltaNetWindow> windows,
+            ReadOnlySpan<int> paths, bool wait)
+        {
+            int result;
+            fixed (DeltaNetWindow* w = windows)
+            fixed (int* p = paths)
+                result = TSGgml_CommitDeltaProductWindows(shape.KeyDim, shape.ValueDim, shape.Heads, shape.Updates, shape.ConvWidth, shape.KeyEps,
+                    w, windows.Length, p, paths.Length, wait ? 1 : 0);
+            if (result < 0) throw new InvalidOperationException("GGML delta-product commit failed: " + GgmlBasicOps.LastNativeError());
             return result == 1;
         }
 

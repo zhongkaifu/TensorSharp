@@ -9,6 +9,7 @@
 // row of such a window is the row of the chain it ends, the commit of a branch leaves the caches and the drafter's ring as that chain's
 // does, and a drafter's lattice holds the chain it would have picked.
 using TensorSharp;
+using TensorSharp.GGML;
 using TensorSharp.Models;
 using TensorSharp.Runtime.Scheduling;
 using TensorSharp.Runtime.Speculative;
@@ -130,7 +131,8 @@ public sealed class DraftTreeVerifyTests(ITestOutputHelper output) : IDisposable
     {
         KvCacheDtypeConfig.RestoreForTests(dtype, true);
         if (ringStep > 0) StandardDecoderModel.RingGeometryForTests.Value = (ringStep, 16);
-        using StandardDecoderModel branching = Create(family, TestGates.PinnedGgmlBackend), chain = Create(family, TestGates.PinnedGgmlBackend);
+        BackendType backend = TestGates.PinnedGgmlBackend;
+        using StandardDecoderModel branching = Create(family, backend).WithNarrowWindows(backend), chain = Create(family, backend).WithNarrowWindows(backend);
         IBatchedSpeculativeTarget trees = branching, chains = chain;
         string[] ids = [.. Enumerable.Range(0, sequences).Select(s => "r" + s)];
         int[] at = [.. ids.Select((_, s) => 21 + 9 * s)];
@@ -310,6 +312,65 @@ public sealed class DraftTreeVerifyTests(ITestOutputHelper output) : IDisposable
                 if (rank < 3) tokens[e * 4 + rank] = own;
             }
             return new DraftLattice(width, 4, tokens, scores, null, null);
+        }
+    }
+
+    /// <summary>
+    /// The recurrent states behind a window are the same however its commit is made: by a program for each request, by the executor's own
+    /// call for all of them, or by that left queued, which the next window's verify then runs behind (the device is held up ahead of it
+    /// here). Windows of one row, chains and branches, of requests that keep different numbers of rows.
+    /// </summary>
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.DeltaNets)]
+    [InlineData(1)]
+    [InlineData(3)]
+    public void AWindowsCommitIsTheSameHoweverItIsMade(int sequences)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F16, true);
+        var executor = GgmlGraphExecutor.For(GgmlBackendType.Metal);
+        List<float[]> programs = Run("programs"), waited = Run("waited"), queued = Run("queued");
+        for (int i = 0; i < programs.Count; i++)
+        {
+            Assert.True(programs[i].AsSpan().SequenceEqual(waited[i]), $"round {i}: the executor's commit");
+            Assert.True(programs[i].AsSpan().SequenceEqual(queued[i]), $"round {i}: the queued commit");
+        }
+
+        List<float[]> Run(string how)
+        {
+            using var model = (NemoChonkRuntimeModel)Create(Nemo, TestGates.PinnedGgmlBackend);
+            model.CommitProgramsForTests = how == "programs";
+            model.QueuedCommitsDisabledForTests = how == "waited";
+            IBatchedSpeculativeTarget trees = model;
+            string[] ids = [.. Enumerable.Range(0, sequences).Select(s => "r" + s)];
+            int[] at = [.. ids.Select((_, s) => 17 + 5 * s)];
+            for (int s = 0; s < sequences; s++)
+            {
+                model.EnsureSequenceSlot(ids[s], 512);
+                Assert.True(model.TryForwardUnified([ids[s]], [Text(at[s], s)], [0], new float[1][]));
+            }
+            var random = new Random(11);
+            List<float[]> rows = [];
+            (long commits, long runs) = (executor.DeltaProductCommits, GgmlBasicOps.QueuedRunCounters().Queued);
+            const int rounds = 18;
+            GgmlBasicOps.DelayQueuedRunsForTests(how == "queued" ? 4 : 0);
+            try
+            {
+                for (int round = 0; round < rounds; round++)
+                {
+                    int window = 2 + round % 6, count = sequences * window;
+                    int[] tokens = [.. Enumerable.Range(0, count).Select(_ => 5 + random.Next(230))];
+                    int[] parents = [.. ids.SelectMany(_ => round % 3 == 0 ? [.. Enumerable.Range(-1, window)] : Parents(random, window, unused: 0))];
+                    int[][] paths = [.. ids.Select((_, s) => PathTo(parents[(s * window)..((s + 1) * window)], random.Next(window)))];
+                    float[] scratch = null;
+                    Assert.True(trees.TryBatchedSpecVerifyTree(ids, at, window, tokens, parents, null, null, ref scratch, 0, out float[] logits));
+                    rows.Add((float[])logits.Clone());
+                    trees.CommitBatchedSpecVerifyTree(ids, at, [.. paths.Select(path => path.Length + 1)], paths);
+                    for (int s = 0; s < sequences; s++) at[s] += paths[s].Length + 1;
+                }
+            }
+            finally { GgmlBasicOps.DelayQueuedRunsForTests(0); }
+            Assert.Equal(how == "programs" ? 0 : rounds, executor.DeltaProductCommits - commits);
+            Assert.Equal(how == "queued" ? rounds : 0, GgmlBasicOps.QueuedRunCounters().Queued - runs);
+            return rows;
         }
     }
 

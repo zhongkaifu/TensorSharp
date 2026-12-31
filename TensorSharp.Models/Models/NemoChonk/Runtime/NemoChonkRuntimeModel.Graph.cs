@@ -150,6 +150,15 @@ namespace TensorSharp.Models
 
         protected override void CommitRecurrentPath(int kept, int rows, ReadOnlySpan<int> path) => _deltaProduct.Commit(kept, rows, path);
 
+        private protected override bool TryCommitRecurrentBatch(ReadOnlySpan<Slot> slots, ReadOnlySpan<int> kept, int[][] paths)
+            => _deltaProduct.TryCommit(slots, kept, paths);
+
+        /// <summary>Tests: a verify's commit runs its programs, not the executor's own call.</summary>
+        internal bool CommitProgramsForTests { get => _deltaProduct.CommitsByProgram; set => _deltaProduct.CommitsByProgram = value; }
+
+        /// <summary>Tests: the device has made a commit when it returns.</summary>
+        internal bool QueuedCommitsDisabledForTests { get => _deltaProduct.WaitsForCommits; set => _deltaProduct.WaitsForCommits = value; }
+
         /// <summary>A window's rows meet in its attention, whose masks and selections the runtime's masks bound, and in its delta products, which
         /// go along the tree. As ops, these pass over a window's rows once for each of them: its proposals branch where a kernel serves them.
         /// </summary>

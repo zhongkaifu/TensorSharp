@@ -170,8 +170,9 @@ namespace TensorSharp.Models
                         if (layer?[0] is { } state) CommitHostVerifyState(state, kept[s]);
         }
 
-        private protected override bool TryCommitRecurrentBatch(ReadOnlySpan<Slot> slots, ReadOnlySpan<int> kept)
+        private protected override bool TryCommitRecurrentBatch(ReadOnlySpan<Slot> slots, ReadOnlySpan<int> kept, int[][] paths)
         {
+            if (paths != null) return false;
             if (CommitsWindowsDirectly) return TryCommitWindows(slots, kept);
             if (!UsesResidentStateCommit || !TensorRecurrence || !Mesh.IsSingleDevice || RankGraphs || LayerSplitGroup != null || InPlaceRecurrentState
                 || ResidentStateCommitDisabledForTests || InjectedRecurrentCommitAllocationFailures > 0

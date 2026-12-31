@@ -634,8 +634,12 @@ when a decode step repeats the previous one a position on. That needs the same s
 capacity unchanged), every sequence one row further, the same request shape and attention floor, and no
 graph dropped since. The kept step's inputs are tagged by how they follow positions (`InputKind`:
 positions, write rows, decode masks, the embedded rows, constants). They are rewritten in place, and a
-decode mask must stay inside its window bucket. A step with any other input (Flash Next's PLE rows), or a
-family whose emission has side effects, traces as before; families opt in with `DecodeStepsAdvance`.
+decode mask must stay inside its window bucket (`GraphCapabilities.DecodeWindowRows`, 256 cells). Past its end every
+width that a drafter's verify windows take is traced and built once more: with 64 cells on Metal, Mistral 5 lost 2% of
+its drafted speed to that on an M5 Pro. A bucket is no larger than the unit of a slot's capacity, which would cut a wider
+one off: ggml-metal's attention kernels change with a window's size, and the same position's logits would depend on the
+size of its slot. A step with any other input (Flash Next's PLE rows), or a family whose emission has side effects,
+traces as before; families opt in with `DecodeStepsAdvance`.
 `AdvancedDecodeStepsMatchTracedOnes` checks that every logit equals the traced step's, across a bucket
 edge, for one sequence and for two. With it, decode on the M5 Pro (`ggml_metal`, same text) is at parity:
 Qwen3.6-35B-A3B 66.5/67.6/67.2 vs legacy 67.0/67.8/67.7 tok/s, and Qwen3.5-0.8B 218.3/218.1/218.5
@@ -683,7 +687,7 @@ Greedy text is byte-identical to the per-op path on all three; Qwen3.5-0.8B perp
 **Replay.** Emission is a trace with a 128-bit signature over everything that shapes the graph
 (ops, parameters, extents, bound host pointers); per-run inputs (activations, positions, masks,
 KV write indices) are outside it. A decode step writes K/V by index (`set_rows`) and attends to
-a window padded to 64 rows on Metal (256 elsewhere) under a mask, so every token of a bucket has
+a window padded to 256 rows under a mask, so every token of a bucket has
 the same signature. One recording trace serves a step: its signature finds the cached graph, which is
 replayed, or its program is built. A cached graph lives as
 long as the buffers of the states it binds: a request's window buffers growing, or a conversation's

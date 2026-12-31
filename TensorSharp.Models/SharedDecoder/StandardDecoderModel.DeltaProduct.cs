@@ -37,6 +37,11 @@ namespace TensorSharp.Models
         /// rows it follows and its state is the live one behind their updates; the commit keeps the rows of one path.
         /// </para>
         /// <para>
+        /// An executor that commits windows by itself (<see cref="IHostStateGraphExecutor.TryCommitDeltaProductWindows"/>) takes those of every
+        /// request in one call, which may return with the device still at work: the next window is drafted meanwhile, and its verify runs behind
+        /// the commit. As programs they are one for every buffer, width and kept count, each waited for.
+        /// </para>
+        /// <para>
         /// Both are fused regions (<see cref="GraphFusion.DeltaProduct"/>, <see cref="GraphFusion.DeltaProductCommit"/>): an executor with
         /// kernels for them runs a layer's rows, of every sequence, as one node.
         /// </para>
@@ -50,6 +55,14 @@ namespace TensorSharp.Models
             private readonly StandardDecoderModel _m;
             private readonly Geometry _layers;
             private readonly Dictionary<(IntPtr Key, int Kept, int Rows, int Stage, int Rank, bool Path), CommitPlan> _commits = new();
+            private readonly List<DeltaProductWindowCommit> _windows = [];   // of one direct commit, and the rows of their paths
+            private readonly List<int> _paths = [];
+
+            /// <summary>Tests: windows are committed by the programs alone.</summary>
+            public bool CommitsByProgram { get; set; }
+
+            /// <summary>Tests: a direct commit returns once the device has made it.</summary>
+            public bool WaitsForCommits { get; set; }
 
             /// <summary>A commit's program compiled, and its inputs where it keeps the rows of a path: those rows I32 [kept] and the columns of the
             /// window's history that its last inputs then stand in I32 [taps - 1].</summary>
@@ -279,13 +292,78 @@ namespace TensorSharp.Models
                 return (decay, decay + rows * Local.Heads);
             }
 
+            private bool CommitsDirectly => InPlace && !CommitsByProgram && _m.Mesh.IsSingleDevice && !_m.RankGraphs && _m.LayerSplitGroup == null
+                && _m.GraphExecutor is IHostStateGraphExecutor { CanCommitDeltaProductWindows: true };
+
+            /// <summary>The states of <paramref name="slots"/> after the <paramref name="kept"/> rows that each keeps of its last window, their first
+            /// ones or the first and those of <paramref name="paths"/>, in one call of the executor's. False, with nothing written, where the
+            /// commit programs have to.</summary>
+            internal bool TryCommit(ReadOnlySpan<Slot> slots, ReadOnlySpan<int> kept, int[][] paths)
+            {
+                if (!CommitsDirectly) return false;
+                try
+                {
+                    for (int s = 0; s < slots.Length; s++)
+                    {
+                        if (slots[s].VerifyRows <= 1) continue;
+                        int path = AddPath(kept[s], paths?[s]);
+                        for (int layer = 0; layer < _m.Config.NumLayers; layer++)
+                            if (_m.OwnsLayer(layer) && slots[s].Recurrent?[layer]?[0] is Qwen35RuntimeModel.DeviceGdnState { ConvHistory: not null, SavedInputs: not null } state)
+                                AddWindow(state, kept[s], slots[s].VerifyRows, path);
+                    }
+                    return RunWindows();
+                }
+                finally { ForgetWindows(); }
+            }
+
+            /// <summary>Where the rows of a path begin among those of the call, -1 for a window's first ones.</summary>
+            private int AddPath(int kept, ReadOnlySpan<int> path)
+            {
+                bool along = false;
+                for (int i = 0; i < path.Length; i++) along |= path[i] != i + 1;
+                if (!along) return -1;
+                if (path.Length != kept - 1) throw new ArgumentException($"{kept} rows are no path of {path.Length}.", nameof(path));
+                int at = _paths.Count;
+                _paths.Add(0);
+                foreach (int row in path) _paths.Add(row);
+                return at;
+            }
+
+            private void AddWindow(Qwen35RuntimeModel.DeviceGdnState state, int kept, int rows, int path)
+                => _windows.Add(new(Identity(state.Conv), Identity(state.Backing), Identity(state.SavedInputs), Identity(state.ConvHistory),
+                    state.StateOffset * F, rows, state.SavedInputRows, kept, path));
+
+            private bool RunWindows()
+                => _windows.Count > 0 && ((IHostStateGraphExecutor)_m.GraphExecutor).TryCommitDeltaProductWindows(
+                    new(Local.KeyDim, Local.ValueDim, Local.Heads, Local.Updates, Local.ConvKernel, KeyNormEps),
+                    CollectionsMarshal.AsSpan(_windows), CollectionsMarshal.AsSpan(_paths), WaitsForCommits);
+
+            private void ForgetWindows()
+            {
+                _windows.Clear();
+                _paths.Clear();
+            }
+
+            private bool TryCommitActive(int kept, int rows, ReadOnlySpan<int> path)
+            {
+                if (!CommitsDirectly) return false;
+                try
+                {
+                    int along = AddPath(kept, path);
+                    for (int layer = 0; layer < _m.Config.NumLayers; layer++)
+                        if (Windowed(layer, 0, 0) is { } state) AddWindow(state, kept, rows, along);
+                    return RunWindows();
+                }
+                finally { ForgetWindows(); }
+            }
+
             /// <summary>The active request's states after <paramref name="kept"/> rows of the last <paramref name="rows"/>-row verify window (0 rows:
             /// they still are the states before it): its first ones or, of a window that branched, its first and the rows
             /// <paramref name="path"/>, each following the one before. One commit program per whole-layer stage and tensor-parallel rank, on
             /// that device.</summary>
             public unsafe void Commit(int kept, int rows, ReadOnlySpan<int> path = default)
             {
-                if (kept == 0) return;
+                if (kept == 0 || TryCommitActive(kept, rows, path)) return;
                 bool along = false;
                 for (int i = 0; i < path.Length; i++) along |= path[i] != i + 1;
                 int[] order = null, columns = null;

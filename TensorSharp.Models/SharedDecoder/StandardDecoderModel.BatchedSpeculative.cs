@@ -560,7 +560,7 @@ namespace TensorSharp.Models
                 }
                 // The rings first: their kept rows (the verify wrote them, or the features it returned are written now).
                 CommitKeptVerify(requestIds, positions, kept);
-                bool committed = _keptPaths == null && TryCommitRecurrentBatch(slots, kept);
+                bool committed = TryCommitRecurrentBatch(slots, kept, _keptPaths);
                 for (int i = 0; i < slots.Length; i++)
                 {
                     Slot slot = slots[i];
@@ -585,7 +585,8 @@ namespace TensorSharp.Models
         }
 
         /// <summary>Settle the pending recurrent states in one executor call where the model can describe them as a batch.
-        /// A decline leaves every slot's recurrent state for the usual per-slot commit.</summary>
-        private protected virtual bool TryCommitRecurrentBatch(ReadOnlySpan<Slot> slots, ReadOnlySpan<int> kept) => false;
+        /// <paramref name="paths"/>: the rows that windows which branched keep behind their first one (null, or null for a slot: the next
+        /// ones). A decline leaves every slot's recurrent state for the usual per-slot commit.</summary>
+        private protected virtual bool TryCommitRecurrentBatch(ReadOnlySpan<Slot> slots, ReadOnlySpan<int> kept, int[][] paths) => false;
     }
 }
