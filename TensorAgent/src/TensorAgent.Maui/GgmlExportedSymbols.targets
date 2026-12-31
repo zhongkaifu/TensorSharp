@@ -43,6 +43,7 @@
     <ReferenceNativeSymbol Include="TSGgml_ClampF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_ClearHostBufferCache" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_CommitDeltaNetWindows" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_CommitDeltaProductWindows" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GetMetalStepKernels" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphDelayQueuedRuns" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphLateInputNodesAhead" SymbolType="Function" />
@@ -53,6 +54,7 @@
     <ReferenceNativeSymbol Include="TSGgml_HostTableRowCounters" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MetalDeltaNetBlocksRun" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MetalDeltaNetStepRuns" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MetalDeltaProductRuns" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MetalFullAttentionRuns" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MetalKernelsLeftOut" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MetalPromptAttentionNodes" SymbolType="Function" />
@@ -68,6 +70,7 @@
     <ReferenceNativeSymbol Include="TSGgml_CopyF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_CopyResidentF32State" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_CopySlotTensors" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MoveCacheRows" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_CpuPoolThreads" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_CpuRepacksWeights" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_DFlashDraftBlock" SymbolType="Function" />

@@ -13,12 +13,19 @@ using System.Text.Json;
 using TensorSharp;
 using TensorSharp.Models;
 using TensorSharp.Runtime;
+using TensorSharp.Runtime.Scheduling;
+using TensorSharp.Runtime.Speculative;
 
 if (args.Length < 4)
 {
     Console.Error.WriteLine("usage: TeacherForcedNll MODEL BACKEND OUT_DIR TEXT_FILE [--ctx 4608] [--chunks 20] [--topk 10] [--first-chunk 0] [--no-prefill] [--bos]");
-    Console.Error.WriteLine("       [--append] [--cases FILE [--block N]]");
+    Console.Error.WriteLine("       [--append] [--cases FILE [--block N]] [--window N [--keep K | --tree PERCENT]] [--prompt-products f16|int8]");
     Console.Error.WriteLine("  --bos: the first token of every window is replaced by BOS, as llama-perplexity does for a vocabulary that adds one.");
+    Console.Error.WriteLine("  --window N: the scored half runs as a drafted reply's verify windows of N rows (every row scored); --keep K: each window");
+    Console.Error.WriteLine("    keeps its first K rows and the next one starts after them, as when the drafts past them were refused.");
+    Console.Error.WriteLine("  --tree PERCENT: the windows hold that share of other tokens, each following any row before it: the text's rows lie among them,");
+    Console.Error.WriteLine("    as in a verify whose drafts branch, and are scored and kept (0: the same steps without branches).");
+    Console.Error.WriteLine("  --prompt-products f16|int8: how the prompt forward rounds the rows of its quantized products on ggml_metal, as the CLI's flag does.");
     Console.Error.WriteLine("  BACKEND: ggml_cuda | ggml_vulkan | ggml_cpu | ggml_metal | cuda | cpu | mlx; layer split / TP from");
     Console.Error.WriteLine("  TENSORSHARP_LAYER_SPLIT_DEGREE / TENSORSHARP_TP_DEGREE. Writes summary.json (complete=false until the");
     Console.Error.WriteLine("  end), targets.i32, nll.f64, topk_ids.i32, topk_lp.f32 (row-major, one row per scored position).");
@@ -31,6 +38,24 @@ int maxChunks = int.Parse(Opt("--chunks") ?? "20", CultureInfo.InvariantCulture)
 int topK = int.Parse(Opt("--topk") ?? "10", CultureInfo.InvariantCulture);
 int firstChunk = int.Parse(Opt("--first-chunk") ?? "0", CultureInfo.InvariantCulture);
 bool prefill = !args.Contains("--no-prefill");
+int window = int.Parse(Opt("--window") ?? "1", CultureInfo.InvariantCulture), keep = int.Parse(Opt("--keep") ?? Opt("--window") ?? "1", CultureInfo.InvariantCulture);
+if (window < 1 || keep < 1 || keep > window) { Console.Error.WriteLine("[tfnll] --window N and --keep K need 1 <= K <= N"); return 2; }
+// A recurrent layer keeps the state behind every row for windows of up to 16: of a wider one the rows are all kept.
+if (window > 16 && keep != window) { Console.Error.WriteLine("[tfnll] --keep K below N needs --window N <= 16"); return 2; }
+int tree = int.Parse(Opt("--tree") ?? "-1", CultureInfo.InvariantCulture);
+if (tree > 90 || (tree >= 0 && (window < 2 || keep != window))) { Console.Error.WriteLine("[tfnll] --tree PERCENT needs 0 <= PERCENT <= 90, --window N > 1 and no --keep"); return 2; }
+if (Opt("--prompt-products") is string products)
+{
+    // By name: a tree from before the switch builds this tool too (-p:TsTree).
+    Type? config = typeof(ModelBase).Assembly.GetType("TensorSharp.Models.PromptProductsConfig");
+    object?[] parsed = [products, null];
+    if (config?.GetMethod("TryParse")?.Invoke(null, parsed) is not true)
+    {
+        Console.Error.WriteLine($"[tfnll] --prompt-products {products}: " + (config == null ? "this tree has no such switch" : "f16 or int8"));
+        return 2;
+    }
+    config.GetMethod("Set")!.Invoke(null, [parsed[1]]);
+}
 BackendType backend = backendName switch
 {
     "ggml_cuda" => BackendType.GgmlCuda, "ggml_vulkan" => BackendType.GgmlVulkan, "ggml_cpu" => BackendType.GgmlCpu,
@@ -183,7 +208,7 @@ void Write(bool complete) => File.WriteAllText(summaryPath, JsonSerializer.Seria
     layer_split = Environment.GetEnvironmentVariable("TENSORSHARP_LAYER_SPLIT_DEGREE"), load_seconds = loadSw.Elapsed.TotalSeconds,
     text = Path.GetFileName(textPath), text_sha256 = Sha(File.ReadAllBytes(textPath)), text_tokens = ids.Count,
     text_token_ids_sha256 = Sha(IdBytes(ids)), ctx, bos, first_chunk = firstChunk, chunks_planned = chunks, prefill,
-    prefill_tokens = prefill ? first - 1 : 0, scored_per_chunk = ctx - first, topk = topK,
+    prefill_tokens = prefill ? first - 1 : 0, scored_per_chunk = ctx - first, topk = topK, window, keep, tree,
     ppl = scoredAll > 0 ? Math.Exp(nllAll / scoredAll) : (double?)null, nll_sum = nllAll, scored = scoredAll,
     top1_accuracy = scoredAll > 0 ? (double)top1All / scoredAll : (double?)null, all_finite = finite,
     seconds = priorSeconds + all.Elapsed.TotalSeconds, appended = append && priorSeconds > 0, env = envKeys, chunk_rows = chunkRows
@@ -191,24 +216,95 @@ void Write(bool complete) => File.WriteAllText(summaryPath, JsonSerializer.Seria
 Write(false);
 int vocab = model.Config.VocabSize;
 var idx = new int[topK]; var lp = new float[topK];
+var verifier = window > 1 ? model as ISpeculativeModel : null;
+if (window > 1 && verifier is not { SpeculationProfitable: true })
+{
+    Console.Error.WriteLine($"[tfnll] --window: {model.Config.Architecture} on {backendName} verifies no windows ({verifier?.SpeculationRefusal ?? "not a speculative model"})");
+    return 2;
+}
+var windowLogits = window > 1 ? new float[(long)window * vocab] : null;
+var branching = tree >= 0 ? model as IBatchedSpeculativeTarget : null;
+if (tree >= 0 && (branching == null || branching.BatchedSpecWindow(1) < window))
+{
+    Console.Error.WriteLine($"[tfnll] --tree: {model.Config.Architecture} on {backendName} verifies windows of {branching?.BatchedSpecWindow(1) ?? 0} rows for a request");
+    return 2;
+}
+long treeRows = 0, treeWindows = 0;
 for (int c = startChunk - firstChunk; c < chunks; c++)
 {
     var sw = Stopwatch.StartNew();
     model.ResetKVCache();
     int b = (firstChunk + c) * ctx;
     int start = 0;
-    if (prefill && first > 1)
+    double nll = 0; int scored = 0, top1 = 0;
+    if (branching != null) Branches(ids.GetRange(b, ctx).ToArray(), "chunk" + c, new Random(20261229 + c));
+    else if (prefill && first > 1)
     {
         model.ForwardPrompt(ids.GetRange(b, first - 1).ToArray());
         start = first - 1;
     }
-    double nll = 0; int scored = 0, top1 = 0;
-    for (int i = start; i < ctx - 1; i++)
+    for (int i = start; branching == null && i < ctx - 1;)
     {
-        float[] logits = model.Forward(new[] { ids[b + i] });
-        if (i + 1 < first) continue;
+        // The rows this forward scores: one, or a window's kept ones (the last window of a chunk is as wide as its tokens).
+        int rows = Math.Min(window, ctx - 1 - i), kept = Math.Min(keep, rows);
+        if (rows == 1)
+        {
+            float[] logits = model.Forward(new[] { ids[b + i] });
+            if (logits.Length != vocab) throw new InvalidOperationException("logit width " + logits.Length);
+            Score(logits, i);
+        }
+        else
+        {
+            verifier!.SpecSnapshotRecurrentState();
+            verifier.SpecForward(ids.GetRange(b + i, rows).ToArray(), null, windowLogits!, allLogitsRows: true);
+            for (int r = 0; r < kept; r++) Score(windowLogits.AsSpan(r * vocab, vocab), i + r);
+            verifier.SpecOnVerifyAccepted(kept - 1, rows);
+            if (kept < rows) verifier.SpecRewindCache(i + kept);
+        }
+        i += kept;
+    }
+    // The window as a request's of a batched step: the prompt in chunks, then steps of `window` rows in which the text goes on after
+    // its last row or a token from elsewhere in the text follows any row so far.
+    void Branches(int[] text, string id, Random random)
+    {
+        const int promptRows = 256;
+        var slots = (IUnifiedBatchModel)model;
+        slots.EnsureSequenceSlot(id, ctx + window);
+        for (int at = 0; at < first - 1; at += promptRows)
+            if (!slots.TryForwardUnified([id], [text[at..Math.Min(first - 1, at + promptRows)]], [at], new float[1][]))
+                throw new InvalidOperationException("--tree: a prompt step was refused");
+        float[]? scratch = null;
+        for (int at = first - 1; at + window < ctx;)
+        {
+            int[] tokens = new int[window], parents = new int[window];
+            var path = new List<int>();
+            (tokens[0], parents[0]) = (text[at], -1);
+            for (int r = 1; r < window; r++)
+            {
+                bool other = random.Next(100) < tree;
+                parents[r] = other ? random.Next(r) : path.Count == 0 ? 0 : path[^1];
+                tokens[r] = other ? text[random.Next(ctx)] : text[at + path.Count + 1];
+                if (!other) path.Add(r);
+            }
+            float[]? logits = windowLogits;
+            bool ran = tree > 0
+                ? branching.TryBatchedSpecVerifyTree([id], [at], window, tokens, parents, null, null, ref scratch, 0, out logits)
+                : branching.TryBatchedSpecVerifyLogits([id], [at], window, tokens, windowLogits!, null);
+            if (!ran) throw new InvalidOperationException($"--tree: a window of {window} rows at {at} was refused");
+            Score(logits.AsSpan(0, vocab), at);
+            for (int k = 0; k < path.Count; k++) Score(logits.AsSpan(path[k] * vocab, vocab), at + k + 1);
+            if (tree > 0) branching.CommitBatchedSpecVerifyTree([id], [at], [path.Count + 1], [[.. path]]);
+            else branching.CommitBatchedSpecVerify([id], [at], [window]);
+            at += path.Count + 1;
+            treeRows += path.Count + 1;
+            treeWindows++;
+        }
+        ((ISequenceStateStore)model).ReleaseSequenceState(id);
+    }
+    void Score(ReadOnlySpan<float> logits, int i)
+    {
+        if (i + 1 < first) return;
         int target = ids[b + i + 1];
-        if (logits.Length != vocab) throw new InvalidOperationException("logit width " + logits.Length);
         double max = double.NegativeInfinity;
         for (int v = 0; v < vocab; v++) if (logits[v] > max) max = logits[v];
         double sum = 0;
@@ -241,5 +337,6 @@ for (int c = startChunk - firstChunk; c < chunks; c++)
     Console.WriteLine($"[tfnll] chunk {c + 1}/{chunks} nll_sum={nll:R} ppl={Math.Exp(nll / scored):F6} top1={top1}/{scored} running_ppl={Math.Exp(nllAll / scoredAll):F6} ({all.Elapsed.TotalSeconds:F0}s)");
 }
 Write(true);
+if (treeWindows > 0) Console.WriteLine($"[tfnll] --tree {tree}: {treeWindows} windows of {window} rows, {(double)treeRows / treeWindows:F2} of them the text's");
 Console.WriteLine($"[tfnll] final ppl={Math.Exp(nllAll / scoredAll):F6} over {scoredAll} tokens in {chunks} chunks of {ctx}; top1={(double)top1All / scoredAll:F4}");
 return finite ? 0 : 1;

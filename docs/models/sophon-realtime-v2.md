@@ -247,8 +247,9 @@ The model has no engine of its own:
   user's speech and after the thought so far are kept, so a clause reads only what is new.
 - After each reply the conversation is read ahead, up to where the user's next turn begins. When that comes, only the
   turn itself is left to read.
-- On Apple GPUs a prompt's rows use the INT8 products of the Metal tensor API for this thinker, and the delta-net layers
-  of every Qwen 3.5-family model a kernel for whole prompts.
+- On Apple GPUs a prompt's rows use the INT8 products of the Metal tensor API for this thinker
+  (`--prompt-products f16` keeps them in floating point), and the delta-net layers of every Qwen 3.5-family model a
+  kernel for whole prompts.
 - `SophonSpeaker` speaks the clauses as they come, as for the [4B](sophon-realtime.md#how-it-runs).
 
 Sources: `Qwen35RuntimeModel.Sophon.cs`; `SophonRealtime*.cs`, `SophonThoughts.cs` and `SophonTurns.cs` in

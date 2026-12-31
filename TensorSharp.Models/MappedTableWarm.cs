@@ -97,6 +97,20 @@ namespace TensorSharp.Models
             });
         }
 
+        /// <summary>Read one byte of every page of a mapped table, so that the system takes its pages for used ones: those a file read put
+        /// into the page cache and nothing has asked for since are the first it gives up.</summary>
+        internal static unsafe void Touch(IntPtr table, long bytes, CancellationToken cancel)
+        {
+            long page = Environment.SystemPageSize;
+            int seen = 0;
+            for (long at = 0; at < bytes; at += page)
+            {
+                seen += Volatile.Read(ref *(byte*)(table + (nint)at));
+                if ((at / page & 1023) == 0 && cancel.IsCancellationRequested) return;
+            }
+            GC.KeepAlive(seen);
+        }
+
         /// <summary>The host's memory allowance in bytes - the memory cgroup's limit, else the physical memory (Linux) - or 0
         /// where it is unknown. Page cache is charged to the cgroup, so what a load reads counts against it.</summary>
         public static long HostMemoryAllowance()

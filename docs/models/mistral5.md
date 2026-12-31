@@ -144,25 +144,33 @@ effort and no drafter; llama.cpp ran with `-b 2048 -ub 2048`.
 
 | | TensorSharp | llama.cpp |
 |---|---|---|
-| Prompt of 2,000 tokens | 2,003 tok/s | 633 tok/s |
-| of 8,000 | 2,175 tok/s | 646 tok/s |
-| of 32,000 | 2,130 tok/s | 584 tok/s |
-| of 65,000 | 2,101 tok/s | 501 tok/s |
-| One reply | 66 tok/s | 51 tok/s |
-| 4 / 8 / 16 replies at once, together | 147 / 225 / 283 tok/s | 93 / 122 / 135 tok/s |
+| Prompt of 2,000 tokens | 2,404 tok/s | 633 tok/s |
+| of 8,000 | 2,566 tok/s | 646 tok/s |
+| of 32,000 | 2,406 tok/s | 584 tok/s |
+| of 65,000 | 2,351 tok/s | 501 tok/s |
+| One reply | 69 tok/s | 51 tok/s |
+| 4 / 8 / 16 replies at once, together | 151 / 230 / 330 tok/s | 93 / 122 / 135 tok/s |
 
 Replies of 1,000 tokens at the preset's sampling, in tok/s (mean of three seeds):
 
 | Prompt | Plain | DFlash2 (the preset) | MTP head |
 |---|---|---|---|
-| Code | 66 | 75 | 67 |
-| English prose | 66 | 71 | 64 |
-| Reasoning | 66 | 94 | 78 |
-| Chinese | 66 | 65 | 65 |
+| Code | 68 | 89 | 74 |
+| English prose | 68 | 82 | 72 |
+| Reasoning | 68 | 107 | 79 |
+| Chinese | 68 | 70 | 66 |
 
-[Splash](https://github.com/incoai/splash) 1.9.3, a Metal engine with kernels written for this model, is faster on prompts (2,614
-tok/s at 7,300 tokens) and with the same drafter: 99 to 176 tok/s on these four prompts with greedy sampling, against 69 to 100
-here. Without a drafter TensorSharp's step is the shorter one (14.9 ms against 17.5 ms).
+**Prompts round their rows to 8 bits here.** On a GPU with the Metal 4 tensor API (M5 and newer) the products of a prompt
+chunk with quantized weights take INT8 activations, one scale for every 32 inputs. The steps of a reply, verify windows
+included, never do. Over 55,296 tokens of real text behind prompts of 2,303 tokens the perplexity was 6.058 (6.056 with F16
+activations, 6.059 computed 8 rows at a time), and the same token was the likeliest one at 98.6% of the positions (99.0% with
+F16). `--prompt-products f16` turns the rounding off: a prompt of 7,300 tokens then takes 3.78 s instead of 2.84 s.
+
+[Splash](https://github.com/incoai/splash) 1.9.3, a Metal engine with kernels written for this model, is a little faster on
+prompts (2,570 tok/s at 7,300 tokens against 2,486 here) and faster with the same drafter: greedy requests to both servers ran
+at 144 tok/s there and 105 here on code, 117 and 78 on prose, 94 and 83 in Chinese, 148 and 115 on reasoning (means over 16,
+8, 8 and 6 prompts). On code a cycle there accepts 3.7 tokens in 25.8 ms, here 3.1 in 29.8 ms: a further row of a verify window
+costs 0.6 to 0.8 ms there and 1.6 to 2.0 ms here.
 
 On the CPU of this Mac the file decodes at 32 tok/s with `ggml_cpu` (prompts at 89 tok/s) and at 1 tok/s with the managed `cpu`
 backend.
@@ -255,7 +263,13 @@ The same tasks put to both servers on the A40, with greedy sampling and `low` ef
 | Replies in a given JSON schema | 60 of 60 | 60 of 60 |
 | Facts from documents of 8,000 to 130,000 tokens | 28 of 28 | 28 of 28 |
 
-Questions that join or count over several places of such a document mostly failed in both.
+Those answers about documents were limited to 48 tokens. The model reasons before it answers, so questions that join or count over
+several places of a document were cut off in both engines; every answer that was finished was right. With room for 1,024 tokens
+TensorSharp answered all 60 questions about documents of 8,000 and 32,000 tokens in English and Chinese (a third each look up a
+fact, follow a chain of two or three, and add up or count) and all 36 questions of two conversations about documents of 24,000
+tokens, on the M5 Pro with the preset. The other tasks there: 96 of 99, 30 of 31, 111 of 114 and 60 of 60. The agent task that
+failed asks for the sum of eight numbers, which the model forms without a tool. In six further rounds it failed three times, and
+every other task passed.
 
 Both engines agree on the tokens of 164 test texts. Synthetic checkpoints compare every backend with a reference in double
 precision written for the tests ([`NemoChonkReference`](../../InferenceWeb.Tests/NemoChonkReference.cs)).

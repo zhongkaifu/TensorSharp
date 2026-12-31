@@ -55,6 +55,10 @@ namespace TensorSharp.Runtime.Speculative
         public int LookupSteps { get; internal set; }
         public int LookupAccepted { get; internal set; }
 
+        /// <summary>Verify steps whose proposals branched (<see cref="DraftTree"/>): every proposal of the tree counts as drafted, the
+        /// ones the reply took as accepted.</summary>
+        public int TreeSteps { get; internal set; }
+
         public double AcceptanceRate => TokensDrafted > 0 ? (double)TokensAccepted / TokensDrafted : 0;
 
         // Wall-clock phase breakdown (Stopwatch ticks) so a slow speculative

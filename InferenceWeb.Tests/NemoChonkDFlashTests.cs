@@ -46,12 +46,16 @@ public sealed class NemoChonkDFlashTests : IDisposable
     }
 
     private string Target(BackendType backend = BackendType.Cpu)
-        => new NemoChonkSyntheticModelBuilder { Vocab = Vocab, EveryPick = backend == BackendType.GgmlVulkan }.Write(Path.Combine(_dir, "target.gguf"));
+        => new NemoChonkSyntheticModelBuilder { Vocab = Vocab, EveryPick = backend is BackendType.GgmlVulkan or BackendType.GgmlCuda }.Write(Path.Combine(_dir, "target.gguf"));
 
     /// <summary>A two-layer drafter over the mixers of blocks 2 and 4 (the trainer's layers 3 and 7) and the output matrix's row (14).</summary>
     private string Draft(string name = "draft", int[] taps = null, uint trainerLayers = TrainerLayers, string tap = "attn_input", Action<List<Kv>, List<SyntheticGguf.Tensor>> edit = null)
-        => Qwen4ExpSyntheticModelBuilder.WriteDFlash(Path.Combine(_dir, name + ".gguf"), blockSize: 5, hidden: Hidden, layers: 2, slidingWindow: 16, dflash2: true,
-            causal: true, targetLayers: taps ?? new[] { 3, 7, TrainerLayers }, vocab: Vocab, edit: (kv, tensors) =>
+        => WriteDraft(Path.Combine(_dir, name + ".gguf"), Vocab, blockSize: 5, slidingWindow: 16, taps, trainerLayers, tap, edit);
+
+    internal static string WriteDraft(string path, int vocab, int blockSize, int slidingWindow, int[] taps = null, uint trainerLayers = TrainerLayers, string tap = "attn_input",
+        Action<List<Kv>, List<SyntheticGguf.Tensor>> edit = null)
+        => Qwen4ExpSyntheticModelBuilder.WriteDFlash(path, blockSize: blockSize, hidden: Hidden, layers: 2, slidingWindow: slidingWindow, dflash2: true,
+            causal: true, targetLayers: taps ?? new[] { 3, 7, TrainerLayers }, vocab: vocab, edit: (kv, tensors) =>
             {
                 kv.RemoveAll(k => k.Key is "dflash.logit_scale" or "dflash.final_logit_softcapping");
                 if (trainerLayers > 0) kv.Add(new U32 { Key = "dflash.target_layer_count", V = trainerLayers });

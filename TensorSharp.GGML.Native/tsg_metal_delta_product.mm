@@ -4,6 +4,7 @@
 // See tsg_delta_product.h; the kernels are tsm/kernels/tsg_delta_product.metal.
 #include "tsg_delta_product.h"
 #include "tsg_metal_encoder.h"
+#include "tsg_metal_stream.h"
 #include "tsg_metal_step.h"
 #include "ggml_ops_internal.h"
 #include <algorithm>
@@ -21,7 +22,9 @@ namespace
     constexpr const char* kWho = "delta product";
     constexpr std::int64_t kKeys = tsg::kDeltaProductKeys, kValues = tsg::kDeltaProductValues, kUpdates = tsg::kDeltaProductUpdates, kTaps = tsg::kDeltaProductTaps;
     constexpr std::int64_t kBlock = 16;               // a prompt's tokens a block (tsg_delta_product.metal)
-    constexpr std::int64_t kPass = 32;                // the blocks of a prompt's pass; two passes are in flight
+    // The blocks of a prompt's pass; two passes are in flight. Few, as each kernel then finds what the one before it made in the GPU's caches:
+    // 4,096 rows of 24 heads take 3.75 ms on an M5 Pro at 3 to 8 blocks, 5 ms at 32.
+    constexpr std::int64_t kPass = 4;
     constexpr std::size_t kSequences = 64;            // of a dispatch
     constexpr NSUInteger kGroups = 8, kLanes = 32;
 
@@ -33,14 +36,15 @@ namespace
     };
     struct Sequence
     {
-        std::uint64_t window, state, saved, history;
+        std::uint64_t window, state, saved, history, follows;
         std::uint32_t first, rows, saved_rows, kept;
     };
-    static_assert(sizeof(Args) == 52 && sizeof(Sequence) == 48 && kSequences * sizeof(Sequence) <= 4096, "tsg_delta_product.metal");
+    static_assert(sizeof(Args) == 52 && sizeof(Sequence) == 56 && kSequences * sizeof(Sequence) <= 4096, "tsg_delta_product.metal");
 
     enum Kernel
     {
-        ROWS, WINDOW_8, WINDOW_16, FOLD, INPUTS_F32, INPUTS_F16, HISTORY_F32, HISTORY_F16, SCAN, OUTPUTS_F32, OUTPUTS_F16, OUTPUTS_F32_HALVES, OUTPUTS_F16_HALVES
+        ROWS, WINDOW_8, WINDOW_16, FOLD, INPUTS_F32, INPUTS_F16, HISTORY_F32, HISTORY_F16, SCAN, OUTPUTS_F32, OUTPUTS_F16, OUTPUTS_F32_HALVES, OUTPUTS_F16_HALVES,
+        WINDOW_8_TREE, WINDOW_16_TREE, FOLD_TREE
     };
 
     struct State
@@ -50,8 +54,9 @@ namespace
                                          { "tsg_dp_step_rows", "tsg_dp_step_window_8", "tsg_dp_step_window_16", "tsg_dp_step_fold", "tsg_dp_prompt_inputs_f32",
                                            "tsg_dp_prompt_inputs_f16", "tsg_dp_prompt_window_f32", "tsg_dp_prompt_window_f16", "tsg_dp_prompt_scan",
                                            "tsg_dp_prompt_outputs_f32", "tsg_dp_prompt_outputs_f16", "tsg_dp_prompt_outputs_f32_halves",
-                                           "tsg_dp_prompt_outputs_f16_halves" },
+                                           "tsg_dp_prompt_outputs_f16_halves", "tsg_dp_step_window_8_tree", "tsg_dp_step_window_16_tree", "tsg_dp_step_fold_tree" },
                                          kGroups * kLanes, kLanes, "delta-product layers run as ggml's ops" };
+        id<MTLBuffer> paths = nil;   // what the last commit without a node kept (outside a stream it has ended when the next one comes)
         std::atomic<std::int64_t> nodes{0};
     };
     State& state() { static State s; return s; }
@@ -102,7 +107,8 @@ namespace
     {
         const tsg_delta_product_sequence* layer;
         std::int64_t first;
-        ggml_metal_buffer_id window{}, state{}, saved{}, history{};
+        ggml_metal_buffer_id window{}, state{}, saved{}, history{}, follows{};
+        std::size_t follows_bytes = 0;
         Member(const tsg_delta_product_sequence& l, std::int64_t row) : layer(&l), first(row)
         {
             window = cells(l.window);
@@ -110,7 +116,11 @@ namespace
             if (!l.is_window()) return;
             saved = cells(l.saved);
             history = cells(l.history);
+            if (l.follows == nullptr) return;
+            follows = tsg::metal::bytes_of(l.follows, kWho);
+            follows_bytes = ggml_nbytes(l.follows);
         }
+        bool branches() const { return follows.metal != nullptr; }
         // Its window and state, and its planes.
         void live(std::int64_t heads, std::vector<tsg::metal::Range>& to) const
         {
@@ -122,7 +132,20 @@ namespace
             to.push_back(tsg::metal::range_of(saved, floats((channels_of(heads) + (1 + kUpdates) * heads) * layer->saved_rows)));
             to.push_back(tsg::metal::range_of(history, floats((3 + layer->rows) * channels_of(heads))));
         }
+        // What its rows follow, where they branch.
+        void order(std::vector<tsg::metal::Range>& to) const
+        {
+            if (branches()) to.push_back(tsg::metal::range_of(follows, follows_bytes));
+        }
     };
+
+    // Whether the windows of a node branch: all of them, or none.
+    bool branches(const std::vector<Member>& windows)
+    {
+        const std::size_t n = static_cast<std::size_t>(std::count_if(windows.begin(), windows.end(), [](const Member& m) { return m.branches(); }));
+        if (n != 0 && n != windows.size()) throw std::runtime_error("windows of which some branch");
+        return n != 0;
+    }
 
     API_AVAILABLE(macos(13.0), ios(16.0))
     void bind_table(id<MTLComputeCommandEncoder> enc, const std::vector<Member>& members, std::size_t from, std::size_t count, NSUInteger index)
@@ -133,8 +156,8 @@ namespace
         {
             const Member& m = members[from + i];
             table[i] = { address(m.window), address(m.state), m.saved.metal != nullptr ? address(m.saved) : 0, m.history.metal != nullptr ? address(m.history) : 0,
-                         static_cast<std::uint32_t>(m.first), static_cast<std::uint32_t>(m.layer->rows), static_cast<std::uint32_t>(m.layer->saved_rows),
-                         static_cast<std::uint32_t>(m.layer->kept) };
+                         m.branches() ? address(m.follows) : 0, static_cast<std::uint32_t>(m.first), static_cast<std::uint32_t>(m.layer->rows),
+                         static_cast<std::uint32_t>(m.layer->saved_rows), static_cast<std::uint32_t>(m.layer->kept) };
         }
         [enc setBytes:table length:count * sizeof(Sequence) atIndex:index];
     }
@@ -178,9 +201,10 @@ namespace
             ranges[i] = range_of(operands[i], ggml_nbytes(t));
         }
         const ggml_metal_buffer_id out = bytes_of(node, kWho);
-        const auto out_rows = [&](std::int64_t first, std::int64_t count) { return range_of(at(out, floats(first * V)), floats(count * V)); };
+        const auto out_rows = [&](std::int64_t first, std::int64_t count) { return range_from(out, floats(first * V), floats(count * V)); };
 
         // The rows of their own, and the verify windows.
+        const bool tree = branches(windows);
         for (const bool window : { false, true })
         {
             const std::vector<Member>& members = window ? windows : singles;
@@ -192,10 +216,11 @@ namespace
                 {
                     members[i].live(heads, window ? reads : writes);
                     if (window) members[i].planes(heads, writes);
+                    members[i].order(reads);
                     writes.push_back(out_rows(members[i].first, members[i].layer->rows));
                 }
                 id<MTLComputeCommandEncoder> enc = node_encoder().next(dev, reads, writes);
-                [enc setComputePipelineState:s.pipelines[!window ? ROWS : widest <= 8 ? WINDOW_8 : WINDOW_16]];
+                [enc setComputePipelineState:s.pipelines[!window ? ROWS : widest <= 8 ? tree ? WINDOW_8_TREE : WINDOW_8 : tree ? WINDOW_16_TREE : WINDOW_16]];
                 [enc setBytes:&args length:sizeof(args) atIndex:0];
                 for (int i = 0; i < 10; i++) bind(enc, operands[i], 1 + i);
                 bind_table(enc, members, from, count, 11);
@@ -246,9 +271,10 @@ namespace
         };
         const auto inputs = [&](const Unit& u) {
             const Args a = args_of(u);
-            const ggml_metal_buffer_id window = u.m->window;
+            // The first block alone reads the window. Later ones would wait for the kernel that writes it (history).
+            const ggml_metal_buffer_id window = u.block == 0 ? u.m->window : operand(u, 0);
             id<MTLComputeCommandEncoder> enc = node_encoder().next(dev, { ranges[0], ranges[1], ranges[2], ranges[4], ranges[5], ranges[6], ranges[7], ranges[8],
-                range_of(window, floats(3 * channels)) }, { slot_range(u, 0), slot_range(u, 1), slot_range(u, 2) });
+                u.block == 0 ? range_of(window, floats(3 * channels)) : ranges[0] }, { slot_range(u, 0), slot_range(u, 1), slot_range(u, 2) });
             [enc setComputePipelineState:s.pipelines[INPUTS_F32]];
             [enc setBytes:&a length:sizeof(a) atIndex:0];
             for (int i = 0; i < 3; i++) bind(enc, operand(u, i), 1 + i);
@@ -268,7 +294,7 @@ namespace
             for (int part = 0; part < 3; part++) bind(enc, slot(u, part), 1 + part);
             bind(enc, u.m->state, 4);
             bind(enc, slot(u, 3), 5);
-            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(8 * heads), 1, 1) threadsPerThreadgroup:MTLSizeMake(kLanes, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(8 * heads), 1, 1) threadsPerThreadgroup:MTLSizeMake(2 * kLanes, 1, 1)];
         };
         const auto history = [&](const Unit& u) {
             const Args a = args_of(u);
@@ -283,14 +309,15 @@ namespace
         const auto outputs = [&](const Unit& u) {
             const Args a = args_of(u);
             const std::int64_t first = u.m->first + u.block * kBlock, count = std::min<std::int64_t>(u.m->layer->rows - u.block * kBlock, u.blocks * kBlock);
-            id<MTLComputeCommandEncoder> enc = node_encoder().next(dev, { slot_range(u, 3), ranges[3], ranges[9] }, { out_rows(first, count) });
+            const ggml_metal_buffer_id y = at(out, floats(u.m->first * V));
+            id<MTLComputeCommandEncoder> enc = node_encoder().next(dev, { slot_range(u, 3), ranges[3], ranges[9] }, { range_from(y, floats((first - u.m->first) * V), floats(count * V)) });
             [enc setComputePipelineState:s.pipelines[OUTPUTS_F32]];
             [enc setBytes:&a length:sizeof(a) atIndex:0];
             bind(enc, slot(u, 3), 1);
             bind(enc, operand(u, 3), 2);
             bind(enc, operands[9], 3);
-            bind(enc, at(out, floats(u.m->first * V)), 4);
-            bind(enc, out, 5);   // (a scale is a half row's)
+            bind(enc, y, 4);
+            bind(enc, y, 5);   // (a scale is a half row's)
             [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(heads), static_cast<NSUInteger>(u.blocks), 1) threadsPerThreadgroup:MTLSizeMake(2 * kLanes, 1, 1)];
         };
         for (const Unit& u : waves[0]) inputs(u);
@@ -307,19 +334,43 @@ namespace
         for (const Unit& u : waves.back()) outputs(u);
     }
 
+    // `paths`: the rows that the windows with a path keep (a commit without a node).
     API_AVAILABLE(macos(13.0), ios(16.0))
-    void run_commit(State& s, ggml_metal_device_t dev, const tsg_delta_product& d, const tsg_dsv4_fused_desc& desc)
+    void run_commit(State& s, ggml_metal_device_t dev, const tsg_delta_product& d, float key_eps, const std::vector<std::int32_t>& paths = {})
     {
         using namespace tsg::metal;
         std::vector<Member> members;
+        bool along = false;
         for (const tsg_delta_product_sequence& l : d.sequences)
         {
             if (!l.is_window() || l.kept < 1 || l.kept > l.rows || l.rows > l.saved_rows) throw std::runtime_error("a commit of other rows");
             members.emplace_back(l, 0);
+            along |= l.path >= 0;
         }
+        if (along)
+        {
+            // The first rows of the windows that keep those are a path as well.
+            std::vector<std::int32_t> rows = paths;
+            const std::size_t given = rows.size();
+            for (std::int32_t r = 0; r < tsg::kDeltaProductWindow; r++) rows.push_back(r);
+            s.paths = [(__bridge id<MTLDevice>) ggml_metal_device_get_obj(dev) newBufferWithBytes:rows.data() length:rows.size() * sizeof(std::int32_t)
+                                                                                           options:MTLResourceStorageModeShared];
+            if (s.paths == nil) throw std::runtime_error("no room for the kept rows");
+            tsg::metal_stream_keep((__bridge void*) s.paths);
+            for (Member& m : members)
+            {
+                const std::size_t from = m.layer->path >= 0 ? static_cast<std::size_t>(m.layer->path) : given, kept = static_cast<std::size_t>(m.layer->kept);
+                if (m.branches() || kept > static_cast<std::size_t>(tsg::kDeltaProductWindow) || (m.layer->path >= 0 && from + kept > given))
+                    throw std::runtime_error("a commit of other paths");
+                m.follows.metal = (__bridge void*) s.paths;
+                m.follows.offs = from * sizeof(std::int32_t);
+                m.follows_bytes = kept * sizeof(std::int32_t);
+            }
+        }
+        const bool tree = branches(members);
         Args args{};
         args.heads = static_cast<std::uint32_t>(d.heads);
-        args.key_eps = desc.f1;
+        args.key_eps = key_eps;
         for (std::size_t from = 0; from < members.size(); from += kSequences)
         {
             const std::size_t count = std::min(kSequences, members.size() - from);
@@ -327,13 +378,40 @@ namespace
             for (std::size_t i = from; i < from + count; i++)
             {
                 members[i].planes(d.heads, reads);
+                members[i].order(reads);
                 members[i].live(d.heads, writes);
             }
             id<MTLComputeCommandEncoder> enc = node_encoder().next(dev, reads, writes);
-            [enc setComputePipelineState:s.pipelines[FOLD]];
+            [enc setComputePipelineState:s.pipelines[tree ? FOLD_TREE : FOLD]];
             [enc setBytes:&args length:sizeof(args) atIndex:0];
             bind_table(enc, members, from, count, 1);
             [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(d.heads), count, 1) threadsPerThreadgroup:MTLSizeMake(kLanes * kGroups, 1, 1)];
+        }
+    }
+
+    // `encode` puts a node's kernels behind what is encoded; false, with the last error, where it could not.
+    template <class Encode>
+    bool encoded(ggml_backend* backend, Encode encode)
+    {
+        State& s = state();
+        try
+        {
+            std::lock_guard<std::mutex> lock(s.mu);
+            ggml_metal_device_t dev = tsg::metal::device_of(backend);
+            @autoreleasepool
+            {
+                if (dev == nullptr || !s.pipelines.ready(dev)) throw std::runtime_error("the kernels are not available");
+                encode(s, dev);
+                tsg::metal::node_encoder().encoded();
+                s.nodes.fetch_add(1, std::memory_order_relaxed);
+            }
+            return true;
+        }
+        catch (const std::exception& e)
+        {
+            tsg::set_last_error(std::string(kWho) + ": " + e.what());
+            std::fprintf(stderr, "[%s] %s\n", kWho, e.what());
+            return false;
         }
     }
 }
@@ -357,35 +435,26 @@ std::int64_t metal_delta_product_rows(const tsg_delta_product& step)
 
 bool metal_delta_product_run(ggml_backend* backend, ggml_tensor* node, bool wait)
 {
-    State& s = state();
-    try
-    {
-        const tsg_dsv4_fused_desc* desc = metal::own_desc(node);
+    const tsg_dsv4_fused_desc* desc = metal::own_desc(node);
+    const bool ok = encoded(backend, [&](State& s, ggml_metal_device_t dev) {
         if (desc == nullptr || desc->object == nullptr || (desc->kind != TSG_DELTA_PRODUCT && desc->kind != TSG_DELTA_PRODUCT_COMMIT))
             throw std::runtime_error("not one of its nodes");
         const auto& d = *static_cast<const tsg_delta_product*>(desc->object);
-        std::lock_guard<std::mutex> lock(s.mu);
-        ggml_metal_device_t dev = metal::device_of(backend);
-        @autoreleasepool
+        if (@available(macOS 13.0, iOS 16.0, *))
         {
-            if (dev == nullptr || !s.pipelines.ready(dev)) throw std::runtime_error("the kernels are not available");
-            if (@available(macOS 13.0, iOS 16.0, *))
-            {
-                if (desc->kind == TSG_DELTA_PRODUCT) run_layer(s, dev, node, d, *desc);
-                else run_commit(s, dev, d, *desc);
-            }
-            metal::node_encoder().encoded();
-            s.nodes.fetch_add(1, std::memory_order_relaxed);
+            if (desc->kind == TSG_DELTA_PRODUCT) run_layer(s, dev, node, d, *desc);
+            else run_commit(s, dev, d, desc->f1);
         }
-    }
-    catch (const std::exception& e)
-    {
-        set_last_error(std::string(kWho) + ": " + e.what());
-        std::fprintf(stderr, "[%s] %s\n", kWho, e.what());
-        return false;
-    }
-    if (wait) metal::node_encoder().wait();
-    return !(wait && metal::node_encoder().failed());
+    });
+    if (ok && wait) metal::node_encoder().wait();
+    return ok && !(wait && metal::node_encoder().failed());
+}
+
+bool metal_delta_product_commit(ggml_backend* backend, const tsg_delta_product& windows, float key_eps, const std::vector<std::int32_t>& paths)
+{
+    return encoded(backend, [&](State& s, ggml_metal_device_t dev) {
+        if (@available(macOS 13.0, iOS 16.0, *)) run_commit(s, dev, windows, key_eps, paths);
+    });
 }
 
 std::int64_t metal_delta_product_nodes() { return state().nodes.load(std::memory_order_relaxed); }

@@ -147,13 +147,16 @@ private:
 
 // Whether a kernel that looks where this device keeps a cooperative matrix's elements finds them where the kernels beside it expect
 // them: it counts what lies elsewhere in buffer(0), in one threadgroup of one simdgroup. Throws when it does not run.
+// In a queue of its own: ggml's runs command buffers in their order, and behind a graph that is being encoded there (its buffer has
+// its place, tsg_metal_stream.h) this one would be waited for without end.
 inline bool probe_passes(ggml_metal_device_t dev, id<MTLComputePipelineState> probe, NSUInteger threads = 32)
 {
     id<MTLDevice> device = (__bridge id<MTLDevice>) ggml_metal_device_get_obj(dev);
     id<MTLBuffer> wrong = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
     if (wrong == nil) throw std::runtime_error("no memory");
     *static_cast<std::uint32_t*>(wrong.contents) = 0;
-    id<MTLCommandBuffer> commands = [(__bridge id<MTLCommandQueue>) ggml_metal_device_get_queue(dev) commandBuffer];
+    id<MTLCommandBuffer> commands = [[device newCommandQueue] commandBuffer];
+    if (commands == nil) throw std::runtime_error("no queue for the layout probe");
     id<MTLComputeCommandEncoder> enc = [commands computeCommandEncoder];
     [enc setComputePipelineState:probe];
     [enc setBuffer:wrong offset:0 atIndex:0];
@@ -167,6 +170,9 @@ inline bool probe_passes(ggml_metal_device_t dev, id<MTLComputePipelineState> pr
 }
 
 // Buffers a kernel reaches through device addresses in its argument tables: each is made resident for the encoder once.
+// (tsg_metal_encoder.mm) A kernel reads or writes memory at that offset through an address: known to the nodes' encoder where `enc` is its.
+void address_taken(id<MTLComputeCommandEncoder> enc, void* buffer, std::size_t offset);
+
 class Addresses
 {
 public:
@@ -182,6 +188,7 @@ public:
             if (count_ < kKept) used_[count_++] = buffer;
             [enc_ useResource:buffer usage:usage_];
         }
+        address_taken(enc_, r.metal, r.offs);
         return buffer.gpuAddress + r.offs;
     }
 

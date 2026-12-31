@@ -4,6 +4,7 @@
 // See tsg_metal_w4a8.h. Uses ggml-metal's unchanged device helpers at the build revision (its MTLDevice, its command queue, a
 // tensor's MTLBuffer), as tsg_metal_w8a8.mm does; the kernels are tsm/kernels/tsg_w4a8.metal.
 #include "tsg_metal_w4a8.h"
+#include "tsg_metal_common.h"
 #include "tsg_metal_stream.h"
 #include "tsg_int4_groups.h"
 #include "ggml_ops_dsv4_fused.h"
@@ -30,7 +31,8 @@
 namespace
 {
     constexpr int kBand = 16;        // tsg_w4a8_wide's row tiles that run together
-    constexpr int kSplitRows = 64;   // to here a 32-token tile over the groups' shares, beyond it whole tiles, 2 x 2 of them
+    constexpr int kSplitRows = 64;   // to here a 32-token tile over the groups' shares, beyond it whole tiles
+    constexpr int kTiles = 4;        // of 32 tokens, a threadgroup of tsg_w4a8_tiles
 
     // tsg_w4a8.metal's argument block, byte for byte.
     struct Args { std::int32_t M, N, K, ld_x, ld_y, band, ld_up; };
@@ -54,6 +56,9 @@ namespace
         id<MTLDevice> device = nil;
         id<MTLLibrary> library = nil;
         int library_state = 0;   // 0 untried, 1 ready, -1 not here
+        int tiles_state = 0;     // tsg_w4a8_tiles, the same: asked as a graph is built (metal_w4a8_available)
+        int test_room = 0;       // the state of tsg::metal::test_room() that tiles_state holds for
+        std::atomic<long> tiled{0};
         std::map<std::string, id<MTLComputePipelineState>> pipelines;
         Mem scratch;   // the tokens' codes [T, K] and heads [T, K / 256] (tsg_a8_groups)
         // The open encoder of consecutive products, in the graph's stream (tsg_metal_stream.h) or a command buffer of its own
@@ -85,6 +90,7 @@ namespace
         s.pipelines.clear();
         s.library = nil;
         s.library_state = -1;
+        s.tiles_state = 0;
         NSString* name = device.name;
         const bool recent = [name containsString:@"M5"] || [name containsString:@"M6"] || [name containsString:@"A19"]
             || [name containsString:@"A20"];
@@ -118,6 +124,30 @@ namespace
             throw std::runtime_error(std::string("w4a8: pipeline ") + name + ": " + (error ? error.localizedDescription.UTF8String : "?"));
         s.pipelines[name] = p;
         return p;
+    }
+
+    // Whether tsg_w4a8_tiles finds the operands' elements where it looks for them: where a cooperative matrix keeps them is the device's
+    // choice. tsg_w4a8_wide asks for each one's place and runs everywhere. Compiles kernels and waits for the device: not while a graph
+    // is encoded. Under s.mu.
+    void ask_for_tiles(State& s, ggml_metal_device_t dev)
+    {
+        if (const int room = tsg::metal::test_room().changes.load(std::memory_order_acquire); room != s.test_room)
+        {
+            s.test_room = room;   // (another GPU, to a test)
+            s.tiles_state = 0;
+        }
+        if (s.tiles_state != 0) return;
+        s.tiles_state = -1;
+        try
+        {
+            const bool room = tsg::metal::room_of("tsg_w4a8_tiles", pipeline(s, "tsg_w4a8_tiles")) >= 32 * kTiles
+                && pipeline(s, "tsg_a8_tiles").maxTotalThreadsPerThreadgroup >= 256 && pipeline(s, "tsg_a8_gated_tiles").maxTotalThreadsPerThreadgroup >= 256;
+            if (room && tsg::metal::probe_passes(dev, pipeline(s, "tsg_w4a8_layout"))) s.tiles_state = 1;
+        }
+        catch (const std::exception& e)
+        {
+            std::fprintf(stderr, "[int4 products] %s: prompts keep the kernel before.\n", e.what());
+        }
     }
 
     void grow(ggml_backend_t backend, Mem& m, std::size_t need, const char* what)
@@ -215,7 +245,9 @@ bool metal_w4a8_available(ggml_backend* backend)
     std::lock_guard<std::mutex> lock(s.mu);
     @autoreleasepool
     {
-        return library_ready(s, (__bridge id<MTLDevice>) ggml_metal_device_get_obj(dev));
+        if (!library_ready(s, (__bridge id<MTLDevice>) ggml_metal_device_get_obj(dev))) return false;
+        ask_for_tiles(s, dev);
+        return true;
     }
 }
 
@@ -242,8 +274,9 @@ bool metal_w4a8_run(ggml_backend* backend, ggml_tensor* node, bool wait)
         {
             if (!library_ready(s, (__bridge id<MTLDevice>) ggml_metal_device_get_obj(dev)))
                 throw std::runtime_error("w4a8: the kernels are not available");
-            // A tile's rows at least: a short window's last rows are read (and dropped).
-            const std::int64_t held = std::max<std::int64_t>(M, 32);
+            const bool tiles = M > kSplitRows && s.tiles_state > 0, wide = !tiles && M > kSplitRows && N % 64 == 0;
+            // A tile's rows at least, and a prompt's to the last tile's end: what lies behind the last token is read (and dropped).
+            const std::int64_t held = tiles ? (M + 31) / 32 * 32 : std::max<std::int64_t>(M, 32);
             const std::size_t heads_at = aligned(static_cast<std::size_t>(held * K));
             const std::size_t need = heads_at + static_cast<std::size_t>(held * G) * 2 * sizeof(float);
             if (s.scratch.bytes < need)
@@ -274,13 +307,14 @@ bool metal_w4a8_run(ggml_backend* backend, ggml_tensor* node, bool wait)
             {
                 // The products before may still read the codes, or have written these activations.
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                [enc setComputePipelineState:pipeline(s, up != nullptr ? "tsg_a8_gated_groups" : "tsg_a8_groups")];
+                [enc setComputePipelineState:pipeline(s, tiles ? (up != nullptr ? "tsg_a8_gated_tiles" : "tsg_a8_tiles")
+                                                               : (up != nullptr ? "tsg_a8_gated_groups" : "tsg_a8_groups"))];
                 bind(enc, tensor_id(x), 0);
                 bind(enc, codes, 1);
                 bind(enc, heads, 2);
                 [enc setBytes:&a length:sizeof(a) atIndex:3];
                 bind(enc, tensor_id(up != nullptr ? up : x), 4);
-                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(M), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(tiles ? held : M), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 s.held_x = x->data;
                 s.held_up = up_data;
@@ -288,17 +322,26 @@ bool metal_w4a8_run(ggml_backend* backend, ggml_tensor* node, bool wait)
                 s.held_K = K;
                 s.held_ld = ld_x;
             }
-            const bool wide = M > kSplitRows && N % 64 == 0;
             const std::int64_t tm = M == 1 ? 1 : wide ? 64 : M <= 16 ? 16 : 32, tn = wide ? 64 : 32;
-            [enc setComputePipelineState:pipeline(s, M == 1 ? "tsg_w4a8_one" : wide ? "tsg_w4a8_wide" : tm == 16 ? "tsg_w4a8_16" : "tsg_w4a8_32")];
+            [enc setComputePipelineState:pipeline(s, M == 1 ? "tsg_w4a8_one" : tiles ? "tsg_w4a8_tiles" : wide ? "tsg_w4a8_wide" : tm == 16 ? "tsg_w4a8_16" : "tsg_w4a8_32")];
             bind(enc, codes, 0);
             bind(enc, region(w->buffer, ggml_backend_buffer_get_base(w->buffer), w->bytes), 1);
             bind(enc, tensor_id(node), 2);
             bind(enc, heads, 3);
             [enc setBytes:&a length:sizeof(a) atIndex:4];
-            [enc setThreadgroupMemoryLength:wide ? 16 : static_cast<NSUInteger>(4 * tm * 32) * sizeof(float) atIndex:0];
-            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((N / tn) * ((M + tm - 1) / tm)), 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            if (tiles)
+            {
+                s.tiled++;
+                [enc setThreadgroupMemoryLength:kTiles * 32 * 2 * sizeof(float) atIndex:0];
+                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((M + 32 * kTiles - 1) / (32 * kTiles)), static_cast<NSUInteger>(N / 32), 1)
+                    threadsPerThreadgroup:MTLSizeMake(32 * kTiles, 1, 1)];
+            }
+            else
+            {
+                [enc setThreadgroupMemoryLength:wide ? 16 : static_cast<NSUInteger>(4 * tm * 32) * sizeof(float) atIndex:0];
+                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((N / tn) * ((M + tm - 1) / tm)), 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
             if (node->data == s.held_x || node->data == s.held_up) s.held_x = nullptr;   // the result took the memory of the tokens it held
             if (!s.said_running)
             {
@@ -351,4 +394,6 @@ void metal_w4a8_release_scratch()
     std::lock_guard<std::mutex> lock(s.mu);
     s.scratch.free();
 }
+
+long metal_w4a8_tiled() { return state().tiled.load(std::memory_order_relaxed); }
 } // namespace tsg

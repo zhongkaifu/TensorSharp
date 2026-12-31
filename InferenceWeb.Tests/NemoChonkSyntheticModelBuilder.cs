@@ -59,8 +59,9 @@ internal sealed class NemoChonkSyntheticModelBuilder
     public int Seed { get; init; }
 
     /// <summary>Every expert and every cell is picked, so the logits follow a product's rounding smoothly: for tests that compare greedy streams on
-    /// ggml_vulkan. Its products of several rows round their operands to half precision (cooperative matrices), a lone row's do not, and these random
-    /// checkpoints make a thousandfold of that: a near-tied expert or cell then goes the other way, and the stream with it. Which experts and cells a step
+    /// ggml_vulkan, ggml_metal and ggml_cuda. Products of several rows round their operands to half precision on the first two (cooperative matrices; on
+    /// Metal those of more than 8 rows of routed experts and of more than 16 rows of any matrix, ggml's kernels like TensorSharp's), and on ggml_cuda
+    /// they sum in another order than a lone row's, as the GPU's generation has them, and these random checkpoints make a thousandfold of that: a near-tied expert or cell then goes the other way, and the stream with it. Which experts and cells a step
     /// picks is the business of the tests against <see cref="NemoChonkReference"/>, over tokens that decide it.</summary>
     public bool EveryPick
     {

@@ -72,6 +72,12 @@ namespace TensorSharp.Runtime.Speculative
         /// by them alone).</summary>
         internal bool LookupDisabledForTests { get; init; }
 
+        /// <summary>Tests: a block drafter's proposals are its chain alone, never a <see cref="DraftTree"/>.</summary>
+        internal bool TreesDisabledForTests { get; init; }
+
+        /// <summary>Tests: a block drafter proposes its likeliest tokens to a reply that samples as well, as TS_SPEC_NOISE=0 does.</summary>
+        internal bool DrawNoiseDisabledForTests { get; init; }
+
         /// <summary>Default draft window: 8. A confidence gate stops drafting at
         /// the first low-confidence token, so a longer window only extends
         /// confident streaks - measured 1.21x vs 1.08x (window 4) on

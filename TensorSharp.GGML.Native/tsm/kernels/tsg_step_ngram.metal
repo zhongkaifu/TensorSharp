@@ -6,9 +6,9 @@
 //   score = <normed k, normed x> / sqrt(n),   gate = sigmoid(sign(score) sqrt(max(|score|, floor))),   u = normed(v gate),
 //   x + v gate + silu(sum over the taps i of tap_i * u of the row (taps - 1 - i) * distance before).
 // The rows before a sequence's first in the step are its history, kept as u. v gate is v up to a factor, and so is its norm: a row's gate
-// and the factor of its u are all that the second pass needs of the first. That one writes the new streams, and from the same values what
-// the next read makes of them first (tsg_step_rows.metal, tsg_rows_hc_write_normed); beside it the rows go that will be the history.
-struct TsgNgramArgs { uint n, hc, first, rows, taps, distance, past; float eps, floor, next_eps; };
+// and the factor of its u are all that the second pass needs of the first. That one writes the new streams; beside it the rows go that will
+// be the history.
+struct TsgNgramArgs { uint n, hc, first, rows, taps, distance, past; float eps, floor; };
 
 static inline float4 tsg_ngram_four(device const float* p) { return float4(*(device const packed_float4*)p); }
 
@@ -37,54 +37,24 @@ kernel void tsg_ngram_gates(constant TsgNgramArgs& a [[buffer(0)]], device const
     gates[stream] = float2(gate, gate / sqrt(gate * gate * (sums.w / n) + a.eps));
 }
 
-// The rows of one sequence, those of the step from `first` on: one stream of a row a threadgroup of 256, `Q` quads of it a thread.
-template <ushort Q>
+// The rows of one sequence, those of the step from `first` on, four floats of one a thread.
 kernel void tsg_ngram_rows(constant TsgNgramArgs& a [[buffer(0)]], device const float* x [[buffer(1)]], device const float* value [[buffer(2)]],
                            device const float2* gates [[buffer(3)]], device const float* gamma [[buffer(4)]], device const float* taps [[buffer(5)]],
-                           device const float* past [[buffer(6)]], device float* out [[buffer(7)]], device const float* next [[buffer(8)]], device half* normed [[buffer(9)]],
-                           threadgroup float* parts [[threadgroup(0)]], uint2 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
-                           ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
+                           device const float* past [[buffer(6)]], device float* out [[buffer(7)]], uint2 at [[thread_position_in_grid]])
 {
-    const uint t = a.first + tg.y, width = a.hc * a.n;
-    const ulong stream = (ulong(t) * a.hc + tg.x) * a.n;
-    const float gate = gates[t * a.hc + tg.x].x;
-    float4 v[Q];
-    float sum = 0.0f;
-#pragma unroll
-    for (ushort q = 0; q < Q; ++q)
+    const uint t = a.first + at.y, width = a.hc * a.n, channel = at.x * 4, stream = channel / a.n, i = channel - stream * a.n;
+    const float4 scale = tsg_ngram_four(gamma + channel);
+    float4 c = 0.0f;
+    for (uint k = 0; k < a.taps; ++k)
     {
-        const uint i = uint(tid) * 4 + 1024 * q, channel = tg.x * a.n + i;
-        if (i >= a.n) continue;
-        const float4 scale = tsg_ngram_four(gamma + channel);
-        float4 c = 0.0f;
-        for (uint k = 0; k < a.taps; ++k)
-        {
-            const uint back = (a.taps - 1 - k) * a.distance;
-            const float4 u = tg.y >= back ? tsg_ngram_four(value + ulong(t - back) * a.n + i) * gates[(t - back) * a.hc + tg.x].y * scale
-                                          : tsg_ngram_four(past + ulong(a.past + tg.y - back) * width + channel);
-            c += u * tsg_ngram_four(taps + k * width + channel);
-        }
-        v[q] = tsg_ngram_four(x + stream + i) + (tsg_ngram_four(value + ulong(t) * a.n + i) * gate + c / (1.0f + exp(-c)));
-        *(device packed_float4*)(out + stream + i) = packed_float4(v[q]);
-        sum += dot(v[q], v[q]);
+        const uint back = (a.taps - 1 - k) * a.distance;
+        const float4 u = at.y >= back ? tsg_ngram_four(value + ulong(t - back) * a.n + i) * gates[(t - back) * a.hc + stream].y * scale
+                                      : tsg_ngram_four(past + ulong(a.past + at.y - back) * width + channel);
+        c += u * tsg_ngram_four(taps + k * width + channel);
     }
-    sum = simd_sum(sum);
-    if (lane == 0) parts[sg] = sum;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    sum = 0.0f;
-#pragma unroll
-    for (ushort q = 0; q < 8; ++q) sum += parts[q];
-    const float factor = 1.0f / sqrt(sum / float(a.n) + a.next_eps);
-#pragma unroll
-    for (ushort q = 0; q < Q; ++q)
-    {
-        const uint i = uint(tid) * 4 + 1024 * q;
-        if (i < a.n) *(device half4*)(normed + stream + i) = half4(v[q] * factor * tsg_ngram_four(next + tg.x * a.n + i));
-    }
+    const ulong to = ulong(t) * width + channel;
+    *(device packed_float4*)(out + to) = packed_float4(tsg_ngram_four(x + to) + (tsg_ngram_four(value + ulong(t) * a.n + i) * gates[t * a.hc + stream].x + c / (1.0f + exp(-c))));
 }
-template [[host_name("tsg_ngram_rows_2")]] kernel decltype(tsg_ngram_rows<2>) tsg_ngram_rows<2>;
-template [[host_name("tsg_ngram_rows_4")]] kernel decltype(tsg_ngram_rows<4>) tsg_ngram_rows<4>;
-template [[host_name("tsg_ngram_rows_8")]] kernel decltype(tsg_ngram_rows<8>) tsg_ngram_rows<8>;
 
 // The last `past` rows of [history | the sequence's rows], four floats of one a thread: beside the pass that still reads the history, so
 // not yet in its place, where tsg_ngram_kept puts them.

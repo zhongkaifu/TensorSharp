@@ -6,6 +6,7 @@
 #include "tsg_metal_encoder.h"
 #include "tsg_metal_step.h"
 #include "ggml_ops_internal.h"
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <mutex>
@@ -56,21 +57,29 @@ namespace
         const auto part = [&](std::size_t at) { ggml_metal_buffer_id b = out; b.offs += at; return b; };
         std::vector<Range> reads{ range_of(streams, floats(width * w.rows)) }, writes;
         // Buffers that a pass does not touch are bound to something that it does.
-        ggml_metal_buffer_id bound[12] = { streams, streams, streams, streams, streams, out, out, out, out, out, out, out };
+        ggml_metal_buffer_id bound[12];
+        std::fill(bound, bound + 12, streams);
         for (int i = 0; i < w.addends; i++)
         {
             bound[1 + i] = operand(1 + i, w.n * w.rows);
             reads.push_back(range_of(bound[1 + i], floats(w.n * w.rows)));
         }
-        if (w.addends != 0) writes.push_back(range_of(out, floats(width * w.rows)));
+        if (w.addends != 0)
+        {
+            bound[5] = out;
+            writes.push_back(range_of(out, floats(width * w.rows)));
+        }
         for (int i = 0; i < w.reads; i++)
         {
             bound[3 + i] = operand(1 + w.addends + i, w.n);
             reads.push_back(range_of(bound[3 + i], floats(w.n)));
             // The half rows' scales lie behind them.
             const std::size_t scales = w.half_bytes != 0 ? static_cast<std::size_t>(w.n * whole_tiles(w.rows)) * sizeof(std::uint16_t) : 0;
-            bound[6 + i] = part(w.read_at(i));
-            if ((w.floats >> i & 1u) != 0) writes.push_back(range_of(bound[6 + i], floats(w.n * w.rows)));
+            if ((w.floats >> i & 1u) != 0)
+            {
+                bound[6 + i] = part(w.read_at(i));
+                writes.push_back(range_of(bound[6 + i], floats(w.n * w.rows)));
+            }
             if ((w.halves >> i & 1u) == 0) continue;
             if (scales == 0) throw std::runtime_error("half rows of too few rows");
             bound[8 + i] = part(w.halves_at(i));
@@ -106,7 +115,8 @@ namespace tsg
 {
 std::size_t metal_wide_half_bytes(std::int64_t hidden, std::int64_t rows)
 {
-    return hidden % 32 == 0 && rows > 16 ? static_cast<std::size_t>(hidden * metal_step_half_rows(hidden, rows)) * sizeof(std::uint16_t) : 0;
+    // (From the first row count that a product takes as halves: metal_step_takes_rows, K-quants.)
+    return hidden % 32 == 0 && rows > 8 ? static_cast<std::size_t>(hidden * metal_step_half_rows(hidden, rows)) * sizeof(std::uint16_t) : 0;
 }
 
 bool metal_wide_available(ggml_backend* backend)

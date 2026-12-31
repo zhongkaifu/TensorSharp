@@ -35,6 +35,15 @@ namespace TensorSharp.Graph
         /// states next comes after it. Return false only when nothing was written, so the caller can run its ordinary program.</summary>
         bool TryCommitDeltaNetWindows(in DeltaNetShape shape, ReadOnlySpan<DeltaNetWindowCommit> windows,
             ReadOnlySpan<ResidentF32StateCopy> copies, bool wait) => false;
+
+        /// <summary>Whether the executor commits delta-product verify windows without a program (<see cref="TryCommitDeltaProductWindows"/>).</summary>
+        bool CanCommitDeltaProductWindows => false;
+
+        /// <summary>As <see cref="TryCommitDeltaNetWindows"/>, for verify windows over gated delta-product layers
+        /// (<see cref="GraphFusion.DeltaProduct"/>). <paramref name="paths"/>: the rows that windows of branching proposals keep, each
+        /// following the one before (<see cref="DeltaProductWindowCommit.Path"/>).</summary>
+        bool TryCommitDeltaProductWindows(in DeltaProductShape shape, ReadOnlySpan<DeltaProductWindowCommit> windows, ReadOnlySpan<int> paths,
+            bool wait) => false;
     }
 
     /// <summary>The heads of a gated delta-net layer, their widths and the taps of its convolution.</summary>
@@ -46,6 +55,16 @@ namespace TensorSharp.Graph
     /// them, at least one, the sequence keeps.</summary>
     public readonly record struct DeltaNetWindowCommit(IntPtr Window, IntPtr State, IntPtr SavedInputs, IntPtr History, long StateOffset,
         int Rows, int SavedRows, int Kept);
+
+    /// <summary>The heads of a gated delta-product layer, their widths, the updates that a token makes of its state, the taps of the
+    /// convolution and the epsilon under the root of the keys' norm.</summary>
+    public readonly record struct DeltaProductShape(int KeyDim, int ValueDim, int Heads, int Updates, int ConvWidth, float KeyEps);
+
+    /// <summary>One sequence's verify window on one gated delta-product layer, as <see cref="DeltaNetWindowCommit"/> has a delta-net
+    /// layer's; <paramref name="Path"/>: where the <paramref name="Kept"/> rows it keeps begin in the call's paths, or -1 where they are
+    /// its first ones.</summary>
+    public readonly record struct DeltaProductWindowCommit(IntPtr Window, IntPtr State, IntPtr SavedInputs, IntPtr History, long StateOffset,
+        int Rows, int SavedRows, int Kept, int Path);
 
     /// <summary>A rectangular copy between resident F32 state tensors. Offsets and pitches are byte counts relative to
     /// the given tensor's first element, including when the tensor is a bound view. Destinations must be disjoint.</summary>

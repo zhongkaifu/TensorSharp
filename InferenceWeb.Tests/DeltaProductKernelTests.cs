@@ -39,6 +39,7 @@ public sealed class DeltaProductKernelTests(ITestOutputHelper output)
         public int Leaf(GraphProgramBuilder g, GraphLeafRole role, params long[] shape)
             => g.Leaf(role, GraphFormat.F32, shape, _pin.AddrOfPinnedObject(), Floats * values.LongLength);
         public void Changed() => Executor.Invalidate(_pin.AddrOfPinnedObject());
+        public IntPtr Address => _pin.AddrOfPinnedObject();
         public void Dispose()
         {
             Changed();
@@ -130,21 +131,23 @@ public sealed class DeltaProductKernelTests(ITestOutputHelper output)
     }
 
     /// <summary>Runs <paramref name="counts"/>[s] rows of each sequence (all of them in <paramref name="rows"/>, one sequence's after the other) as one
-    /// region, and returns their outputs. The region's own ops stand in for the rule: where the executor runs them, everything is NaN.</summary>
-    private static float[][] Step(Layer layer, Sequence[] sequences, int[] counts, float[][] rows, bool windows = false)
+    /// region, and returns their outputs. The region's own ops stand in for the rule: where the executor runs them, everything is NaN. With
+    /// <paramref name="parents"/> (the row each row of a window follows, -1 for its first) the windows' rows branch.</summary>
+    private static float[][] Step(Layer layer, Sequence[] sequences, int[] counts, float[][] rows, bool windows = false, int[][] parents = null)
     {
         int n = rows.Length;
         Assert.Equal(n, counts.Sum());
         var g = new GraphProgramBuilder(record: true);
         var operands = new List<int>();
-        var values = new List<float[]>();
+        var values = new List<Array>();
         for (int b = 0, at = 0; b < layer.Widths.Length; at += layer.Widths[b++])
         {
             int from = at, width = layer.Widths[b];
             operands.Add(g.Leaf(GraphLeafRole.Input, GraphFormat.F32, [width, n], IntPtr.Zero, (long)Floats * width * n));
             values.Add(rows.SelectMany(r => r[from..(from + width)]).ToArray());
         }
-        int[] inputs = operands.ToArray();
+        List<int> inputs = [.. operands];
+        int gate = inputs[3];
         operands.AddRange([layer.Kernel.Leaf(g, GraphLeafRole.Weight, Taps, layer.Channels), layer.Dt.Leaf(g, GraphLeafRole.Weight, layer.Heads),
             layer.A.Leaf(g, GraphLeafRole.Weight, layer.Heads), layer.Norm.Leaf(g, GraphLeafRole.Weight, layer.Inner)]);
         var ip = new List<long> { K, V, layer.Heads, U, Taps };
@@ -157,16 +160,22 @@ public sealed class DeltaProductKernelTests(ITestOutputHelper output)
             else moved.AddRange(memory);
             ip.AddRange([counts[s], windows ? Room : 0]);
         }
+        foreach (int[] of in parents ?? [])
+        {
+            operands.Add(g.Leaf(GraphLeafRole.Input, GraphFormat.I32, [of.Length * Taps], IntPtr.Zero, (long)Floats * of.Length * Taps));
+            inputs.Add(operands[^1]);
+            values.Add(Columns(of));
+        }
         g.BeginFused(GraphFusion.DeltaProduct, operands.ToArray(), ip.ToArray(), [OutEps, KeyEps, layer.DecayMin]);
         Lose(g, moved);
-        int result = g.Op(GraphOp.Scale, [g.Op(GraphOp.Cont, inputs[3])], [], [float.NaN]);
+        int result = g.Op(GraphOp.Scale, [g.Op(GraphOp.Cont, gate)], [], [float.NaN]);
         g.EndFused([result]);
         g.Output(result, (long)layer.Inner * n);
         using IGraphPlan plan = Executor.Compile(g.ToProgram(replayable: true, reorder: false));
         GCHandle[] pins = values.Select(v => GCHandle.Alloc(v, GCHandleType.Pinned)).ToArray();
         try
         {
-            Assert.True(plan.Run(inputs, pins.Select(p => p.AddrOfPinnedObject()).ToArray(), values.Select(v => (long)Floats * v.Length).ToArray()), plan.LastError);
+            Assert.True(plan.Run(inputs.ToArray(), pins.Select(p => p.AddrOfPinnedObject()).ToArray(), values.Select(v => (long)Floats * v.Length).ToArray()), plan.LastError);
         }
         finally
         {
@@ -175,12 +184,28 @@ public sealed class DeltaProductKernelTests(ITestOutputHelper output)
         return Enumerable.Range(0, n).Select(r => plan.Outputs[0][(r * layer.Inner)..((r + 1) * layer.Inner)]).ToArray();
     }
 
+    /// <summary>Where a window's rows find their convolution's inputs, as columns of [the Taps - 1 before the window | its rows]: every row's
+    /// oldest one, then every row's next.</summary>
+    private static int[] Columns(int[] parents)
+    {
+        int n = parents.Length;
+        var columns = new int[n * Taps];
+        for (int r = 0; r < n; r++)
+            for (int t = Taps - 1, column = Taps - 1 + r; t >= 0; t--)
+            {
+                columns[t * n + r] = column;
+                column = column < Taps - 1 ? column - 1 : Taps - 1 + parents[column - (Taps - 1)];
+            }
+        return columns;
+    }
+
     private static void Lose(GraphProgramBuilder g, IEnumerable<int> targets)
     {
         foreach (int target in targets) g.Effect(g.Op(GraphOp.Cpy, g.Op(GraphOp.Scale, [g.Op(GraphOp.Cont, target)], [], [float.NaN]), target));
     }
 
-    private static void Commit(Layer layer, Sequence[] sequences, int[] rows, int[] kept)
+    /// <summary>Keeps the first <paramref name="kept"/>[s] rows of each window or, with <paramref name="paths"/>, those rows.</summary>
+    private static void Commit(Layer layer, Sequence[] sequences, int[] rows, int[] kept, int[][] paths = null)
     {
         var g = new GraphProgramBuilder(record: true);
         var operands = new List<int>();
@@ -193,11 +218,22 @@ public sealed class DeltaProductKernelTests(ITestOutputHelper output)
             moved.AddRange(memory);
             ip.AddRange([rows[s], Room, kept[s]]);
         }
+        paths ??= [];
+        int[] inputs = [.. paths.Select(path => g.Leaf(GraphLeafRole.Input, GraphFormat.I32, [path.Length], IntPtr.Zero, (long)Floats * path.Length))];
+        operands.AddRange(inputs);
         g.BeginFused(GraphFusion.DeltaProductCommit, operands.ToArray(), ip.ToArray(), [KeyEps]);
         Lose(g, moved);
         g.EndFused(ReadOnlySpan<int>.Empty);
         using IGraphPlan plan = Executor.Compile(g.ToProgram(replayable: true, reorder: false));
-        Assert.True(plan.Run([], [], []), plan.LastError);
+        GCHandle[] pins = paths.Select(path => GCHandle.Alloc(path, GCHandleType.Pinned)).ToArray();
+        try
+        {
+            Assert.True(plan.Run(inputs, pins.Select(p => p.AddrOfPinnedObject()).ToArray(), paths.Select(path => (long)Floats * path.Length).ToArray()), plan.LastError);
+        }
+        finally
+        {
+            foreach (GCHandle pin in pins) pin.Free();
+        }
     }
 
     /// <summary>The rule's rows one after another in double precision, from a window and a state that move on.</summary>
@@ -365,11 +401,199 @@ public sealed class DeltaProductKernelTests(ITestOutputHelper output)
         }
     }
 
-    /// <summary>A prompt's rows, of one sequence or of several of different lengths, on both sides of a block of 16 rows and of a pass of 32 blocks.</summary>
+    /// <summary>Windows whose proposals branch: a row's output is the rule's after the rows it follows, wherever they stand among the others, and
+    /// the commit of one path leaves what its rows leave. A window that holds a chain gives the bits of the chain's kernels. (ggml_cuda's kernels
+    /// take chains only, GraphCapabilities.BranchingDeltaProducts.)</summary>
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.DeltaNets)]
+    [InlineData(24, "8", 0f)]
+    [InlineData(24, "7,16,3", 0f)]
+    [InlineData(3, "16,9", -0.12f)]
+    [InlineData(2, "2,5,4,8,6", 0f)]
+    public void WindowsThatBranchAreTheRulesRowsAlongTheirPaths(int heads, string rowCounts, float decayMin)
+    {
+        int[] counts = rowCounts.Split(',').Select(int.Parse).ToArray();
+        using var layer = new Layer(heads, decayMin);
+        Sequence[] sequences = counts.Select((_, s) => new Sequence(layer, 400 + s)).ToArray();
+        var random = new Random(heads);
+        try
+        {
+            double worst = 0, state = 0;
+            for (int round = 0; round < 4; round++)
+            {
+                float[][] rows = layer.Rows(counts.Sum(), 20 + round);
+                // The last round's windows are chains.
+                int[][] parents = counts.Select(n => Enumerable.Range(0, n).Select(r => r == 0 ? -1 : round < 3 && random.Next(2) == 0 ? random.Next(r) : r - 1).ToArray()).ToArray();
+                int[][] paths = parents.Select(of => Path(of, random.Next(of.Length))).ToArray();
+                float[][] window = Step(layer, sequences, counts, rows, windows: true, parents);
+                if (round == 3)
+                {
+                    float[][] chain = Step(layer, sequences, counts, rows, windows: true);
+                    for (int r = 0; r < rows.Length; r++) SameBits(chain[r], window[r], $"row {r} of the chains");
+                }
+                Commit(layer, sequences, counts, paths.Select(path => path.Length).ToArray(), paths);
+                for (int s = 0, at = 0; s < counts.Length; at += counts[s++])
+                {
+                    double[] y = null;
+                    Exact exact = null;
+                    for (int r = 0; r < counts[s]; r++)
+                    {
+                        exact = sequences[s].Rule();
+                        foreach (int row in Path(parents[s], r)) y = exact.Row(rows[at + row]);
+                        worst = Math.Max(worst, Error(window[at + r], y));
+                    }
+                    exact = sequences[s].Rule();
+                    foreach (int row in paths[s]) exact.Row(rows[at + row]);
+                    (float[] Window, float[] State) moved = sequences[s].Read();
+                    state = Math.Max(state, Error(moved.State, exact.State));
+                    Assert.Equal(0, Error(moved.Window, exact.Window));
+                    sequences[s].Reset();
+                }
+            }
+            output.WriteLine($"{heads} heads, branching windows of {rowCounts}: outputs within {worst:E2}, states within {state:E2}");
+            Assert.True(worst <= 5e-6, $"outputs: {worst:E2}");
+            Assert.True(state <= 2e-6, $"states: {state:E2}");
+        }
+        finally
+        {
+            foreach (Sequence s in sequences) s.Dispose();
+        }
+
+        static int[] Path(int[] parents, int row)
+        {
+            var path = new List<int>();
+            for (; row >= 0; row = parents[row]) path.Insert(0, row);
+            return [.. path];
+        }
+    }
+
+    /// <summary>The executor's own commit of windows: every sequence's rows <paramref name="keeps"/>[s], its first ones or those of a path.</summary>
+    private static bool Direct(Layer layer, Sequence[] sequences, int[] rows, int[][] keeps, bool wait = true)
+    {
+        var paths = new List<int>();
+        var windows = new List<DeltaProductWindowCommit>();
+        for (int s = 0; s < sequences.Length; s++)
+        {
+            bool first = keeps[s].Select((row, i) => row == i).All(same => same);
+            windows.Add(new(sequences[s].Window.Address, sequences[s].State.Address, sequences[s].Saved.Address, sequences[s].History.Address, 0, rows[s], Room,
+                keeps[s].Length, first ? -1 : paths.Count));
+            if (!first) paths.AddRange(keeps[s]);
+        }
+        return Executor.TryCommitDeltaProductWindows(new(K, V, layer.Heads, U, Taps, KeyEps), windows.ToArray(), paths.ToArray(), wait);
+    }
+
+    private static int[] PathTo(int[] parents, int row)
+    {
+        var path = new List<int>();
+        for (; row >= 0; row = parents[row]) path.Insert(0, row);
+        return [.. path];
+    }
+
+    /// <summary>The commit without a program is the program's, bit for bit: of one window and of several in one call, which keep their first
+    /// rows, one row, all of them, or the rows of a path.</summary>
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.DeltaNets)]
+    [InlineData(24, "8")]
+    [InlineData(24, "7,16,3,1")]
+    [InlineData(2, "2,5,4,8,6,16,9")]
+    public void TheExecutorsOwnCommitIsTheProgramsCommit(int heads, string rowCounts)
+    {
+        int[] counts = rowCounts.Split(',').Select(int.Parse).ToArray();
+        using var layer = new Layer(heads);
+        Sequence[] expected = counts.Select((_, s) => new Sequence(layer, 500 + s)).ToArray(), actual = counts.Select((_, s) => new Sequence(layer, 500 + s)).ToArray();
+        var random = new Random(heads);
+        long commits = Executor.DeltaProductCommits;
+        try
+        {
+            for (int round = 0; round < 6; round++)
+            {
+                float[][] rows = layer.Rows(counts.Sum(), 40 + round);
+                // Chains, windows that branch, and both in one step.
+                int[][] parents = counts.Select((n, s) => Enumerable.Range(0, n)
+                    .Select(r => r == 0 ? -1 : round > 0 && (round + s) % 3 != 0 && random.Next(2) == 0 ? random.Next(r) : r - 1).ToArray()).ToArray();
+                int[][] keeps = parents.Select(of => PathTo(of, random.Next(of.Length))).ToArray();
+                Step(layer, expected, counts, rows, windows: true, parents);
+                Step(layer, actual, counts, rows, windows: true, parents);
+                Commit(layer, expected, counts, keeps.Select(rows => rows.Length).ToArray(), keeps);
+                Assert.True(Direct(layer, actual, counts, keeps, wait: round % 2 == 0));
+                for (int s = 0; s < counts.Length; s++)
+                {
+                    ((float[] window, float[] state), (float[] ownWindow, float[] ownState)) = (expected[s].Read(), actual[s].Read());
+                    SameBits(window, ownWindow, $"round {round}, sequence {s}: the convolution's window");
+                    SameBits(state, ownState, $"round {round}, sequence {s}: the state");
+                }
+            }
+            Assert.Equal(commits + 6, Executor.DeltaProductCommits);
+        }
+        finally
+        {
+            foreach (Sequence s in expected.Concat(actual)) s.Dispose();
+        }
+    }
+
+    /// <summary>A commit left queued: the step behind it and the host's copy of the state are taken after it, and one commit's path is not the
+    /// next one's while the device has not run it. The device is held up ahead of each commit, so whoever does not wait reads what was before.</summary>
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.DeltaNets)]
+    public void WhatFollowsAQueuedCommitComesAfterIt()
+    {
+        const int held = 40;
+        using var layer = new Layer(24);
+        using Sequence waited = new(layer, 7), queued = new(layer, 7), other = new(layer, 8);
+        float[][] rows = layer.Rows(9, 13);
+        int[] first = [-1, 0, 0, 1, 2, 4, 3, 5], keepFirst = PathTo(first, 7), keepSecond = PathTo(first, 6);
+        float[] next = null;
+        (float[] Window, float[] State) after = default;
+        foreach (Sequence sequence in new[] { waited, queued })
+        {
+            bool wait = sequence == waited;
+            GgmlBasicOps.DelayQueuedRunsForTests(wait ? 0 : held);
+            try
+            {
+                Step(layer, [sequence], [8], rows[..8], windows: true, [first]);
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                Assert.True(Direct(layer, [sequence], [8], [keepFirst], wait));
+                float[] step = Step(layer, [sequence], [1], [rows[8]])[0];
+                Assert.True(wait || clock.ElapsedMilliseconds >= held, $"the device was held up for {held} ms and the step behind the commit took {clock.ElapsedMilliseconds}");
+                // Two commits in a row, each with a path of its own.
+                Step(layer, [sequence, other], [8, 8], [.. rows[..8], .. rows[..8]], windows: true, [first, first]);
+                Assert.True(Direct(layer, [sequence], [8], [keepSecond], wait));
+                Assert.True(Direct(layer, [other], [8], [keepFirst], wait));
+                (float[] Window, float[] State) read = sequence.Read();
+                if (wait) (next, after) = (step, read);
+                else
+                {
+                    SameBits(next, step, "the step behind the commit");
+                    SameBits(after.State, read.State, "the state behind two commits");
+                    SameBits(after.Window, read.Window, "the convolution's window behind two commits");
+                    Executor.SyncToHost(sequence.State.Address, (long)Floats * layer.State);
+                    SameBits(after.State, sequence.State.Values, "the host's state");
+                }
+            }
+            finally { GgmlBasicOps.DelayQueuedRunsForTests(0); }
+        }
+    }
+
+    /// <summary>What a commit cannot take is refused with nothing written: a state that the device has no copy of, more rows than the
+    /// kernels have, and rows that the window does not have.</summary>
+    [GgmlFact(BackendType.GgmlMetal, Kernels = MetalKernels.DeltaNets)]
+    public void ACommitThatTheKernelsDoNotTakeWritesNothing()
+    {
+        using var layer = new Layer(2);
+        using Sequence fresh = new(layer, 7), ran = new(layer, 7);
+        Assert.False(Direct(layer, [fresh], [4], [[0, 1]]));
+        Step(layer, [ran], [4], layer.Rows(4, 3), windows: true);
+        Assert.False(Direct(layer, [ran, fresh], [4, 4], [[0, 1], [0, 1]]));
+        Assert.False(Direct(layer, [ran], [17], [[0, 1]]));
+        Assert.Throws<InvalidOperationException>(() => Direct(layer, [ran], [4], [[0, 4]]));
+        (float[] window, float[] state) = ran.Read();
+        SameBits(ran.Window.Values, window, "the convolution's window");
+        SameBits(ran.State.Values, state, "the state");
+    }
+
+    /// <summary>A prompt's rows, of one sequence or of several of different lengths, on both sides of a block of 16 rows and of a pass of 4 blocks.</summary>
     [StepKernelsTheory(MetalKernels.DeltaNets)]
     [InlineData(24, "2")]
     [InlineData(24, "17")]
     [InlineData(2, "16,1,40")]
+    [InlineData(3, "64,1,70,30")]
     [InlineData(1, "530")]
     public void APromptsRowsAreTheRules(int heads, string rowCounts)
     {

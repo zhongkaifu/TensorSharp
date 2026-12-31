@@ -145,6 +145,7 @@ namespace TensorSharp.GGML
                 WindowStateInPlace = deltaNetSteps,
                 WindowStateRows = 16,
                 DeltaNetStepRows = deltaNetSteps ? 16 : 0,
+                BranchingDeltaProducts = macMetal && MetalStepKernels(GgmlNative.TSGgml_MetalDeltaProductRuns),
                 // The same of the attention (tsg_metal_step_attn.h): a verify of 16 requests' 4-row windows of Qwen4-35B-A3B took 81 ms with
                 // the node and 89 ms with the ops, an 8-row window of one request about 0.8 ms less (M5 Pro).
                 StepAttentionRows = macMetal && MetalStepKernels(() => GgmlNative.TSGgml_MetalStepAttentionRuns(0)) ? 16 : 0,
@@ -152,7 +153,14 @@ namespace TensorSharp.GGML
                     && MetalStepKernels(GgmlNative.TSGgml_MetalStepKernelsRun) ? 16 : 0,
                 // Metal's concurrency reorder (+8% decode on Qwen 3.5 A3B).
                 ConcurrencyReorder = metal,
-                DecodeWindowRows = metal ? 64 : 256,
+                // A kept step moves on within one window of the caches, and past its end each width that a drafter's windows take is traced
+                // and built again (1.6 to 3.5 ms each on an M5 Pro): with 64 cells Mistral 5 lost 2% of its drafted speed on Metal, whose
+                // attention passes over the keys that no row sees. Wider ones would gain half a percent more, but a slot's capacity, a
+                // multiple of 256, would cut some of them off, and ggml-metal's kernels change with a window's size (at 1,024 cells, 2,048,
+                // 4,096 and 16,384): the same position's logits would depend on the size of its slot.
+                DecodeWindowRows = 256,
+                // A chunk's program is built for it anyway.
+                ChunkWindowRows = metal ? 64 : 0,
                 // CUDA capture starts on the second call with identical graph properties.
                 VerifyCaptureWarmupPasses = backend == GgmlBackendType.Cuda
                     && Environment.GetEnvironmentVariable("TS_SPEC_VERIFY_WARMUP_PASSES") == "2" ? 2 : 1,
@@ -305,6 +313,28 @@ namespace TensorSharp.GGML
             var moves = new GgmlNative.ResidentF32Copy[copies.Length];
             if (!TakeResidentCopies(copies, moves) || !GgmlNative.TryCommitDeltaNetWindows(shape, native, moves, wait)) return false;
             Interlocked.Increment(ref _deltaNetCommits);
+            return true;
+        }
+
+        private long _deltaProductCommits;
+
+        /// <summary>The commits that <see cref="TryCommitDeltaProductWindows"/> ran, each of any number of windows.</summary>
+        public long DeltaProductCommits => Interlocked.Read(ref _deltaProductCommits);
+
+        public bool CanCommitDeltaProductWindows => Capabilities.BranchingDeltaProducts;
+
+        /// <summary>On Metal, behind the kernels that ran the windows (tsg_delta_product.h), as <see cref="TryCommitDeltaNetWindows"/>.</summary>
+        public bool TryCommitDeltaProductWindows(in DeltaProductShape shape, ReadOnlySpan<DeltaProductWindowCommit> windows, ReadOnlySpan<int> paths, bool wait)
+        {
+            if (!CanCommitDeltaProductWindows || windows.IsEmpty) return false;
+            var native = new GgmlNative.DeltaNetWindow[windows.Length];
+            for (int i = 0; i < windows.Length; i++)
+            {
+                ref readonly DeltaProductWindowCommit w = ref windows[i];
+                native[i] = new(w.Window, w.State, w.SavedInputs, w.History, w.StateOffset, w.Rows, w.SavedRows, w.Kept, w.Path);
+            }
+            if (!GgmlNative.TryCommitDeltaProductWindows(shape, native, paths, wait)) return false;
+            Interlocked.Increment(ref _deltaProductCommits);
             return true;
         }
 

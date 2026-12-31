@@ -4,7 +4,8 @@
 // Block-quantized weights of a decode or verify step of up to 64 rows: tsg_metal_few_rows.mm.
 //
 //   * The routed experts of two projections with a clamped squared ReLU between them, down(relu(limit tanh(up x / limit))^2) (Mistral 5's).
-//   * Dense products of two rows and more with Q4_K and Q5_K matrices, and that activation behind them.
+//   * Dense products of two rows and more with Q4_K, Q5_K and Q6_K matrices, and that activation behind them.
+//   * What stands around the experts: the picks of a router and their weights, and an RMS norm of the experts' sum.
 //
 // A step this short waits for the memory. ggml-metal's row-by-row kernels read an expert again for every row that picked it, at about half
 // the memory's speed. Here a tile is one expert with every row that picked it, and its weights are read once:
@@ -53,6 +54,7 @@ constant constexpr float TSG_FE_REST = 2048.0f;
 // Lane l's elements of matmul2d's operands, as in tsg_step_tile.metal: four neighbours along the first axis, from .x on, in line .y of eight.
 static inline ushort2 tsg_fe_lane(ushort l) { return ushort2(((l >> 3) & 1) * 8 + (l & 1) * 4, ((l >> 4) & 1) * 4 + ((l >> 1) & 3)); }
 constexpr constant auto kTsgFeProduct = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+constexpr constant auto kTsgFeTwoSums = matmul2d_descriptor(32, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);   // a Q6_K tile's
 
 #if TSG_FE_FMT == 0
 
@@ -71,6 +73,17 @@ kernel void tsg_fe_layout(device atomic_uint* wrong [[buffer(0)]], ushort lane [
     bool ok = width == 32 && l.get_capacity() == 16 && r.get_capacity() == 32 && v.get_capacity() == 16;
     for (ushort i = 0; ok && i < 16; ++i) ok = there(l, i, 2) && there(v, i, 2);
     for (ushort i = 0; ok && i < 32; ++i) ok = there(r, i, 4);
+    // The 32 rows of two sums: the second sixteen behind the first.
+    matmul2d<kTsgFeTwoSums, execution_simdgroup> two;
+    auto l2 = two.template get_left_input_cooperative_tensor<half, half, float>();
+    auto r2 = two.template get_right_input_cooperative_tensor<half, half, float>();
+    auto v2 = two.template get_destination_cooperative_tensor<decltype(l2), decltype(r2), float>();
+    const auto in_two = [&](thread const auto& t, ushort i) {
+        const auto e = t.get_multidimensional_index(i);
+        return t.is_valid_element(i) && uint(e[0]) == uint(i % 16 / 8 * 16 + at.x + i % 4) && uint(e[1]) == uint(at.y + i % 8 / 4 * 8 + i / 16 * 16);
+    };
+    ok = ok && l2.get_capacity() == 32 && r2.get_capacity() == 32 && v2.get_capacity() == 32;
+    for (ushort i = 0; ok && i < 32; ++i) ok = in_two(l2, i) && there(r2, i, 4) && in_two(v2, i);
     if (!ok) atomic_fetch_add_explicit(wrong, 1, memory_order_relaxed);
 }
 
@@ -127,6 +140,111 @@ kernel void tsg_fe_units(constant TsgFeArgs& a [[buffer(0)]], device const float
     if (lane == 0) unit[row] = as_type<float>((268u - e) << 23);
 }
 
+// F32 rows [K, T] by an F32 matrix [K, N], a router's logits: eight rows by four of the matrix's a threadgroup, whose simdgroups take the runs of 128 inputs in turn.
+struct TsgFeLogitsArgs { uint K, N, rows, ld; };
+kernel void tsg_fe_logits(constant TsgFeLogitsArgs& a [[buffer(0)]], device const float* x [[buffer(1)]], device const float* w [[buffer(2)]], device float* y [[buffer(3)]],
+                          threadgroup float4* parts [[threadgroup(0)]], uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                          ushort groups [[simdgroups_per_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
+{
+    const uint first = tg.y * 8, live = min(a.rows - first, 8u);
+    device const float* rows = x + ulong(first) * a.ld;
+    device const float* columns = w + ulong(tg.x * 4) * a.K;
+    float4 s[8];
+#pragma unroll
+    for (ushort t = 0; t < 8; ++t) s[t] = 0.0f;
+    for (uint k = sg * 128 + lane * 4; k < a.K; k += 128 * uint(groups))
+    {
+        float4x4 m;
+#pragma unroll
+        for (ushort c = 0; c < 4; ++c) m[c] = float4(*(device const packed_float4*)(columns + ulong(c) * a.K + k));
+#pragma unroll
+        for (ushort t = 0; t < 8; ++t) if (t < live) s[t] += float4(*(device const packed_float4*)(rows + ulong(t) * a.ld + k)) * m;
+    }
+#pragma unroll
+    for (ushort t = 0; t < 8; ++t)
+    {
+        const float4 r = simd_sum(s[t]);
+        if (lane == 0) parts[sg * 8 + t] = r;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0 || lane >= live) return;
+    float4 r = 0.0f;
+    for (ushort q = 0; q < groups; ++q) r += parts[q * 8 + lane];
+    *(device packed_float4*)(y + ulong(first + lane) * a.N + tg.x * 4) = packed_float4(r);
+}
+
+// A step's picks, a threadgroup of one simdgroup a row: of its E logits the `routes` with the largest rank, in falling order (a tie to the lower expert),
+// and what each weighs: its score, over the picked ones' sum where `normalize`, times `scale`. The rank is the score and the bias, or the logit and the bias.
+struct TsgFeRouteArgs { uint E, routes, gating, bias, normalize, ld; float least, scale; };
+constant constexpr uint TSG_FE_SOFTMAX = 0, TSG_FE_SIGMOID = 1, TSG_FE_SQRT_SOFTPLUS = 2;        // GraphMoeGating
+constant constexpr uint TSG_FE_BIASED_SCORES = 1, TSG_FE_BIASED_LOGITS = 2;                      // GraphMoeRoutingParams.SelectionBias
+template <ushort V>   // float4s a lane holds: E <= 128 V
+kernel void tsg_fe_route(constant TsgFeRouteArgs& a [[buffer(0)]], device const float* logits [[buffer(1)]], device const float* bias [[buffer(2)]],
+                         device int* ids [[buffer(3)]], device float* weights [[buffer(4)]], uint t [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]])
+{
+    constexpr float kNever = -0x1p127f, kLeast = -0x1p126f;   // no expert, or one picked before; what a rank is at least
+    device const float* row = logits + ulong(t) * a.ld;
+    float4 score[V], rank[V];
+    float most = kNever;
+#pragma unroll
+    for (ushort i = 0; i < V; ++i)
+    {
+        const uint4 at = uint4(0, 32, 64, 96) + i * 128 + lane;
+        const bool4 is = at < a.E;
+        const uint4 from = select(uint4(0), at, is);
+        const float4 l = float4(row[from.x], row[from.y], row[from.z], row[from.w]);
+        const float4 b = a.bias != 0 ? float4(bias[from.x], bias[from.y], bias[from.z], bias[from.w]) : float4(0.0f);
+        score[i] = select(float4(kNever), l, is);
+        rank[i] = select(float4(kNever), a.bias == TSG_FE_BIASED_LOGITS ? fmax(l + b, kLeast) : b, is);
+        most = fmax(most, fmax(fmax(score[i].x, score[i].y), fmax(score[i].z, score[i].w)));
+    }
+    float inverse = 1.0f;
+    if (a.gating == TSG_FE_SOFTMAX)
+    {
+        most = simd_max(most);
+        float all = 0.0f;
+#pragma unroll
+        for (ushort i = 0; i < V; ++i) { score[i] = exp(score[i] - most); all += dot(score[i], float4(1.0f)); }
+        inverse = 1.0f / simd_sum(all);
+    }
+#pragma unroll
+    for (ushort i = 0; i < V; ++i)
+    {
+        if (a.gating == TSG_FE_SOFTMAX) score[i] *= inverse;
+        else if (a.gating == TSG_FE_SIGMOID) score[i] = 1.0f / (1.0f + exp(-score[i]));
+        else score[i] = sqrt(select(log(1.0f + exp(score[i])), score[i], score[i] > 32.0f));
+        if (a.bias != TSG_FE_BIASED_LOGITS) rank[i] = select(fmax(score[i] + rank[i], kLeast), float4(kNever), rank[i] == kNever);
+    }
+    float weight = 0.0f, sum = 0.0f;
+    uint pick = 0;
+    for (uint r = 0; r < a.routes; ++r)
+    {
+        float best = kNever;
+#pragma unroll
+        for (ushort i = 0; i < V; ++i) best = fmax(best, fmax(fmax(rank[i].x, rank[i].y), fmax(rank[i].z, rank[i].w)));
+        const float top = simd_max(best);
+        uint expert = 0xffffffffu;
+        if (best == top)
+#pragma unroll
+            for (short i = V - 1; i >= 0; --i)
+#pragma unroll
+                for (short c = 3; c >= 0; --c) expert = rank[i][c] == top ? uint(i * 128 + c * 32 + lane) : expert;
+        const uint chosen = simd_min(expert);
+        float s = 0.0f;
+        if (expert == chosen && chosen < a.E) { s = score[expert / 128][expert / 32 % 4]; rank[expert / 128][expert / 32 % 4] = kNever; }
+        s = simd_sum(s);
+        sum += s;
+        if (lane == r) { weight = s; pick = min(chosen, a.E - 1); }
+    }
+    if (lane >= a.routes) return;
+    ids[t * a.routes + lane] = int(pick);
+    weights[t * a.routes + lane] = weight / (a.normalize != 0 ? fmax(sum, a.least) : 1.0f) * a.scale;
+}
+template [[host_name("tsg_fe_route_1")]] kernel decltype(tsg_fe_route<1>) tsg_fe_route<1>;
+template [[host_name("tsg_fe_route_2")]] kernel decltype(tsg_fe_route<2>) tsg_fe_route<2>;
+template [[host_name("tsg_fe_route_4")]] kernel decltype(tsg_fe_route<4>) tsg_fe_route<4>;
+template [[host_name("tsg_fe_route_8")]] kernel decltype(tsg_fe_route<8>) tsg_fe_route<8>;
+
 // A row's experts by their weights, added in the router's order.
 kernel void tsg_fe_sum(constant TsgFeArgs& a [[buffer(0)]], device const float4* y [[buffer(1)]], device const float* weight [[buffer(2)]],
                        device float4* out [[buffer(3)]], uint2 at [[thread_position_in_grid]])
@@ -135,6 +253,32 @@ kernel void tsg_fe_sum(constant TsgFeArgs& a [[buffer(0)]], device const float4*
     float4 s = 0.0f;
     for (uint k = 0; k < a.routes; ++k) s = fma(y[(first + k) * width + at.x], float4(weight[first + k]), s);
     out[ulong(at.y) * width + at.x] = s;
+}
+
+// The same sums normed: rms_norm(sum) gain, `unit` the norm's epsilon. One threadgroup of 256 a row.
+kernel void tsg_fe_sum_normed(constant TsgFeArgs& a [[buffer(0)]], device const float4* y [[buffer(1)]], device const float* weight [[buffer(2)]],
+                              device float4* out [[buffer(3)]], device const packed_float4* gain [[buffer(4)]], threadgroup float* part [[threadgroup(0)]],
+                              uint t [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
+                              ushort lane [[thread_index_in_simdgroup]])
+{
+    const uint width = a.width / 4;
+    const ulong first = ulong(t) * a.routes;
+    const auto sum = [&](uint c) {
+        float4 s = 0.0f;
+        for (uint k = 0; k < a.routes; ++k) s = fma(y[(first + k) * width + c], float4(weight[first + k]), s);
+        return s;
+    };
+    float4 mine = 0.0f;   // (a row of up to 1,024 values is summed once, a longer one's further values again below)
+    float squares = 0.0f;
+    for (uint c = tid; c < width; c += 256) { const float4 s = sum(c); if (c == tid) mine = s; squares += dot(s, s); }
+    squares = simd_sum(squares);
+    if (lane == 0) part[sg] = squares;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    squares = 0.0f;
+#pragma unroll
+    for (ushort i = 0; i < 8; ++i) squares += part[i];
+    const float by = 1.0f / sqrt(squares / float(a.width) + a.unit);
+    for (uint c = tid; c < width; c += 256) out[ulong(t) * width + c] = (c == tid ? mine : sum(c)) * by * float4(gain[c]);
 }
 
 #else
@@ -298,6 +442,9 @@ static inline void tsg_fe_codes(TsgFeHead head, uint2 two, ushort g, thread half
     a = half4(e.x, r.x, e.y, r.y);
     b = half4(e.z, r.z, e.w, r.w);
 }
+#elif TSG_FE_FMT == 14   // Q6_K: d scale (q - 32), q's low four bits in 128 bytes, its high two in 64, a signed 8-bit scale for sixteen: a tile of its own
+constant constexpr int TSG_FE_BYTES = 210, TSG_FE_D = 208;
+constant constexpr float TSG_FE_ONE = 0x1p24f;
 #elif TSG_FE_FMT == 39   // MXFP4: blocks of 32, an exponent byte and an E2M1 code a weight, i and 16 + i sharing a byte
 #define TSG_FE_VALUES 1  // the codes are the weights themselves
 constant constexpr int TSG_FE_BYTES = 136, TSG_FE_D = -1;
@@ -344,7 +491,7 @@ static inline float4 tsg_fe_activation(float4 u, float limit)
     return t * t;
 }
 
-#ifndef TSG_FE_MINS
+#if !defined(TSG_FE_MINS) && TSG_FE_FMT != 14
 constant constexpr uint TSG_FE_G = TSG_FE_K / 32;   // groups a weight row
 
 // ---- one row: tile tg.y, weight rows tg.x * TSG_FE_N on
@@ -496,9 +643,114 @@ kernel void tsg_fe_one(constant TsgFeArgs& a [[buffer(0)]], device const float* 
 
 #endif
 
-// ---- up to eight rows: tile tg.y, or rows 8 tg.y on of a dense product; weight rows 32 tg.x on
+// ---- up to eight rows: tile tg.y, or the rows of a dense product; weight rows 32 tg.x on
 
-#ifndef TSG_FE_ONLY_ONE
+#if TSG_FE_FMT == 14
+
+// The same of a dense Q6_K matrix. A weight takes thirteen bits with its scale, two more than a half holds: a product sums the codes of 32 inputs, those
+// of its first sixteen into one set of rows and of the other sixteen into a second (kTsgFeTwoSums), and each sum takes its scale afterwards.
+kernel void tsg_fe_tile(constant TsgFeArgs& a [[buffer(0)]], device const float* x [[buffer(1)]], device const uchar* w [[buffer(2)]],
+                        device float* out [[buffer(5)]], threadgroup float4* parts [[threadgroup(0)]], uint2 tg [[threadgroup_position_in_grid]],
+                        ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
+{
+    const ushort2 at = tsg_fe_lane(lane);
+    const ushort in = at.x, o = in / 4, mine = in >= 8 ? 16 : 0;   // the eight inputs of 32 this lane has, 2 in .., and the set of rows they go to
+    const uint pair = at.y;
+    const bool live = pair < a.rows;
+    device const float* row = x + (live ? ulong(pair) * a.width : 0);
+    device const uchar* w0 = w + ulong(tg.x * 32) * a.row_bytes;
+    matmul2d<kTsgFeTwoSums, execution_simdgroup> op;
+    auto l = op.template get_left_input_cooperative_tensor<half, half, float>();
+    auto r = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto v = op.template get_destination_cooperative_tensor<decltype(l), decltype(r), float>();
+#pragma unroll
+    for (ushort i = 0; i < 16; ++i) l[16 - mine + i] = 0.0h;
+    float4 sum[2] = { float4(0.0f), float4(0.0f) };
+    for (uint b = sg; b < TSG_FE_K / 256; b += TSG_FE_S)
+    {
+        device const uchar* u = w0 + b * TSG_FE_BYTES;
+        char4 scale[2][4][4];   // [columns of four][column][scales of four]
+        float4 d[2];
+#pragma unroll
+        for (ushort c = 0; c < 2; ++c)
+#pragma unroll
+            for (ushort i = 0; i < 4; ++i)
+            {
+                device const uchar* q = u + ulong(16 * c + in + i) * a.row_bytes + 192;
+                const uint2 s0 = tsg_fe_words(q), s1 = tsg_fe_words(q + 8);
+                scale[c][i][0] = as_type<char4>(s0.x); scale[c][i][1] = as_type<char4>(s0.y); scale[c][i][2] = as_type<char4>(s1.x); scale[c][i][3] = as_type<char4>(s1.y);
+                d[c][i] = float(*(device const half*) (q + 16));
+            }
+        float4 total[2] = { float4(0.0f), float4(0.0f) };
+        for (ushort h = 0; h < 2; ++h)   // the halves of a block, whose high bits lie together
+        {
+            uint2 low[2][4], high[4];
+#pragma unroll
+            for (ushort j = 0; j < 4; ++j)
+            {
+                device const uchar* q = u + ulong(at.y + 8 * j) * a.row_bytes;
+                low[0][j] = tsg_fe_words(q + 64 * h + 8 * o);
+                low[1][j] = tsg_fe_words(q + 64 * h + 32 + 8 * o);
+                high[j] = tsg_fe_words(q + 128 + 32 * h + 8 * o);
+            }
+#pragma unroll
+            for (ushort k = 0; k < 4; ++k)
+            {
+                const uint i0 = b * 256 + h * 128 + k * 32 + 2 * in;
+                half4 a0 = 0.0h, a1 = 0.0h, z0 = 0.0h, z1 = 0.0h;
+                float group = 0.0f;
+                if (live)
+                {
+                    const float4 x0 = float4(*(device const packed_float4*)(row + i0)) * a.unit, x1 = float4(*(device const packed_float4*)(row + i0 + 4)) * a.unit, both = x0 + x1;
+                    a0 = half4(x0); a1 = half4(x1); z0 = half4((x0 - float4(a0)) * TSG_FE_REST); z1 = half4((x1 - float4(a1)) * TSG_FE_REST);
+                    group = both.x + both.y + both.z + both.w;
+                }
+#pragma unroll
+                for (ushort i = 0; i < 4; ++i) { l[mine + i] = a0[i]; l[mine + 4 + i] = z0[i]; l[mine + 8 + i] = a1[i]; l[mine + 12 + i] = z1[i]; }
+#pragma unroll
+                for (ushort j = 0; j < 4; ++j)
+                {
+                    const uint2 four = low[k & 1][j] >> (4 * (k >> 1)), two = high[j] >> (2 * k);
+                    const half4 e = as_type<half4>((four & 0x000f000fu) | ((two & 0x00030003u) << 4)), f = as_type<half4>(((four >> 8) & 0x000f000fu) | ((two >> 4) & 0x00300030u));
+                    r[4 * j] = e.x; r[4 * j + 1] = f.x; r[4 * j + 2] = e.y; r[4 * j + 3] = f.y;
+                    r[16 + 4 * j] = e.z; r[17 + 4 * j] = f.z; r[18 + 4 * j] = e.w; r[19 + 4 * j] = f.w;
+                }
+                op.run(l, r, v);
+                // The codes are 32 more than what they stand for: that often each sixteen inputs' sum goes back.
+                group += simd_shuffle_xor(group, ushort(1));
+                const float beside = simd_shuffle_xor(group, ushort(8));
+                const float2 less = (mine != 0 ? float2(beside, group) : float2(group, beside)) * (32.0f * 0x1p-24f);
+                const ushort g = h * 2 + k / 2, s = 2 * (k & 1);
+#pragma unroll
+                for (ushort c = 0; c < 2; ++c)
+                {
+                    const auto product = [&](ushort from) {
+                        return fma(float4(v[from + 4], v[from + 5], v[from + 6], v[from + 7]), 1.0f / TSG_FE_REST, float4(v[from], v[from + 1], v[from + 2], v[from + 3]));
+                    };
+                    const float4 s0 = float4(scale[c][0][g][s], scale[c][1][g][s], scale[c][2][g][s], scale[c][3][g][s]);
+                    const float4 s1 = float4(scale[c][0][g][s + 1], scale[c][1][g][s + 1], scale[c][2][g][s + 1], scale[c][3][g][s + 1]);
+                    total[c] += (product(8 * c) - less.x) * s0 + (product(16 + 8 * c) - less.y) * s1;
+                }
+            }
+        }
+        sum[0] += total[0] * d[0];
+        sum[1] += total[1] * d[1];
+    }
+    parts[(sg * 2) * 32 + lane] = sum[0];
+    parts[(sg * 2 + 1) * 32 + lane] = sum[1];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!live) return;
+    for (ushort c = sg; c < 2; c += TSG_FE_S)
+    {
+        float4 s = 0.0f;
+        for (ushort q = 0; q < TSG_FE_S; ++q) s += parts[(q * 2 + c) * 32 + lane];
+        s *= TSG_FE_ONE / a.unit;
+        if (a.limit > 0.0f) s = tsg_fe_activation(s, a.limit);
+        *(device packed_float4*)(out + ulong(pair) * a.N + tg.x * 32 + in + 16 * c) = packed_float4(s);
+    }
+}
+
+#elif !defined(TSG_FE_ONLY_ONE)
 kernel void tsg_fe_tile(constant TsgFeArgs& a [[buffer(0)]], device const float* x [[buffer(1)]], device const uchar* w [[buffer(2)]],
                         device const float* unit [[buffer(3)]], device const TsgFeTile* tiles [[buffer(4)]], device float* out [[buffer(5)]],
                         threadgroup float4* parts [[threadgroup(0)]], uint2 tg [[threadgroup_position_in_grid]],
@@ -507,7 +759,7 @@ kernel void tsg_fe_tile(constant TsgFeArgs& a [[buffer(0)]], device const float*
     const ushort2 at = tsg_fe_lane(lane);
     const ushort in = at.x, o = in / 4;   // the eight inputs of a group this lane has: 2 in ..
 #if TSG_FE_USE == 2
-    const uint pair = tg.y * 8 + at.y, expert = 0;
+    const uint pair = at.y, expert = 0;
     const bool live = pair < a.rows;
     device const float* row = x + (live ? ulong(pair) * a.width : 0);   // past the last row the first one's values, times zero
     const float up = live ? a.unit : 0.0f, back = 1.0f / a.unit;

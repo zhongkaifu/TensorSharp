@@ -15,6 +15,16 @@ Outputs in the run directory: `summary.json` (`complete` is false until the end;
 hashes), `targets.i32`, `nll.f64`, `topk_ids.i32`, `topk_lp.f32` (one row per scored position).
 
 - `--bos`: every window begins with BOS in place of its first token, as llama-perplexity's do for a vocabulary that adds one.
+- `--window N`: the scored half runs as the verify windows of a drafted reply, N rows a forward, every row scored: compared
+  with a run of one row at a time (`compare.py`), it shows whether a window's rows are as good as plain decode's. `--keep K`
+  keeps the first K rows of each window and starts the next one after them, as when the drafts past them were refused (a hybrid
+  stack's recurrent states go back to the kept row, which they hold for windows of up to 16 rows: a wider one is kept whole).
+- `--tree PERCENT` (with `--window N`): the windows are a request's of a batched step, and that share of their rows holds other
+  tokens, each following any row before it: the text's rows lie among them as in a verify whose drafts branch, are scored, and
+  move to their places at the commit. `--tree 0` runs the same steps without branches, the run to compare with. A chunk's last
+  tokens that fill no window are not scored.
+- `--prompt-products f16|int8`: the CLI's flag of that name for the prompt forward on `ggml_metal`; without it the family's own
+  default. With `--window 8` behind it the rounding of a prompt is all that differs between two runs.
 - `--append`: continue an earlier run in the same directory up to `--chunks` in total; the chunks already scored must cover
   the same tokens (per-chunk SHA-256).
 - `--cases FILE`: teacher-force recorded continuations after their prompts (`[{"name", "prompt", "continuation"}]`, raw text

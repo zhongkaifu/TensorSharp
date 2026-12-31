@@ -199,7 +199,7 @@ public partial class SpeculativeExecutionTests
 
     /// <summary>The fake model with a per-request trunk the batched step serves (<see cref="IBatchedSpeculativeTarget"/>):
     /// a verify writes each window's draws and feature rows, a commit advances each request by its kept rows.</summary>
-    private sealed class FakeBatchedSpeculativeModel : FakeSpeculativeModel, ISpeculativeTarget, IBatchedSpeculativeTarget
+    private class FakeBatchedSpeculativeModel : FakeSpeculativeModel, ISpeculativeTarget, IBatchedSpeculativeTarget
     {
         private readonly Dictionary<string, int> _lengths = new(StringComparer.Ordinal);
         public long CommitCost { get; set; }

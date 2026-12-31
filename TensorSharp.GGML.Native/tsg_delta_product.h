@@ -14,7 +14,8 @@
 //
 // A verify window's row r needs S_r q_r, and S_r is S_-1 behind the updates of the rows up to it. Going back over them from x = q_r,
 // c = b (k . x) is what an update adds of its value, x - c k what is left to read before it, and g x before the token's decay; so
-// S_r q_r = S_-1 x + sum c v, and all rows take one pass over a state that stays as it was. The commit makes the kept rows' updates.
+// S_r q_r = S_-1 x + sum c v, and all rows take one pass over a state that stays as it was. The commit makes the kept rows' updates. The
+// rows up to it are those that a row follows: in a window whose proposals branch, not all of the rows before it.
 // (A prompt's scan with the state in registers, and the tokens of a head in order, follow DwarfStar's kernels for this model, MIT.)
 #pragma once
 
@@ -50,9 +51,15 @@ struct tsg_delta_product_sequence
     // values); the state [128, 64, heads]; and of a verify window its saved planes (the convolution's outputs [channels, saved rows], the
     // decays' logs [heads, saved rows], the betas [3 heads, saved rows]) and its history [3 + rows, channels].
     tsg_delta_product_cells window, state, saved, history;
+    // Of a verify window whose proposals branch: where the convolution finds each row's four inputs, oldest first, as columns of the history
+    // (0 to 2: the inputs before the window; 3 + r: its row r), I32 [rows, 4]. The newest is the row's own, the one before it that of the row
+    // it follows. In the commit of such a window: the rows it keeps, each following the one before, I32 [kept]. An input of the graph, which
+    // the node reads when it runs; null for a chain.
+    ggml_tensor* follows = nullptr;
     int rows = 1;
     int saved_rows = 0;   // the room of a saved plane
     int kept = 0;         // of a commit
+    int path = -1;        // of a commit without a node: where the rows it keeps begin in the call's paths (-1: they are its first ones)
     bool is_window() const { return saved.leaf != nullptr; }
 };
 
@@ -83,6 +90,9 @@ std::int64_t metal_delta_product_rows(const tsg_delta_product& step);
 // Encodes one of the nodes behind what is already encoded. With `wait`, submits and waits. False (with the last error) when it could
 // not be encoded.
 bool metal_delta_product_run(ggml_backend* backend, ggml_tensor* node, bool wait);
+// The commit of windows, which TSG_DELTA_PRODUCT_COMMIT is in a graph, without one: encoded in the open stream's command buffer or in
+// one of its own. `paths` holds the rows that windows with a `path` keep.
+bool metal_delta_product_commit(ggml_backend* backend, const tsg_delta_product& windows, float key_eps, const std::vector<std::int32_t>& paths);
 // Diagnostics: the nodes encoded since the process started.
 std::int64_t metal_delta_product_nodes();
 #endif

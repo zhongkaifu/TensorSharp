@@ -472,6 +472,14 @@ namespace TensorSharp.Runtime.Speculative
         /// </summary>
         int DraftBlock(int lastToken, float[]? hPrev, int position, int[] draftOut, float[] confOut) => 0;
 
+        /// <summary>
+        /// <see cref="DraftBlock"/> that hands over what its pass knows of every position instead of the chain it would propose
+        /// (<see cref="DraftLattice"/>): at most <paramref name="width"/> positions, each with its candidates, for a tree of
+        /// proposals to grow from (<see cref="DraftTree"/>). Null with nothing drafted where the head only makes chains, now or at
+        /// all; the caller then asks for one.
+        /// </summary>
+        DraftLattice? DraftBlockLattice(int lastToken, float[]? hPrev, int position, int width) => null;
+
         /// <summary>Replay verified trunk tokens through the draft head so its
         /// KV cache tracks exact trunk hidden states (llama.cpp's draft-mtp
         /// process()). Row k of <paramref name="hRows"/> is the hidden state of
@@ -641,6 +649,12 @@ namespace TensorSharp.Runtime.Speculative
         bool TryDraftBatch(IReadOnlyList<string> requestIds, int[] anchors, float[][] carries, int[] positions,
             int[][] tokensOut, float[][] confOut) => false;
 
+        /// <summary><see cref="TryDraftBatch"/> with each sequence's lattice of <paramref name="width"/> positions
+        /// (<see cref="IDraftHead.DraftBlockLattice"/>) instead of its chain. False, with nothing drafted, where the drafter makes
+        /// chains only; the caller then asks for those.</summary>
+        bool TryDraftBatchLattices(IReadOnlyList<string> requestIds, int[] anchors, float[][] carries, int[] positions, int width,
+            DraftLattice[] latticesOut) => false;
+
         /// <summary>Width of the proposal block <see cref="TryDraftBatch"/> fills per sequence.</summary>
         int BatchDraftBlockWidth => 0;
 
@@ -728,6 +742,33 @@ namespace TensorSharp.Runtime.Speculative
         /// <summary>Advance sequence i of the last verify by <c>kept[i]</c> tokens
         /// (1 .. window). Throws when the caches may be partially advanced.</summary>
         void CommitBatchedSpecVerify(IReadOnlyList<string> requestIds, int[] positions, int[] kept);
+
+        /// <summary>
+        /// The widest window (the anchor included) of each of <paramref name="sequences"/> sequences whose proposals may branch
+        /// (<see cref="DraftTree"/>): a row then sees its sequence's cache, the rows of its window it follows and itself, at the
+        /// position after its parent's, and the commit moves the rows kept to where a chain would have written them. 0 where every
+        /// window is a chain.
+        /// </summary>
+        int BatchedSpecTreeWindow(int sequences) => 0;
+
+        /// <summary>
+        /// The verify of windows whose proposals branch: <paramref name="parents"/> [sequences * window] is the row of its own
+        /// window that each row follows (-1 for the anchor, the window's row 0; every other row stands behind what it follows).
+        /// Each row's argmax into <paramref name="drawn"/>, or with none every row's logits, which stay where the model holds them
+        /// or in <paramref name="scratch"/> as <see cref="TryBatchedSpecVerifyLogits(IReadOnlyList{string}, int[], int, int[], float[], ref float[], long, out float[])"/>'s
+        /// do. False, with every cache untouched, when the trunk declines.
+        /// </summary>
+        bool TryBatchedSpecVerifyTree(IReadOnlyList<string> requestIds, int[] positions, int window, int[] tokens, int[] parents,
+            int[]? drawn, float[]? features, ref float[]? scratch, long scratchLength, out float[]? logits)
+        {
+            logits = null;
+            return false;
+        }
+
+        /// <summary><see cref="CommitBatchedSpecVerify"/> of a verify whose windows branched: <paramref name="paths"/>[i] holds the
+        /// rows of sequence i's kept proposals in the order of their text, kept[i] - 1 of them (null: rows 1, 2, ..).</summary>
+        void CommitBatchedSpecVerifyTree(IReadOnlyList<string> requestIds, int[] positions, int[] kept, int[]?[] paths)
+            => throw new NotSupportedException("This trunk verifies chains only.");
 
         /// <summary>
         /// Whether the batched verify keeps every sequence's drafter in step itself: the caller then passes no features to

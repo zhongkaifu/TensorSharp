@@ -65,9 +65,11 @@ namespace TensorSharp.Models
         /// <summary>(Not on nodes of a multi-node placement: a checkpoint file is one node's layers.)</summary>
         public bool SupportsRetainedCacheSerialization => SupportsPrefixCheckpoints && !SlotApiAcrossNodes;
 
-        /// <summary>The namespace a checkpoint belongs to: the cache identity and the backend kind
-        /// (GGML backends keep recurrent state in device tensors, the others in managed arrays).</summary>
-        private string CheckpointNamespace => KVStateFingerprint + "|" + (IsGgmlBackend ? "ggml" : _backend.ToString().ToLowerInvariant());
+        /// <summary>The namespace a checkpoint belongs to: the cache identity, the backend kind
+        /// (GGML backends keep recurrent state in device tensors, the others in managed arrays) and, on ggml_metal, how the prompt's
+        /// rows were rounded where that is not what every family does: a run told <c>--prompt-products f16</c> restores no rounded prompt.</summary>
+        internal string CheckpointNamespace => KVStateFingerprint + "|" + (IsGgmlBackend ? "ggml" : _backend.ToString().ToLowerInvariant())
+            + (_backend != BackendType.GgmlMetal ? "" : PromptRowsRound ? "|prompt=int8" : RoundsPromptRows ? "|prompt=f16" : "");
 
         private bool RecurrentStatesCopy
         {

@@ -226,11 +226,17 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
         /// <summary>The layer's output [h, rows] as the decoder runtime emits it (GraphFusion.MoeWeightedReduce, the routes' views
         /// before their sum: ggml-metal fuses the two; then GraphFusion.SharedExpertGate).</summary>
         public float[] Run(bool own, float[] x, int[] ids, float[] weights, int routes, bool rounds = false)
+            => Run(own, x, ids, weights, routes, rounds, [], (g, sum, _) => [(sum, (long)x.Length)])[0];
+
+        /// <summary>The same with what <paramref name="after"/> makes of the output and the weights <paramref name="more"/>.</summary>
+        public float[][] Run(bool own, float[] x, int[] ids, float[] weights, int routes, bool rounds, (int Format, long[] Shape, Array Values)[] more,
+            Func<GraphProgramBuilder, int, int[], (int Node, long Floats)[]> after)
         {
             int rows = ids.Length / routes;
             Blocks[] stacks = Both != null ? [Both, Downs] : _gate == Gate.ClampedSquaredRelu ? [Ups, Downs] : [Gates, Ups, Downs], all = _shared > 0 ? [.. stacks, SharedGate, SharedUp, SharedDown] : stacks;
             List<(int, long[], Array)> leaves = all.Select(b => (b.Format, b.Shape, (Array)b.Raw)).ToList();
             if (_shared > 0) leaves.Add((GraphFormat.F32, [_h, 1], Share));
+            leaves.AddRange(more);
             const int rest = 3;   // a router's picks are the first of a longer line of a sort
             int[] line = Enumerable.Range(0, (routes + rest) * rows).Select(i => i % (routes + rest) is int r && r < routes ? ids[i / (routes + rest) * routes + r] : (i * 7 + 1) % _experts).ToArray();
             return MetalPromptExpertTests.Run(own, leaves, [(x, [_h, rows]), (line, [routes + rest, rows]), (weights, [1, routes, rows])], (g, leaf, input) =>
@@ -278,8 +284,8 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
                     sum = g.Op(GraphOp.Add, routed, g.Op(GraphOp.Mul, shared, g.Op(GraphOp.Sigmoid, g.Op(GraphOp.MulMat, s[3], input[0]))));
                     g.EndFused([sum]);
                 }
-                return [(sum, (long)_h * rows)];
-            }, rounds)[0];
+                return after(g, sum, leaf[^more.Length..]);
+            }, rounds);
         }
 
         /// <summary>The root mean square error of the results of rows <paramref name="which"/> over that of the F64 sums: of the values
@@ -603,6 +609,55 @@ public sealed class MetalPromptExpertTests(ITestOutputHelper output)
             }
         }
         Assert.Empty(far);
+    }
+
+    /// <summary>The sums that only an RMS norm and a gain read, before a dense product of a few rows (Mistral 5's, whose experts read and write a narrower
+    /// stream), come normed out of the experts' last pass; somebody else who reads the sums has them from a node of their own. Rows of no weight and of tiny
+    /// sums keep the norm's epsilon. (The product of more than eight rows is not a few-row kernel's: it rounds the normed rows to halves.)</summary>
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.PromptExperts)]
+    [InlineData(768, 1e-5f)]
+    [InlineData(1536, 1e-3f)]      // (wider than a threadgroup has values)
+    public void TheSumsOfAFewRowsExpertsComeNormed(int h, float eps)
+    {
+        const int f = 512, routes = 10, height = 2048, experts = 40;
+        var layer = new Layer(Gate.ClampedSquaredRelu, IQ2XXS, IQ1S, h, f, experts);
+        var matrix = new Blocks(31, Q5, h, height);
+        float[] gain = Rows(32, h, 1);
+        foreach (int rows in new[] { 2, 3, 8, 20 })
+        {
+            int few = rows <= 8 ? 1 : 0;   // of the matrix's products, on the few-row kernels
+            (int[] ids, float[] weights) = Routes(rows, rows, routes, (t, r, rng) => (t + r * 4 + rng.Next(3)) % experts);
+            weights.AsSpan(routes, routes).Clear();
+            for (int r = 0; r < routes && rows > 2; r++) weights[2 * routes + r] *= 1e-6f;
+            float[] x = Rows(rows + 33, h, rows, 2);
+            float[][] Steps(bool read) => layer.Run(true, x, ids, weights, routes, false, [(Q5, matrix.Shape, matrix.Raw), (GraphFormat.F32, [h], gain)], (g, sum, w) =>
+            {
+                int made = g.Op(GraphOp.MulMat, w[0], g.Op(GraphOp.Mul, g.Op(GraphOp.RmsNorm, [sum], [], [eps]), w[1]));
+                return read ? [(made, (long)height * rows), (sum, (long)h * rows)] : [(made, (long)height * rows)];
+            });
+            long before = GgmlMetalPromptExperts.Layers, products = GgmlMetalStepKernels.KQuantProducts, undeclared = GgmlMetalStepKernels.Encoder.Undeclared;
+            float[][] both = Steps(read: true);
+            Assert.Equal((before + 2, products + few), (GgmlMetalPromptExperts.Layers, GgmlMetalStepKernels.KQuantProducts));
+            float[] alone = Steps(read: false)[0];
+            Assert.Equal((before + 3, products + 2 * few), (GgmlMetalPromptExperts.Layers, GgmlMetalStepKernels.KQuantProducts));
+            Assert.Equal(undeclared, GgmlMetalStepKernels.Encoder.Undeclared);
+            Assert.True(Same(alone, both[0]));
+            double worst = 0;
+            for (int t = 0; t < rows; t++)
+            {
+                double[] sum = [.. both[1].Skip(t * h).Take(h).Select(v => (double)v)];
+                double by = 1 / Math.Sqrt(sum.Sum(v => v * v) / h + eps), off = 0, all = 0;
+                for (int n = 0; n < height; n += 7)
+                {
+                    double exact = matrix.At(n).Select((w, i) => w * sum[i] * by * gain[i]).Sum();
+                    (off, all) = (off + Math.Pow(alone[t * height + n] - exact, 2), all + exact * exact);
+                }
+                if (t == 1) Assert.Equal(0, off);
+                else worst = Math.Max(worst, Math.Sqrt(off / all));
+            }
+            output.WriteLine($"{h} values, {rows} rows: within {worst:E2}");
+            Assert.InRange(worst, 0, few == 1 ? 2e-6 : 5e-4);
+        }
     }
 
     /// <summary>A step has as many pairs of a row and an expert as its plan has threads, which another GPU may give it fewer of: a step of more runs on

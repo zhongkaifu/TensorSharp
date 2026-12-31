@@ -115,7 +115,7 @@ namespace
     {
         static const int level = [] {
             const char* v = std::getenv("TS_METAL_STREAM_STATS");
-            return v != nullptr && v[0] >= '1' && v[0] <= '2' ? v[0] - '0' : 0;
+            return v != nullptr && v[0] >= '1' && v[0] <= '3' ? v[0] - '0' : 0;
         }();
         return level;
     }
@@ -181,7 +181,7 @@ namespace
     {
         s.encoded += nodes;
         if (s.place == tsg::StreamPlace::Held) return;   // in one piece, at its end
-        if (s.encoded >= s.budget || stats_level() == 2) submit(s);
+        if (s.encoded >= s.budget || stats_level() >= 2) submit(s);
     }
 
     // Under s.mu, the graph's command buffers complete: the diagnostic's sums and its lines. `cpu`: the calling thread's time
@@ -201,7 +201,7 @@ namespace
             gaps += gap;
             if (i > 0) starved += std::max(0.0, g.sent[i].committed - end);
             scheduling += b.kernelEndTime - b.kernelStartTime;
-            if (stats_level() == 2)
+            if (stats_level() >= 2)
             {
                 auto& l = a.labels[g.sent[i].label];
                 l[0] += 1;
@@ -238,11 +238,11 @@ namespace
                      g.key.c_str(), a.n, a.before * ms, a.wall * ms, a.wall_min * 1e3, a.host * ms, a.ggml * ms, a.stretches * per, a.own * per,
                      a.wait * ms, a.cpu * ms, a.buffers * per, a.busy * ms, a.span * ms, a.gaps * ms, a.starved * ms, a.first_commit * ms,
                      a.first_start * ms, a.tail * ms, a.scheduling * ms);
-        if (stats_level() != 2) return;
+        if (stats_level() < 2) return;
         std::vector<std::pair<double, std::string>> order;
         for (const auto& [name, l] : a.labels) order.emplace_back(-l[1], name);
         std::sort(order.begin(), order.end());
-        for (std::size_t i = 0; i < order.size() && i < 24; i++)
+        for (std::size_t i = 0; i < order.size() && i < (stats_level() == 3 ? 80 : 24); i++)
         {
             const auto& l = a.labels[order[i].second];
             std::fprintf(stderr, "[metal stream]   %s | %s: %.1f a graph, %.1f us each on the device (%.2f ms a graph), %.1f us idle before\n",
@@ -410,7 +410,7 @@ void metal_stream_keep(void* object)
 
 void metal_stream_label(const char* what)
 {
-    if (stats_level() != 2) return;
+    if (stats_level() < 2) return;
     Stream& s = stream();
     std::lock_guard<std::mutex> lock(s.mu);
     if (s.label.empty() && what != nullptr) s.label = what;
@@ -456,7 +456,7 @@ bool metal_stream_ggml(ggml_cgraph* graph, int from, int to)
                 i += taken;
             }
             ggml_metal_op_free(ops);
-            if (stats_level() == 2 && s.label.empty())
+            if (stats_level() >= 2 && s.label.empty())
             {
                 // One node by itself is named with its shapes, a few by their operations, anything longer is "ggml".
                 const ggml_tensor* only = nullptr;

@@ -110,8 +110,17 @@ namespace TensorSharp.Runtime.Speculative
                 tokens = _narrowTokens[w] ??= new int[w];
                 conf = _narrowConf[w] ??= new float[w];
             }
-            int n = _head.DraftBlock(ctx.LastToken, ctx.CarryHidden, ctx.Position, tokens, conf);
+            int n = DraftBlock(ctx, tokens, conf);
             return SelectDrafts(tokens, conf, n, ctx.MaxTokens, draftOut);
+        }
+
+        /// <summary>One pass of the head, as wide as the buffers: its own chain or, for a reply that samples, the chain under the noise of the
+        /// draws that will meet it (<see cref="DraftContext.Draws"/>) where the head hands over its lattice.</summary>
+        private int DraftBlock(in DraftContext ctx, int[] tokens, float[] conf)
+        {
+            DraftLattice? lattice = ctx.Draws.AreSampled
+                ? _head.DraftBlockLattice(ctx.LastToken, ctx.CarryHidden, ctx.Position, tokens.Length)?.Under(ctx.Draws) : null;
+            return lattice?.Chain(tokens, conf) ?? _head.DraftBlock(ctx.LastToken, ctx.CarryHidden, ctx.Position, tokens, conf);
         }
 
         private int[][]? _narrowTokens;
@@ -141,9 +150,18 @@ namespace TensorSharp.Runtime.Speculative
                 tokens = _narrowTokens[w] ??= new int[w];
                 conf = _narrowConf[w] ??= new float[w];
             }
-            int n = Math.Min(_head.DraftBlock(ctx.LastToken, ctx.CarryHidden, ctx.Position, tokens, conf), tokens.Length);
+            int n = Math.Min(DraftBlock(ctx, tokens, conf), tokens.Length);
             return TakeScored(tokens, conf, n, ctx.MaxTokens, draftOut, confidenceOut);
         }
+
+        /// <summary>
+        /// What the block's pass knows of its positions (<see cref="IDraftHead.DraftBlockLattice"/>), for a tree of proposals: as many
+        /// as <see cref="DraftContext.MaxTokens"/> where the head's block fits its window, else the whole block, under the noise of the
+        /// draws that will meet them (<see cref="DraftContext.Draws"/>). Null, with nothing drafted, where the head makes chains only.
+        /// </summary>
+        public DraftLattice? ProposeLattice(in DraftContext ctx)
+            => _head.DraftBlockLattice(ctx.LastToken, ctx.CarryHidden, ctx.Position,
+                _head.DraftBlockFitsWindow ? Math.Min(ctx.MaxTokens, BlockSize) : BlockSize)?.Under(ctx.Draws);
 
         /// <summary>One drafted block's first <paramref name="maxTokens"/> proposals and their confidences, ungated: shared
         /// by <see cref="ProposeScored"/> and blocks drafted for several sequences at once.</summary>

@@ -248,11 +248,55 @@ public sealed class GroupedInt4ProductTests(ITestOutputHelper output)
         foreach (int rows in new[] { 1, 2, 5, 8, 16, 17, 28, 32, 33, 64, 65, 100, 128, 129, 512, 700 })
         {
             (float[] X, float[] Y) tokens = (Tokens(100 + rows, K, rows), Tokens(200 + rows, Wide, rows));
+            long tiles = backend == GgmlBackendType.Metal ? GgmlMetalStepKernels.GroupedInt4Tiles : 0;
             float[][] got = Run(backend, w, rows, true, tokens)[0];
+            if (backend == GgmlBackendType.Metal) Assert.Equal(rows > 64, GgmlMetalStepKernels.GroupedInt4Tiles > tiles);
             double worst = WorstError(w, tokens, rows, got);
             output.WriteLine($"{backend}, {rows} tokens: largest error {worst:E2} of the sums' magnitude");
             Assert.True(worst < 1e-6, $"{rows} tokens: {worst:E2}");
         }
+    }
+
+    /// <summary>Whether a prompt's tiles run on this GPU is asked as a graph is built, not at its first product: behind the ops before it, whose command
+    /// buffer has its place in the queue, that would be waited for without end. Where they do not run, the kernel before gives the same bits.</summary>
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void APromptsFirstProductsMayStandBehindOtherOps()
+    {
+        if (!RouteRuns(GgmlBackendType.Metal)) return;
+        const int rows = 200;
+        Matrix w = RandomMatrix(1, K, Q, grouped: true);
+        float[] tokens = Tokens(21, K, rows);
+        // The products of twice the tokens, which an op of ggml's makes.
+        float[] Behind()
+        {
+            GCHandle weight = GCHandle.Alloc(w.Blocks, GCHandleType.Pinned), input = GCHandle.Alloc(tokens, GCHandleType.Pinned);
+            try
+            {
+                var g = new GraphProgramBuilder(record: true);
+                g.MarkTokenInt8Activations();
+                int x = g.Leaf(GraphLeafRole.Input, GraphFormat.F32, [K, rows], IntPtr.Zero, 4L * K * rows);
+                int leaf = g.Leaf(GraphLeafRole.Weight, 12 /* Q4_K */, [K, Q], weight.AddrOfPinnedObject(), w.Blocks.Length);
+                int y = g.Op(GraphOp.MulMat, leaf, g.Op(GraphOp.Scale, [x], default, [2f]));
+                g.Output(y, (long)Q * rows);
+                using IGraphPlan plan = GgmlGraphExecutor.For(GgmlBackendType.Metal).Compile(g.ToProgram(replayable: true, reorder: false));
+                Assert.True(plan.Run([x], [input.AddrOfPinnedObject()], [4L * tokens.Length]), plan.LastError);
+                return (float[])plan.Outputs[0].Clone();
+            }
+            finally
+            {
+                GgmlGraphExecutor.For(GgmlBackendType.Metal).Invalidate(weight.AddrOfPinnedObject());
+                weight.Free();
+                input.Free();
+            }
+        }
+        float[] wide, tiled;
+        long tiles = GgmlMetalStepKernels.GroupedInt4Tiles;
+        using (new MetalThreads(32, "tsg_w4a8_tiles")) wide = Behind();
+        Assert.Equal(tiles, GgmlMetalStepKernels.GroupedInt4Tiles);
+        tiled = Behind();   // asks again
+        Assert.Equal(tiles + 1, GgmlMetalStepKernels.GroupedInt4Tiles);
+        Assert.Contains(tiled, v => v != 0);
+        Assert.True(MemoryMarshal.AsBytes<float>(wide).SequenceEqual(MemoryMarshal.AsBytes<float>(tiled)));
     }
 
     /// <summary>A replayed step's products follow its new tokens, bit for bit as a fresh program computes them.</summary>

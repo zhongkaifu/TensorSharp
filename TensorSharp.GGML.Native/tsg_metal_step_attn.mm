@@ -187,8 +187,9 @@ namespace
         std::int64_t rows = 0;
         ggml_metal_buffer_id in[COUNT] = {}, spans = {};
         std::uint32_t ld[COUNT] = {}, head = 0, ask = 0;   // floats between two rows, and between two query heads (an index's)
-        std::vector<tsg::metal::Range> reads, caches;
+        std::vector<tsg::metal::Range> reads, caches;    // what the caches' new rows are made of, and the caches
         std::vector<tsg::metal::Range> asked, indexes;   // what a selection's queries are made of, and the sequences' indexes
+        std::vector<tsg::metal::Range> own;              // the sequences' own cells: every kernel but the index queries' reads them
         std::vector<ggml_metal_buffer_id> k, v, cells, index;
         std::vector<std::uint8_t> lane_of;
 
@@ -208,9 +209,10 @@ namespace
                     index.push_back(bytes_of(l.index, kWho));
                     indexes.push_back(range_of(index.back(), ggml_nbytes(l.index)));
                 }
-                reads.push_back(range_of(cells.back(), ggml_nbytes(l.cells)));
+                own.push_back(range_of(cells.back(), ggml_nbytes(l.cells)));
                 lane_of.insert(lane_of.end(), static_cast<std::size_t>(l.cells->ne[0]), static_cast<std::uint8_t>(i));
             }
+            reads = own;
             rows = static_cast<std::int64_t>(lane_of.size());
             static constexpr int kKeys[] = { K, V, K_NORM, POSITIONS };   // the operands of keys and values alone
             for (int s = 0; s < (a.heads == 0 ? 4 : GATES + (a.gated ? 1 : 0) + (a.kept > 0 ? 2 : 0)); s++)
@@ -253,8 +255,10 @@ namespace
         // A kernel for the node's heads.
         int of(Kernel kernel) const { return kernel + (a.head_dim == 256 ? 1 : 0); }
 
+        // The sequences for a kernel, which reaches their cells and of the rest what it says it does: the ranges of its dispatch name that.
+        enum Reach : int { CELLS = 0, CACHES = 1, INDEX = 2 };
         API_AVAILABLE(macos(13.0), ios(16.0))
-        void bind_lanes(id<MTLComputeCommandEncoder> enc, NSUInteger at) const
+        void bind_lanes(id<MTLComputeCommandEncoder> enc, NSUInteger at, int reach) const
         {
             Lane table[kLanes];
             tsg::metal::Addresses address(enc, MTLResourceUsageRead | MTLResourceUsageWrite);
@@ -262,7 +266,9 @@ namespace
             for (std::size_t i = 0; i < a.lanes.size(); i++)
             {
                 const std::uint32_t n = static_cast<std::uint32_t>(a.lanes[i].cells->ne[0]);
-                table[i] = { address(k[i]), address(v[i]), address(cells[i]), a.kept > 0 ? address(index[i]) : 0, first, n, static_cast<std::uint32_t>(a.lanes[i].k->ne[1]), 0 };
+                const bool cache = (reach & CACHES) != 0;
+                table[i] = { cache ? address(k[i]) : 0, cache ? address(v[i]) : 0, address(cells[i]), (reach & INDEX) != 0 ? address(index[i]) : 0, first, n,
+                             static_cast<std::uint32_t>(a.lanes[i].k->ne[1]), 0 };
                 first += n;
             }
             [enc setBytes:table length:a.lanes.size() * sizeof(Lane) atIndex:at];
@@ -278,7 +284,7 @@ namespace
             for (int i = Q; i <= POSITIONS; i++) bind(enc, a.heads == 0 && i == Q ? in[K] : a.heads == 0 && i == Q_NORM ? in[K_NORM] : in[i], i);
             bind(enc, queries, 6);
             [enc setBytes:&args length:sizeof(args) atIndex:7];
-            bind_lanes(enc, 8);
+            bind_lanes(enc, 8, CACHES);
             [enc setBytes:lane_of.data() length:lane_of.size() atIndex:9];
             [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(a.heads + a.kv_heads), static_cast<NSUInteger>(rows), 1) threadsPerThreadgroup:MTLSizeMake(kSimd, 1, 1)];
         }
@@ -303,24 +309,27 @@ namespace
             std::int64_t most = 0;
             for (const auto& l : a.lanes) most = std::max(most, l.cells->ne[0]);
             std::vector<Range> from = indexes;
+            from.insert(from.end(), own.begin(), own.end());
             from.push_back(asks_range);
             enc = node_encoder().next(dev, from, { scores_range });
             [enc setComputePipelineState:s.pipelines[SCORE]];
             bind(enc, asks, 0);
             bind(enc, scores, 1);
             [enc setBytes:&args length:sizeof(args) atIndex:2];
-            bind_lanes(enc, 3);
+            bind_lanes(enc, 3, INDEX);
             [enc dispatchThreadgroups:MTLSizeMake(a.lanes.size(), static_cast<NSUInteger>(std::max<std::int64_t>(1, (last / kBlock + kScoreBlocks - 1) / kScoreBlocks)), 1)
                 threadsPerThreadgroup:MTLSizeMake(static_cast<NSUInteger>((most * kIndexHeads + 15) / 16) * kSimd, 1, 1)];
 
             std::vector<Range> chosen{ range_of(marks, floats(rows * args.words)) };
             if (lists != nullptr) chosen.push_back(range_of(*lists, floats(rows * (a.kept + 1))));
-            enc = node_encoder().next(dev, { scores_range }, chosen);
+            from = own;
+            from.push_back(scores_range);
+            enc = node_encoder().next(dev, from, chosen);
             [enc setComputePipelineState:s.pipelines[MARK]];
             bind(enc, scores, 0);
             bind(enc, marks, 1);
             [enc setBytes:&args length:sizeof(args) atIndex:2];
-            bind_lanes(enc, 3);
+            bind_lanes(enc, 3, CELLS);
             [enc setBytes:lane_of.data() length:lane_of.size() atIndex:4];
             bind(enc, lists != nullptr ? *lists : marks, 5);   // written for the rows that go by them alone
             [enc dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(4 * kSimd, 1, 1)];
@@ -354,11 +363,12 @@ namespace
 
         // Which cells a row sees: its own say it, or a ring's spans.
         const ggml_metal_buffer_id seen = a.ring ? with.spans : with.cells[0];
-        const Range seen_range = range_of(seen, ggml_nbytes(a.ring ? a.spans : a.lanes[0].cells));
+        std::vector<Range> sees = with.own;
+        if (a.ring) sees.push_back(range_of(seen, ggml_nbytes(a.spans)));
         if (a.kept > 0) with.select(s, dev, args, asks, scores, marks, by_list > 0 ? &lists : nullptr, plan.cells);
         std::vector<Range> reads = with.caches;
         reads.push_back(held);
-        reads.push_back(seen_range);
+        reads.insert(reads.end(), sees.begin(), sees.end());
         if (a.kept > 0) reads.push_back(range_of(marks, floats(rows * words)));
         if (by_list > 0) reads.push_back(range_of(lists, floats(rows * (a.kept + 1))));
         id<MTLComputeCommandEncoder> enc = node_encoder().next(dev, reads, parts);
@@ -366,7 +376,7 @@ namespace
         bind(enc, sums, 1);
         bind(enc, tails, 2);
         [enc setBytes:&args length:sizeof(args) atIndex:3];
-        with.bind_lanes(enc, 4);
+        with.bind_lanes(enc, 4, Operands::CACHES);
         bind(enc, seen, 6);
         // Tiles over their cells in so many shares: a tile's simdgroups are D / 128 for every 16 lines, and as many tiles go at a time as the
         // encoder's own bytes hold.
@@ -390,16 +400,16 @@ namespace
         over(with.of(LISTED_TILES), plan.lists, by_list, lists);
 
         reads = parts;
-        reads.push_back(seen_range);
+        reads.insert(reads.end(), sees.begin(), sees.end());
         if (a.gated) reads.push_back(range_of(with.in[Operands::GATES], ggml_nbytes(node->src[Operands::GATES])));
         enc = node_encoder().next(dev, reads, { range_of(out, floats(rows * width)) });
         [enc setComputePipelineState:s.pipelines[with.of(a.ring ? RING_MERGE : MERGE)]];
         bind(enc, sums, 0);
         bind(enc, tails, 1);
-        bind(enc, with.in[a.gated ? Operands::GATES : Operands::Q], 2);
+        bind(enc, a.gated ? with.in[Operands::GATES] : sums, 2);   // (read where there are gates)
         bind(enc, out, 3);
         [enc setBytes:&args length:sizeof(args) atIndex:4];
-        with.bind_lanes(enc, 5);
+        with.bind_lanes(enc, 5, Operands::CELLS);
         [enc setBytes:with.lane_of.data() length:with.lane_of.size() atIndex:6];
         bind(enc, seen, 7);
         [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(a.heads), static_cast<NSUInteger>(rows), 1) threadsPerThreadgroup:MTLSizeMake(kSimd, 1, 1)];
@@ -410,7 +420,7 @@ namespace
     {
         require(tsg::metal_step_attn_takes(a) && a.heads == 0, "keys of another shape");
         const Operands with(node, a);
-        with.prepare(s, dev, with.args(kShareCells), tsg::metal::bytes_of(node, kWho), with.caches);
+        with.prepare(s, dev, with.args(kShareCells), with.in[Operands::K], with.caches);   // (no heads, no queries)
     }
 
     API_AVAILABLE(macos(13.0), ios(16.0))

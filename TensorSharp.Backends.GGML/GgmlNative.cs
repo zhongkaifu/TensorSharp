@@ -37,6 +37,12 @@ public enum GgmlBackendType
 public readonly record struct SlotTensorCopy(IntPtr From, IntPtr To, long FromBytes, long ToBytes, long Heads, long HeadBytes, int Group,
     int Reserved = 0);
 
+/// <summary>A request cache some of whose rows move (<see cref="GgmlBasicOps.MoveCacheRows"/>): <paramref name="Heads"/> equal parts
+/// of rows of <paramref name="RowBytes"/>, position p in row p, or in row p % <paramref name="Ring"/> of a ring (0: no ring).</summary>
+/// <param name="Data">The cache tensor's host address, by which its device copy is known.</param>
+[StructLayout(LayoutKind.Sequential)]
+public readonly record struct MovedCache(IntPtr Data, long Bytes, long Heads, long RowBytes, long Ring);
+
     [StructLayout(LayoutKind.Sequential)]
     internal readonly struct GgmlTensorView2D
     {
@@ -2208,7 +2214,7 @@ internal enum GgmlIndexReductionOp
 
         [StructLayout(LayoutKind.Sequential)]
         internal readonly record struct DeltaNetWindow(IntPtr Window, IntPtr State, IntPtr Saved, IntPtr History, long StateOffset,
-            int Rows, int SavedRows, int Kept, int Reserved = 0);
+            int Rows, int SavedRows, int Kept, int Path = -1);
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
@@ -2224,6 +2230,23 @@ internal enum GgmlIndexReductionOp
                 result = TSGgml_CommitDeltaNetWindows(shape.KeyDim, shape.KeyHeads, shape.ValueDim, shape.ValueHeads, shape.ConvWidth,
                     w, windows.Length, c, copies.Length, wait ? 1 : 0);
             if (result < 0) throw new InvalidOperationException("GGML delta-net commit failed: " + GgmlBasicOps.LastNativeError());
+            return result == 1;
+        }
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static unsafe partial int TSGgml_CommitDeltaProductWindows(int keyDim, int valueDim, int heads, int updates, int convWidth, float keyEps,
+            DeltaNetWindow* windows, int count, int* paths, int pathRows, int wait);
+
+        internal static unsafe bool TryCommitDeltaProductWindows(in TensorSharp.Graph.DeltaProductShape shape, ReadOnlySpan<DeltaNetWindow> windows,
+            ReadOnlySpan<int> paths, bool wait)
+        {
+            int result;
+            fixed (DeltaNetWindow* w = windows)
+            fixed (int* p = paths)
+                result = TSGgml_CommitDeltaProductWindows(shape.KeyDim, shape.ValueDim, shape.Heads, shape.Updates, shape.ConvWidth, shape.KeyEps,
+                    w, windows.Length, p, paths.Length, wait ? 1 : 0);
+            if (result < 0) throw new InvalidOperationException("GGML delta-product commit failed: " + GgmlBasicOps.LastNativeError());
             return result == 1;
         }
 
@@ -2250,6 +2273,10 @@ internal enum GgmlIndexReductionOp
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static unsafe partial int TSGgml_CopySlotTensors(SlotTensorCopy* copies, int count, int toHost, long hostBytes);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static unsafe partial int TSGgml_MoveCacheRows(MovedCache* caches, int count, long* from, long* to, int rows);
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
@@ -3330,6 +3357,17 @@ internal enum GgmlIndexReductionOp
         {
             fixed (SlotTensorCopy* c = copies)
                 return TSGgml_CopySlotTensors(c, copies.Length, toHost ? 1 : 0, hostBytes) == 1;
+        }
+
+        /// <summary>Rows of request caches moved within them by this thread, position <paramref name="from"/>[i] to position
+        /// <paramref name="to"/>[i], where the caches' newest bytes are host memory. False: nothing was moved.</summary>
+        public static unsafe bool MoveCacheRows(ReadOnlySpan<MovedCache> caches, ReadOnlySpan<long> from, ReadOnlySpan<long> to)
+        {
+            if (from.Length != to.Length) throw new ArgumentException("every row that moves needs a place to go to.");
+            fixed (MovedCache* c = caches)
+            fixed (long* f = from)
+            fixed (long* t = to)
+                return TSGgml_MoveCacheRows(c, caches.Length, f, t, from.Length) == 1;
         }
 
         /// <summary>Upload all host bytes of <paramref name="key"/> into its device copy,

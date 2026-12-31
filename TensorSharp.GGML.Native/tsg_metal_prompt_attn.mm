@@ -197,7 +197,7 @@ namespace
             bind(enc, bytes_or(a.scores), 2);
             bind(enc, bytes_or(a.pools), 3);
             bind(enc, bytes_or(a.extras), 4);
-            bind(enc, mask, 5);
+            bind(enc, bytes_or(masked ? a.mask : nullptr), 5);
             bind(enc, lists, 6);
             bind(enc, counts, 7);
             [enc setThreadgroupMemoryLength:(blocks + 3) / 4 * 16 atIndex:0];

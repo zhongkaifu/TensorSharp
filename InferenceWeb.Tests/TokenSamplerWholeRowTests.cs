@@ -13,8 +13,9 @@ namespace InferenceWeb.Tests;
 /// </summary>
 public sealed class TokenSamplerWholeRowTests
 {
-    /// <summary>The draw as it was: every id ordered, then top-p, min-p, temperature and the draw over what is left.</summary>
-    private static int Oracle(float[] logits, SamplingConfig config, Random rng)
+    /// <summary>The draw by its rule: every id ordered, then top-p, min-p, temperature, and of what is left the largest log weight plus
+    /// noise, the 64 best with a noise each and all others with one together and a place among them.</summary>
+    private static int Oracle(float[] logits, SamplingConfig config, DrawNoise noise)
     {
         var scores = (float[])logits.Clone();
         int[] ids = Enumerable.Range(0, scores.Length).ToArray();
@@ -38,15 +39,15 @@ public sealed class TokenSamplerWholeRowTests
         if (ids.Length == 1) return ids[0];
         foreach (int i in ids) scores[i] *= 1f / config.Temperature;
         max = scores[ids[0]];
-        double sum = ids.Sum(i => Math.Exp(scores[i] - max));
-        if (!(sum > 0)) return ids[0];
-        double r = rng.NextDouble() * sum, at = 0;
-        foreach (int i in ids)
-        {
-            at += Math.Exp(scores[i] - max);
-            if (r <= at) return i;
-        }
-        return ids[^1];
+        if (!(ids.Sum(i => Math.Exp(scores[i] - max)) > 0)) return ids[0];
+        int[] rest = ids.Skip(64).ToArray();
+        double behind = rest.Sum(i => Math.Exp(scores[i] - max));
+        int best = ids.Take(64).MaxBy(i => scores[i] - max + noise.Of(i));
+        if (!(behind > 0) || scores[best] - max + noise.Of(best) > Math.Log(behind) + noise.OfTheRest) return best;
+        double place = noise.PlaceInTheRest * behind;
+        foreach (int i in rest)
+            if ((place -= Math.Exp(scores[i] - max)) < 0) return i;
+        return rest[^1];
     }
 
     /// <summary>A row of distinct values (equal ones have no order to agree on): a bell of the given width with a few leaders.</summary>
@@ -88,12 +89,11 @@ public sealed class TokenSamplerWholeRowTests
                 int draws = vocab > 10_000 ? 4 : 25;
                 var config = new SamplingConfig { Temperature = temperature, TopK = 0, TopP = topP, MinP = minP, RepetitionPenalty = 1f, Seed = 11 };
                 var sampler = new TokenSampler(config);
-                var oracle = new Random(11);
                 var rng = new Random(vocab);
                 for (int draw = 0; draw < draws; draw++)
                 {
                     float[] row = Row(rng, vocab, shape), before = (float[])row.Clone();
-                    int expected = Oracle(row, config, oracle), drawn = sampler.Sample(row);
+                    int expected = Oracle(row, config, sampler.DrawsFrom(draw).After(0)), drawn = sampler.Sample(row);
                     Assert.True(expected == drawn, $"{shape} row of {vocab}, draw {draw}: {drawn} drawn, {expected} by the ordered row");
                     Assert.Equal(before, row);
                 }

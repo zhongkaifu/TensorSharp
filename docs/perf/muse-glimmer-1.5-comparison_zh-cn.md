@@ -28,7 +28,8 @@ TensorSharp、[muse-inference](https://github.com/meta-models/muse-inference)（
 | 4 个请求并发 | **215.2** | 172.5 | 105.4 | 145.5 |
 
 - **带草稿模型的解码：** M5 Pro 上比 muse-inference 快 18%，A5000 上快 34%。
-- **提示处理：** M5 Pro 上与 muse-inference 持平（上下相差 2% 以内），A5000 上快 6–18%。
+- **提示处理：** M5 Pro 上与 muse-inference 持平（上下相差 2% 以内），A5000 上快 6–18%。此后 TensorSharp 在 M5 Pro 上又有提升：2,000 token 的提示 707 → 922 tok/s，
+  8,000 token 704 → 910 tok/s（2026 年 12 月 30 日测量；乘积的两个操作数都放在寄存器中，结果逐位相同）。各表保留对比当时的数字。
 - **不带草稿模型时：** 各引擎都受内存带宽限制，彼此相差 2% 以内；只有 A5000 上的 llama.cpp 明显偏慢。
 - **回答质量：** 与另外两个引擎相当，见[质量](#质量)。
 - 「本次工作之前」在 A5000 上指 TensorSharp 主分支（fa9ee50f1），在 Mac 上指第一个能加载该模型的版本。主分支不认识这个模型的

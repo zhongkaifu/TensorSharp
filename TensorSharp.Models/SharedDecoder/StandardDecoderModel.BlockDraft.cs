@@ -9,6 +9,7 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 
 using TensorSharp.Graph;
+using TensorSharp.Runtime.Speculative;
 
 namespace TensorSharp.Models
 {
@@ -57,11 +58,15 @@ namespace TensorSharp.Models
 
         internal int GraphDFlashInjects { get; private set; }
 
+        /// <summary>Blocks whose program returned the selector's lattice, one a request (<see cref="EmitDFlashLattice"/>).</summary>
+        internal int DraftLattices { get; private set; }
+
         /// <summary>Why the graph drafter stopped (an executor refused or failed one of its programs), or null.</summary>
         internal string GraphBlockDraftDeclineReason { get; private set; }
 
         private const string DFlashInjectShape = DraftShapePrefix + "dflash-inject";
         private const string DFlashBlockShape = DraftShapePrefix + "dflash-block";
+        private const string DFlashLatticeShape = ":lattice";   // (a block's program that returns its selector's lattice)
 
         /// <summary>Each ring's tensors as a slot (its K/V per layer): the steps bind it as their sequence's caches, which is
         /// what keeps a request's kept step from advancing over another request's ring.</summary>
@@ -177,6 +182,7 @@ namespace TensorSharp.Models
         /// as a disposed slot's do.</summary>
         private protected override void OnDFlashRingDisposing(Tensor[] ringK)
         {
+            ClearRowMoves();
             if (_dflashRingSlots == null || !_dflashRingSlots.Remove(ringK, out Slot slot)) return;
             ForgetDFlashFollowGraphsOf(ringK);
             ForgetGraphsOf(slot);
@@ -592,7 +598,17 @@ namespace TensorSharp.Models
         // ---------------------------------------------------------------- PASS C: the block
 
         private protected override int TryGraphDFlashDraftBlock(int anchorToken, int position, int b, int[] draftOut, float[] confOut)
+            => RunDFlashBlock(anchorToken, position, b, draftOut, confOut, asLattice: false, out _);
+
+        private protected override DraftLattice TryGraphDFlashLattice(int anchorToken, int position, int b)
+            => DraftsLattices && RunDFlashBlock(anchorToken, position, b, null, null, asLattice: true, out DraftLattice lattice) > 0 ? lattice : null;
+
+        /// <summary>One block of the bound request: its chain into <paramref name="draftOut"/> and <paramref name="confOut"/>, or with
+        /// <paramref name="asLattice"/> its <paramref name="lattice"/>. The number of positions drafted; 0 where the request stopped
+        /// drafting, -1 where the program does not run here.</summary>
+        private int RunDFlashBlock(int anchorToken, int position, int b, int[] draftOut, float[] confOut, bool asLattice, out DraftLattice lattice)
         {
+            lattice = null;
             if (b < 2 || GraphBlockDraftRefusal() != null) return -1;
             DFlashConfig cfg = DFlashSettings;
             // The block's drafts: rows 1 .. b - 1, or every row for a Markov head that samples from the anchor.
@@ -612,11 +628,12 @@ namespace TensorSharp.Models
             {
                 graph = RunTraced(b, new[] { DFlashRingSlot() }, new[] { 0 }, new[] { b }, new[] { position },
                     replayable: b <= SmallChunkRows, snapshots: false, attentionFloor: 0,
-                    step => cfg.FamilyBlocks ? EmitFamilyDraftBlock(step, embedded, b) : EmitDFlashBlock(step, embedded, b, part), out StepOutputs outputs, out owned,
-                    shape: DFlashBlockShape + DraftPartShape(part), advanceInputs: new[] { embedded });
+                    step => cfg.FamilyBlocks ? EmitFamilyDraftBlock(step, embedded, b) : EmitDFlashBlock(step, embedded, b, part, asLattice), out StepOutputs outputs, out owned,
+                    shape: DFlashBlockShape + (asLattice ? DFlashLatticeShape : "") + DraftPartShape(part), advanceInputs: new[] { embedded });
                 if (graph == null) return -1;   // a trace the lowering does not express: nothing ran
+                if (asLattice) lattice = ReadDFlashLattice(graph, outputs.Lattice, gamma, lanes: 1, lane: 0);
                 // The ids' outputs, then the confidences', each half gamma values in block order.
-                int half = outputs.Draft.Length / 2, at = 0;
+                int half = asLattice ? 0 : outputs.Draft.Length / 2, at = 0;
                 for (int o = 0; o < half; o++)
                 {
                     float[] idValues = graph.Outputs[outputs.Draft[o]], confValues = graph.Outputs[outputs.Draft[half + o]];
@@ -648,8 +665,29 @@ namespace TensorSharp.Models
             // The block's K/V rows went into the ring's future slots on the device.
             _dflashRingHostStale = true;
             GraphBlockDrafts++;
+            if (asLattice) DraftLattices++;
             if (part >= 0) DraftPartBlocks++;
             return gamma;
+        }
+
+        /// <summary>Lane <paramref name="lane"/>'s lattice of a block program's <paramref name="outputs"/>
+        /// (<see cref="EmitDFlashLattice"/>), whose rows are position-major over <paramref name="lanes"/> blocks.</summary>
+        private DraftLattice ReadDFlashLattice(CachedGraph graph, int[] outputs, int gamma, int lanes, int lane)
+        {
+            int k = DFlashSettings.SelectorTopK;
+            float[] ids = graph.Outputs[outputs[0]], own = graph.Outputs[outputs[1]], anchored = graph.Outputs[outputs[2]];
+            float[] after = gamma > 1 ? graph.Outputs[outputs[3]] : null;
+            var candidates = new int[gamma * k];
+            var unary = new float[gamma * k];
+            var transitions = after == null ? null : new float[(gamma - 1) * k * k];
+            for (int e = 0; e < gamma; e++)
+            {
+                int row = e * lanes + lane;
+                for (int c = 0; c < k; c++) candidates[e * k + c] = (int)ids[row * k + c];
+                own.AsSpan(row * k, k).CopyTo(unary.AsSpan(e * k));
+                if (e > 0) after.AsSpan((row - lanes) * k * k, k * k).CopyTo(transitions.AsSpan((e - 1) * k * k));
+            }
+            return new DraftLattice(gamma, k, candidates, unary, anchored.AsSpan(lane * k, k).ToArray(), transitions);
         }
 
         /// <summary>Tests: a lone block's trace outputs (<see cref="StepOutputs.Trace"/>) as each slot's logits, candidates and
@@ -677,9 +715,11 @@ namespace TensorSharp.Models
         /// The block's program: the draft layers over [anchor, MASK x (b-1)] at positions p .. p + b - 1, then the head over
         /// rows 1 .. b - 1 (every row for a Markov head that samples from the anchor). Its outputs
         /// (<see cref="StepOutputs.Draft"/>) are the drafted ids as F32 values, then their confidences, in block order. The head
-        /// scores part <paramref name="part"/> of the vocabulary (-1: all of it; StandardDecoderModel.DraftVocabulary.cs).
+        /// scores part <paramref name="part"/> of the vocabulary (-1: all of it; StandardDecoderModel.DraftVocabulary.cs). With
+        /// <paramref name="asLattice"/> a selector's outputs are its lattice (<see cref="StepOutputs.Lattice"/>) instead of a walk
+        /// through it.
         /// </summary>
-        private StepOutputs EmitDFlashBlock(GraphStep step, Tensor embedded, int b, int part = -1)
+        private StepOutputs EmitDFlashBlock(GraphStep step, Tensor embedded, int b, int part = -1, bool asLattice = false)
         {
             DFlashConfig cfg = DFlashSettings;
             int hidden = cfg.HiddenSize, hd = cfg.HeadDim, heads = cfg.NumHeads, kvHeads = cfg.NumKVHeads, gamma = b - 1;
@@ -751,6 +791,8 @@ namespace TensorSharp.Models
             }
             // Row 0 is the anchor's own prediction, which neither head reads.
             int rows = step.View2(cur, hidden, gamma, hidden * 4L, hidden * 4L);
+            if (asLattice)
+                return new StepOutputs { Logits = -1, Final = -1, Hidden = -1, Lattice = EmitDFlashLattice(step, rows, gamma, 1, EmitDFlashAnchor(step), part) };
             int[] draft = cfg.HasSelector ? EmitDFlashSelector(step, rows, gamma, trace: trace, part: part)
                 : EmitDFlashTop1(step, rows, gamma, trace, part);
             return new StepOutputs { Logits = -1, Final = -1, Hidden = -1, Draft = draft, Trace = trace?.ToArray() };
@@ -1101,30 +1143,12 @@ namespace TensorSharp.Models
             int part = -1)
         {
             DFlashConfig cfg = DFlashSettings;
-            int vocab = DraftPartRows(part), k = cfg.SelectorTopK, rank = cfg.SelectorRank;
+            int k = cfg.SelectorTopK, rank = cfg.SelectorRank;
             string prefix = DFlashConfig.WeightPrefix;
             const long f = sizeof(float);
             if (lanes > 1) return EmitDFlashSelectorLanes(step, rows, gamma, lanes, anchors, part);
-            int logits = EmitDFlashHeadLogits(step, rows, gamma, -1, part);                                                // [vocab, gamma]
-            trace?.Add(step.Output(logits, (long)vocab * gamma));
-            int cand = EmitDFlashSelectorCandidates(step, logits, vocab, gamma, k);                                         // I32 [k, gamma]
-            int unary = EmitDFlashUnaryTransform(step,
-                step.Reshape(step.Op(GraphOp.GetRows, step.Reshape(logits, 1, vocab, gamma), cand), k, gamma));
-            int flat = step.Reshape(cand, (long)k * gamma);
-            int candIds = EmitDFlashTokenIds(step, flat, part);                                                            // [1, k * gamma]
-            flat = EmitDraftPartTokenRows(step, flat, (long)k * gamma, part);
-            int projected = step.MatMul(prefix + "selector_hidden.weight", rows);                                         // [rank, gamma]
-            int successors = EmitDFlashCodebookRows(step, prefix + "selector_successor.weight", flat);                     // [rank, k * gamma]
-            int predecessors = gamma > 1 ? EmitDFlashCodebookRows(step, prefix + "selector_predecessor.weight", flat) : -1;
-
-            var anchor = new[] { _graphDraftAnchor };
-            int anchorNode = step.InputI32(anchor, 1);
-            step.RefillOnAdvance(anchorNode, () =>
-            {
-                anchor[0] = _graphDraftAnchor;
-                return true;
-            });
-            int pred = EmitDFlashCodebookRows(step, prefix + "selector_predecessor.weight", anchorNode);                    // [rank, 1]
+            (int unary, int candIds, int projected, int successors, int predecessors) = EmitDFlashSelectorRows(step, rows, gamma, gamma > 1, part, trace);
+            int pred = EmitDFlashCodebookRows(step, prefix + "selector_predecessor.weight", anchors >= 0 ? anchors : EmitDFlashAnchor(step));   // [rank, 1]
 
             var outputs = new int[2 * gamma];
             int chosen = -1;
@@ -1152,6 +1176,75 @@ namespace TensorSharp.Models
             if (trace == null) step.EndFused(outputs);
             for (int i = 0; i < outputs.Length; i++) outputs[i] = step.Output(outputs[i], 1);
             return outputs;
+        }
+
+        /// <summary>
+        /// What the selector's scores are made of, for <paramref name="n"/> rows of the head: each row's candidates' own scores
+        /// (<c>Unary</c> [k, n]) and ids (<c>Ids</c>, F32 [1, k * n]), the row projected (<c>Projected</c> [rank, n]) and its
+        /// candidates' rows of the two tables, as successors and, where <paramref name="predecessors"/> asks for them, as predecessors
+        /// ([rank, k * n] each).
+        /// </summary>
+        private (int Unary, int Ids, int Projected, int Successors, int Predecessors) EmitDFlashSelectorRows(GraphStep step, int rows, int n,
+            bool predecessors, int part, List<int> trace = null)
+        {
+            DFlashConfig cfg = DFlashSettings;
+            int vocab = DraftPartRows(part), k = cfg.SelectorTopK;
+            string prefix = DFlashConfig.WeightPrefix;
+            int logits = EmitDFlashHeadLogits(step, rows, n, -1, part);                                                    // [vocab, n]
+            trace?.Add(step.Output(logits, (long)vocab * n));
+            int cand = EmitDFlashSelectorCandidates(step, logits, vocab, n, k);                                             // I32 [k, n]
+            int unary = EmitDFlashUnaryTransform(step,
+                step.Reshape(step.Op(GraphOp.GetRows, step.Reshape(logits, 1, vocab, n), cand), k, n));
+            int flat = step.Reshape(cand, (long)k * n);
+            int ids = EmitDFlashTokenIds(step, flat, part);
+            flat = EmitDraftPartTokenRows(step, flat, (long)k * n, part);
+            int projected = step.MatMul(prefix + "selector_hidden.weight", rows);
+            int successors = EmitDFlashCodebookRows(step, prefix + "selector_successor.weight", flat);
+            return (unary, ids, projected, successors, predecessors ? EmitDFlashCodebookRows(step, prefix + "selector_predecessor.weight", flat) : -1);
+        }
+
+        /// <summary>The lone block's anchor (I32 [1]), the selector's first predecessor, read again when the kept step advances.</summary>
+        private int EmitDFlashAnchor(GraphStep step)
+        {
+            var anchor = new[] { _graphDraftAnchor };
+            int node = step.InputI32(anchor, 1);
+            step.RefillOnAdvance(node, () =>
+            {
+                anchor[0] = _graphDraftAnchor;
+                return true;
+            });
+            return node;
+        }
+
+        /// <summary>
+        /// The lattice the selector walks (<see cref="EmitDFlashSelector"/>) itself, for proposals that branch: which candidate comes
+        /// after which is then the runtime's to choose, by what its proposals were accepted at (<see cref="DraftTree"/>). Rows and
+        /// anchors as the walk's. Outputs (<see cref="StepOutputs.Lattice"/>): every row's candidates, F32 ids [k, n], and their own
+        /// scores [k, n]; what position 0's score after each lane's anchor, [k, lanes]; and what the later positions' score after each
+        /// candidate of the position before, [k (candidate), k (the one before), n - lanes].
+        /// </summary>
+        private int[] EmitDFlashLattice(GraphStep step, int rows, int gamma, int lanes, int anchors, int part)
+        {
+            DFlashConfig cfg = DFlashSettings;
+            int k = cfg.SelectorTopK, rank = cfg.SelectorRank, n = gamma * lanes, later = n - lanes;
+            const long f = sizeof(float);
+            (int unary, int ids, int projected, int successors, int predecessors) = EmitDFlashSelectorRows(step, rows, n, later > 0, part);
+            int after = EmitDFlashCodebookRows(step, DFlashConfig.WeightPrefix + "selector_predecessor.weight", anchors);                    // [rank, lanes]
+            int first = Transitions(step.Reshape(after, rank, 1, lanes), 1, lanes, from: 0);
+            int[] outputs = new int[later > 0 ? 4 : 3];
+            outputs[0] = step.Output(ids, (long)k * n);
+            outputs[1] = step.Output(unary, (long)k * n);
+            outputs[2] = step.Output(first, (long)k * lanes);
+            if (later > 0)
+                outputs[3] = step.Output(Transitions(step.View3(predecessors, rank, k, later, rank * f, k * rank * f, 0), k, later, from: lanes), (long)k * k * later);
+            return outputs;
+
+            // <A[before] * (P h), B[candidate]> for rows [from, from + count), each after its `before` predecessors.
+            int Transitions(int before, int each, int count, int from)
+            {
+                int m = step.Op(GraphOp.Mul, before, step.View3(projected, rank, 1, count, rank * f, rank * f, from * rank * f));              // [rank, each, count]
+                return step.Op(GraphOp.MulMat, step.View3(successors, rank, k, count, rank * f, k * rank * f, (long)from * k * rank * f), m);   // [k, each, count]
+            }
         }
 
         /// <summary>The selector's unary scores through the target's logit transform (scale, then softcap), where it has one.</summary>
@@ -1189,19 +1282,10 @@ namespace TensorSharp.Models
         private int[] EmitDFlashSelectorLanes(GraphStep step, int rows, int gamma, int lanes, int anchors, int part = -1)
         {
             DFlashConfig cfg = DFlashSettings;
-            int vocab = DraftPartRows(part), k = cfg.SelectorTopK, rank = cfg.SelectorRank, n = gamma * lanes;
+            int k = cfg.SelectorTopK, rank = cfg.SelectorRank;
             string prefix = DFlashConfig.WeightPrefix;
             const long f = sizeof(float);
-            int logits = EmitDFlashHeadLogits(step, rows, n, -1, part);                                                    // [vocab, n]
-            int cand = EmitDFlashSelectorCandidates(step, logits, vocab, n, k);                                             // I32 [k, n]
-            int unary = EmitDFlashUnaryTransform(step,
-                step.Reshape(step.Op(GraphOp.GetRows, step.Reshape(logits, 1, vocab, n), cand), k, n));
-            int flat = step.Reshape(cand, (long)k * n);
-            int candIds = EmitDFlashTokenIds(step, flat, part);                                                            // [1, k * n]
-            flat = EmitDraftPartTokenRows(step, flat, (long)k * n, part);
-            int projected = step.MatMul(prefix + "selector_hidden.weight", rows);                                         // [rank, n]
-            int successors = EmitDFlashCodebookRows(step, prefix + "selector_successor.weight", flat);                     // [rank, k * n]
-            int predecessors = gamma > 1 ? EmitDFlashCodebookRows(step, prefix + "selector_predecessor.weight", flat) : -1;
+            (int unary, int candIds, int projected, int successors, int predecessors) = EmitDFlashSelectorRows(step, rows, gamma * lanes, gamma > 1, part);
             int pred = step.Reshape(EmitDFlashCodebookRows(step, prefix + "selector_predecessor.weight", anchors), rank, 1, lanes);
 
             long block = (long)lanes * k;   // a position's candidates, every lane's

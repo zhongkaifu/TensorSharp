@@ -121,7 +121,7 @@ namespace TensorSharp.Models
             void Fill()
             {
                 for (int s = 0; s < n; s++)
-                    for (int i = 0; i < step.Counts[s]; i++) positions[step.First[s] + i] = step.Starts[s] + i;
+                    for (int i = 0; i < step.Counts[s]; i++) positions[step.First[s] + i] = step.Starts[s] + step.RowDepth(s, i);
             }
             Fill();
             int positionsNode = step.InputI32(positions, rows);

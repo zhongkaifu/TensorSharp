@@ -52,7 +52,8 @@ namespace
     };
     static_assert(sizeof(Int8Args) == 48, "TsgIeArgs");
     constexpr NSUInteger kInt8Threads = 4 * 32, kInt8Shared = 512 * 16 + 16 * 32 * 4;   // four simdgroups' (TSG_IE_S) decoded weights and their scales
-    constexpr std::int64_t kInt8Entries = 20;   // an expert's, on average, from which on a layer is faster so
+    // An expert's entries, on average, from which on a layer with a stack of this format is faster so.
+    std::int64_t int8_entries(ggml_type format) { return format == GGML_TYPE_IQ1_S || format == GGML_TYPE_IQ2_XXS ? 8 : format == GGML_TYPE_Q3_K ? 30 : 12; }
 
     struct State
     {
@@ -389,7 +390,8 @@ namespace
         }
         set(enc, k.count, a, { picks.id, counts.id });
         groups(enc, l.blocks, kBlock);
-        enc = encoder.next(dev, joined({ counts.range(), halves.range(), scale.range() }, {}), joined({ counts.range(), tiles.range(), grids.range(), share.range() }, { &shared_marks }));
+        enc = encoder.next(dev, joined({ counts.range(), halves.range(), scale.range(), (has_shared ? place(shared_scale) : scale).range() }, {}),
+                           joined({ counts.range(), tiles.range(), grids.range(), share.range() }, { &shared_marks }));
         set(enc, k.tiles, a, { counts.id, tiles.id, grids.id });
         groups(enc, 1, kExperts);
         if (has_shared)
@@ -483,7 +485,9 @@ bool metal_int8_experts_takes(const ggml_tensor* up, const ggml_tensor* down, st
         }
         return w->ne[0] % kBlock == 0 && w->ne[1] % 32 == 0 && w->ne[3] == 1 && w->nb[0] == ggml_type_size(w->type) && w->nb[1] == ggml_row_size(w->type, w->ne[0]) && w->view_offs % 4 == 0;
     };
-    if (!read(up) || !read(down) || up->ne[0] > 4 * 256 || up->ne[2] > static_cast<std::int64_t>(kExperts) || rows * routes < kInt8Entries * up->ne[2]) return false;
+    if (!read(up) || !read(down) || up->ne[0] > 4 * 256 || up->ne[2] > static_cast<std::int64_t>(kExperts)
+        || rows * routes < std::max(int8_entries(up->type), int8_entries(down->type)) * up->ne[2])
+        return false;
     State& s = state();
     std::lock_guard<std::mutex> lock(s.mu);
     if (s.state <= 0) return false;

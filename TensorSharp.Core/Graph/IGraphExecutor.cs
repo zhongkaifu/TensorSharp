@@ -45,6 +45,9 @@ namespace TensorSharp.Graph
         /// sequences; 0 where it has no such operation. A family emits the region, and the windows' in-projection as one packed
         /// product, only up to it.</summary>
         public int DeltaNetStepRows { get; init; }
+        /// <summary>It serves <see cref="GraphFusion.DeltaProduct"/> and <see cref="GraphFusion.DeltaProductCommit"/> for verify windows whose
+        /// proposals branch, at the cost of a chain's.</summary>
+        public bool BranchingDeltaProducts { get; init; }
         /// <summary>The most rows a sequence may have in a step for which it serves <see cref="GraphFusion.StepAttention"/>, a layer's
         /// attention over dense F16 caches as one operation for every sequence of the step, and <see cref="GraphFusion.BatchedQsaKeys"/>,
         /// <see cref="GraphFusion.RingStepAttention"/> and <see cref="GraphFusion.RingKeys"/> for as many rows; 0 where it has no such
@@ -71,6 +74,10 @@ namespace TensorSharp.Graph
         public bool ConcurrencyReorder { get; init; }
         /// <summary>The bucket a decode step's padded attention window grows by (a window's programs replay).</summary>
         public int DecodeWindowRows { get; init; } = 256;
+        /// <summary>The same for a step with more rows of a sequence than a replayed one has (a prompt chunk's window,
+        /// <see cref="PaddedCacheAttention"/>): its program is built for it, so the window need only be what the attention asks for.
+        /// 0: <see cref="DecodeWindowRows"/>.</summary>
+        public int ChunkWindowRows { get; init; }
         /// <summary>Consecutive runs of a verify plan needed to warm its native capture, when prewarming is requested.</summary>
         public int VerifyCaptureWarmupPasses { get; init; } = 1;
         /// <summary>The widest verify window of one sequence whose rows it computes as closely as a decode step's: a copy of the
@@ -85,7 +92,7 @@ namespace TensorSharp.Graph
         /// set_rows, concat and flash attention read rows at any strides (ggml-cpu).</summary>
         public bool FreshRowViews { get; init; }
         /// <summary>A prompt chunk over an F16 or block-quantized K/V cache is written by row index and attends the
-        /// cache's window padded to <see cref="DecodeWindowRows"/>, as decode does, instead of its own fresh F32 rows:
+        /// cache's window padded to <see cref="ChunkWindowRows"/>, as decode does, instead of its own fresh F32 rows:
         /// the device's fast attention needs reduced-precision K/V in whole windows. An F32 cache keeps the fresh rows
         /// (exact, and no faster that way).</summary>
         public bool PaddedCacheAttention { get; init; }

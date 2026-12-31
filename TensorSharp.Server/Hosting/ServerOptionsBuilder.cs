@@ -781,6 +781,36 @@ public static class ServerOptionsBuilder
     }
 
     /// <summary>
+    /// Translate <c>--prompt-products &lt;f16|int8&gt;</c> into the process-wide <see cref="TensorSharp.Models.PromptProductsConfig"/>, which each
+    /// model captures when it is made: whether its prompts round the rows of their quantized products on <c>ggml_metal</c>. Last one wins. Returns
+    /// true when the flag was present.
+    /// </summary>
+    public static bool ApplyPromptProductsCliFlag(string[] args)
+    {
+        if (ReadPromptProductsCliFlag(args) is not { } products)
+            return false;
+        TensorSharp.Models.PromptProductsConfig.Set(products);
+        return true;
+    }
+
+    /// <summary>The value of the last <c>--prompt-products</c> in <paramref name="args"/> (a --config file's tokens come first), or null without one;
+    /// throws for a value other than f16 or int8.</summary>
+    internal static TensorSharp.Models.PromptProducts? ReadPromptProductsCliFlag(string[]? args)
+    {
+        TensorSharp.Models.PromptProducts? found = null;
+        for (int i = 0; args != null && i < args.Length; i++)
+        {
+            if (TryReadOption(args, ref i, TensorSharp.Models.PromptProductsConfig.Flag, out string? value))
+            {
+                if (!TensorSharp.Models.PromptProductsConfig.TryParse(value ?? string.Empty, out var products))
+                    throw new ArgumentException(TensorSharp.Models.PromptProductsConfig.Refusal(value ?? string.Empty));
+                found = products;
+            }
+        }
+        return found;
+    }
+
+    /// <summary>
     /// Translate <c>--n-cpu-moe &lt;N&gt;</c> / <c>-ncmoe</c> / <c>--cpu-moe</c> /
     /// <c>-cmoe</c> / <c>--cpu-moe-threads &lt;N&gt;</c> into the process-wide
     /// <see cref="TensorSharp.Models.MoeCpuOffloadConfig"/>, so the routed
@@ -1712,6 +1742,11 @@ public static class ServerOptionsBuilder
             {
                 continue;
             }
+            // Consumed by ApplyPromptProductsCliFlag(args) in the same earlier pass.
+            if (TryReadOption(args, ref i, TensorSharp.Models.PromptProductsConfig.Flag, out _))
+            {
+                continue;
+            }
             // Consumed by ApplyMaxContextCliFlag(args) in the same earlier pass.
             if (TryReadOption(args, ref i, TensorSharp.Models.ContextWindowOption.Flag, out _))
             {
@@ -1894,7 +1929,7 @@ public static class ServerOptionsBuilder
             "--video-vae", "--video-text-encoder", "--video-dit2", "--audio-vae", "--video-upscaler", "--video-diffusion-vae",
             "--video-width", "--video-height", "--video-steps", "--video-mode",
             "--kv-cache-dtype", TensorSharp.Models.ContextWindowOption.Flag,
-            TensorSharp.Models.Nvfp4PromptActivationsConfig.OptionName, "--gpu-device", "--list-gpus", "--help",
+            TensorSharp.Models.Nvfp4PromptActivationsConfig.OptionName, TensorSharp.Models.PromptProductsConfig.Flag, "--gpu-device", "--list-gpus", "--help",
             TensorSharp.Graph.PromptAttentionConfig.Flag, TensorSharp.Graph.DiffusionProductsConfig.Flag,
             "--tp", "--tp-node-id", "--tp-peers",
             "--upload-max-mb", "--upload-quota-mb", "--upload-ttl-hours",

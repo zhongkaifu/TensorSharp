@@ -1255,6 +1255,14 @@ namespace TensorSharp.GGML
         public static bool CopySlotTensors(ReadOnlySpan<SlotTensorCopy> copies, bool toHost, long hostBytes = 256 << 10)
             => GgmlNative.CopySlotTensors(copies, toHost, hostBytes);
 
+        /// <summary>
+        /// Rows of request caches moved within them, in every head: position <paramref name="from"/>[i] to position
+        /// <paramref name="to"/>[i], in that order, by the calling thread where the caches' newest bytes are host memory (ggml_cpu;
+        /// ggml_metal, whose device copies are host memory too). False, with nothing moved, elsewhere.
+        /// </summary>
+        public static bool MoveCacheRows(ReadOnlySpan<MovedCache> caches, ReadOnlySpan<long> from, ReadOnlySpan<long> to)
+            => GgmlNative.MoveCacheRows(caches, from, to);
+
         /// <summary>A cache or a recurrent state of fewer bytes than this has no device copy that graphs read: they take it from the
         /// host's memory and write it back there with every run (the native <c>kLeastStateDeviceCopyBytes</c>). Its newest bytes are
         /// the host's, and a device copy made for it all the same would be brought over them.</summary>

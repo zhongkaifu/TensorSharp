@@ -209,7 +209,7 @@ public sealed partial class MetalStepKernelTests(ITestOutputHelper output)
     private static byte[] Weights(int format, int columns, int rows, double scale, int seed)
     {
         if (format == Q8) return Matrix(columns, rows, seed);
-        if (format == Q6K) return KQuant(format, columns, rows, new Random(seed));
+        if (format is Q4K or Q5K or Q6K) return KQuant(format, columns, rows, new Random(seed));
         float[] values = Normal(new Random(seed), columns * rows, scale);
         return format == GraphFormat.F32 ? MemoryMarshal.AsBytes<float>(values).ToArray()
             : format == GraphFormat.BF16 ? MemoryMarshal.AsBytes<ushort>(Array.ConvertAll(values, v => (ushort)(BitConverter.SingleToUInt32Bits(v) >> 16))).ToArray()
@@ -220,7 +220,7 @@ public sealed partial class MetalStepKernelTests(ITestOutputHelper output)
     private static double[] WeightRow(int format, byte[] matrix, int columns, int row)
     {
         var values = new double[columns];
-        if (format == Q6K)
+        if (format is Q4K or Q5K or Q6K)
         {
             var row32 = new float[columns];
             NativeDequant.DequantizeToFloat32(format, matrix, row * (int)NativeDequant.RowSize(format, columns), row32, 0, columns);
@@ -264,6 +264,12 @@ public sealed partial class MetalStepKernelTests(ITestOutputHelper output)
     [InlineData(Q6K, 2048, 512, 64)]
     [InlineData(Q6K, 1024, 98, 33)]
     [InlineData(Q6K, 256, 2048, 300)]
+    [InlineData(Q4K, 3072, 9216, 9)]
+    [InlineData(Q4K, 256, 40, 64)]
+    [InlineData(Q4K, 1024, 98, 33)]
+    [InlineData(Q5K, 3072, 4608, 16)]
+    [InlineData(Q5K, 4096, 3072, 32)]
+    [InlineData(Q5K, 768, 2048, 300)]
     public void APromptsDenseProductIsAsExactAsItsHalves(int format, int columns, int matrixRows, int rows)
     {
         byte[] first = Weights(format, columns, matrixRows, 0.02, 3), second = Weights(format, columns, 2, 0.5, 4);
@@ -312,6 +318,8 @@ public sealed partial class MetalStepKernelTests(ITestOutputHelper output)
     [InlineData(Q8, 512, 260, 40, After.BiasAndResidual)]
     [InlineData(Q8, 256, 64, 17, After.Gelu)]
     [InlineData(Q6K, 256, 100, 33, After.Residual)]
+    [InlineData(Q5K, 512, 1024, 16, After.BiasAndResidual)]
+    [InlineData(Q4K, 768, 96, 40, After.Gelu)]
     [InlineData(GraphFormat.F16, 1152, 36, 33, After.BiasAndGelu)]
     [InlineData(GraphFormat.F32, 1040, 32, 50, After.Bias)]
     [InlineData(GraphFormat.F16, 144, 4304, 70, After.BiasAndGelu)]          // from here on 64 tiles of 64 x 64 and more
@@ -402,30 +410,34 @@ public sealed partial class MetalStepKernelTests(ITestOutputHelper output)
         Assert.True(worst < 2e-3, $"{worst}");
     }
 
-    /// <summary>2 to 48 rows times a Q4_K or Q5_K matrix (tsg_metal_few_rows.h), of a decode or verify step: as exact as F32's products, and a row's bits
-    /// the same whatever rows it is beside. The rows are normed and scaled ones, or a clamped squared ReLU's: the kernel's halves need their largest
-    /// value. Other rows' products, and those that ggml-metal's kernels finish first, are ggml's.</summary>
+    /// <summary>2 to 8 rows times a K-quant matrix (tsg_metal_few_rows.h), of a decode or verify step: as exact as F32's products, and a row's bits the same
+    /// whatever rows it is beside. The rows are normed and scaled ones, or a clamped squared ReLU's: the kernel's halves need their largest value. Other rows'
+    /// products, and those that ggml-metal's kernels finish first, are ggml's; more rows are multiplied in halves.</summary>
     [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.Steps)]
     [InlineData(Q4K, 256, 32)]
     [InlineData(Q5K, 768, 96)]
     [InlineData(Q4K, 1536, 4128)]
     [InlineData(Q5K, 3072, 4608)]
     [InlineData(Q5K, 4096, 3072)]
+    [InlineData(Q6K, 256, 64)]
+    [InlineData(Q6K, 768, 4128)]
+    [InlineData(Q6K, 3072, 3072)]
     public void AFewRowsOfAKQuantMatrixAreAsExactAsF32(int format, int columns, int matrixRows)
     {
         const float eps = 1e-5f, limit = 16;
         byte[] matrix = KQuant(format, columns, matrixRows, new Random(61)), back = KQuant(format, columns, columns, new Random(64));
         float[] gain = Normal(new Random(62), columns);
         float[][] pool = Rows(columns, 63);
-        float[][] Products(int[] window, bool normed) => Step([(format, [columns, matrixRows], matrix), (GraphFormat.F32, [columns], gain)],
+        float[][] ProductsWith(byte[] values, int height, int[] window, bool normed) => Step([(format, [columns, height], values), (GraphFormat.F32, [columns], gain)],
             [([columns, window.Length], window.SelectMany(t => pool[t]).ToArray())], (g, w, i) =>
         {
             int n = g.Op(GraphOp.Mul, g.Op(GraphOp.RmsNorm, [i[0]], [], [eps]), w[1]);
-            return [(n, (long)columns * window.Length), (g.Op(GraphOp.MulMat, w[0], normed ? n : i[0]), (long)matrixRows * window.Length)];
+            return [(n, (long)columns * window.Length), (g.Op(GraphOp.MulMat, w[0], normed ? n : i[0]), (long)height * window.Length)];
         });
+        float[][] Products(int[] window, bool normed) => ProductsWith(matrix, matrixRows, window, normed);
 
         using var parts = new MetalStepParts(GgmlMetalStepKernels.Dense);
-        int[][] windows = [.. Windows.Where(w => w.Length >= (format == Q4K ? 3 : 2)), .. new[] { 17, 48 }.Select(rows => Enumerable.Range(3, rows).Select(t => t % MaxRows).ToArray())];
+        int[][] windows = [.. Windows.Where(w => w.Length <= 8 && w.Length >= (format == Q4K ? 3 : 2)), [12, 9, 10, 13, 14, 15]];
         var steps = new List<float[]>();
         var rows = new float[MaxRows][];
         Assert.Equal(windows.Length, Taken(() =>
@@ -449,28 +461,34 @@ public sealed partial class MetalStepKernelTests(ITestOutputHelper output)
         output.WriteLine($"format {format} [{columns}, {matrixRows}]: a row at worst {worst:E2} off the exact one");
         Assert.True(worst < 1e-6, $"{worst}");
 
-        Assert.Equal(0, Taken(() => { Products([0], true); Products([0, 1, 2], normed: false); Products(Enumerable.Range(0, 49).Select(t => t % MaxRows).ToArray(), true); }));
+        Assert.Equal(0, Taken(() => { Products([0], true); Products([0, 1, 2], normed: false); }));
+        Assert.Equal(2, Taken(() => Products([.. Enumerable.Range(0, 9)], true)));   // the rows' halves and their product
+        if (format == Q6K && columns == 256) Assert.Equal((0, 1), (Taken(() => ProductsWith(KQuant(Q6K, 256, 8224, new Random(65)), 8224, [0, 1, 2], true)), Taken(() => ProductsWith(KQuant(Q6K, 256, 8192, new Random(65)), 8192, [0, 1, 2], true))));
 
-        // An FFN of two products with relu(16 tanh(u / 16))^2 between them: the first one's kernel writes that in place of u. Something else that reads it has ggml's.
-        float[] x = Enumerable.Range(0, 3).SelectMany(t => pool[8 + t]).ToArray();
-        float[][] Ffn(bool read) => Step([(format, [columns, columns], back), (GraphFormat.F32, [columns], gain)], [([columns, 3], x)], (g, w, i) =>
+        // An FFN of two products with relu(16 tanh(u / 16))^2 between them: the first one's kernel writes that in place of u, for the rows of a long window as the
+        // second one's halves. Something else that reads it has ggml's.
+        float[][] Ffn(int rows, bool read) => Step([(format, [columns, columns], back), (GraphFormat.F32, [columns], gain)],
+            [([columns, rows], Enumerable.Range(0, rows).SelectMany(t => pool[(8 + t) % MaxRows]).ToArray())], (g, w, i) =>
         {
             int u = g.Op(GraphOp.MulMat, w[0], g.Op(GraphOp.Mul, g.Op(GraphOp.RmsNorm, [i[0]], [], [eps]), w[1]));
             int bounded = g.Op(GraphOp.Scale, [g.Op(GraphOp.Tanh, [g.Op(GraphOp.Scale, [u], [], [1 / limit])])], [], [limit]);
             int act = g.Op(GraphOp.Sqr, [g.Op(GraphOp.Relu, [bounded])]);
-            (int, long) y = (g.Op(GraphOp.MulMat, w[0], act), 3L * columns);
-            return read ? [y, (act, 3L * columns)] : [y];
+            (int, long) y = (g.Op(GraphOp.MulMat, w[0], act), (long)rows * columns);
+            return read ? [y, (act, (long)rows * columns)] : [y];
         });
-        float[][] alone = null, ffn = null;
-        Assert.Equal(2, Taken(() => alone = Ffn(read: false)));
-        Assert.Equal(3, Taken(() => ffn = Ffn(read: true)));
-        Assert.Equal(alone[0], ffn[0]);
-        for (int t = 0; t < 3; t++)
+        foreach ((int count, int nodes, double bound) in new[] { (3, 2, 1e-6), (12, 3, 1e-3) })
         {
-            double[] exact = Product(format, back, columns, 0, columns, Array.ConvertAll(ffn[1].AsSpan(t * columns, columns).ToArray(), v => (double)v));
-            double error = Math.Sqrt(exact.Zip(ffn[0].Skip(t * columns), (a, b) => (a - b) * (a - b)).Sum() / exact.Sum(v => v * v));
-            output.WriteLine($"row {t} of an activation: {error:E2}");
-            Assert.True(error < 1e-6, $"row {t} of an activation: {error:E2}");
+            float[][] alone = null, ffn = null;
+            Assert.Equal(nodes, Taken(() => alone = Ffn(count, read: false)));
+            Assert.Equal(nodes + 1, Taken(() => ffn = Ffn(count, read: true)));
+            Assert.Equal(alone[0], ffn[0]);
+            for (int t = 0; t < count; t++)
+            {
+                double[] exact = Product(format, back, columns, 0, columns, Array.ConvertAll(ffn[1].AsSpan(t * columns, columns).ToArray(), v => (double)v));
+                double error = Math.Sqrt(exact.Zip(ffn[0].Skip(t * columns), (a, b) => (a - b) * (a - b)).Sum() / exact.Sum(v => v * v));
+                output.WriteLine($"row {t} of {count} of an activation: {error:E2}");
+                Assert.True(error < bound, $"row {t} of {count} of an activation: {error:E2}");
+            }
         }
     }
 
@@ -520,10 +538,10 @@ public sealed partial class MetalStepKernelTests(ITestOutputHelper output)
             Assert.Equal(0, Taken(() => Run(matrix, 256, 62, pool, 256, Window(4))));
             Assert.Equal(2, Taken(() => Run(matrix, 256, 62, pool, 256, Window(17))));
             Assert.Equal(0, Taken(() => Run(matrix, 64, 128, Rows(64, 33), 64, Window(17))));
-            byte[] sixBits = KQuant(Q6K, 256, 64, new Random(9));
-            foreach ((int rows, int nodes) in new[] { (1, 0), (8, 0), (9, 2) })
-                Assert.Equal(nodes, Taken(() => Step([(Q6K, [256, 64], sixBits)], [([256, rows], Pick(pool, Window(rows)))],
-                    (g, w, x) => [(g.Op(GraphOp.MulMat, w[0], x[0]), 64L * rows)])));
+            foreach (int format in new[] { Q4K, Q5K, Q6K })   // rows of no known size
+                foreach ((int rows, int nodes) in new[] { (1, 0), (8, 0), (9, 2) })
+                    Assert.Equal(nodes, Taken(() => Step([(format, [256, 64], KQuant(format, 256, 64, new Random(9)))], [([256, rows], Pick(pool, Window(rows)))],
+                        (g, w, x) => [(g.Op(GraphOp.MulMat, w[0], x[0]), 64L * rows)])));
             Assert.Equal(0, Taken(() => Step([(GraphFormat.F32, [1000, 2], new float[2000])], [([1000, 40], new float[40000])],
                 (g, w, x) => [(g.Op(GraphOp.MulMat, w[0], x[0]), 80L)])));   // no whole tiles of columns
         }
@@ -543,9 +561,10 @@ public sealed partial class MetalStepKernelTests(ITestOutputHelper output)
     private static int View2(GraphProgramBuilder g, int x, long ne0, long ne1, long stride, long offset)
         => g.Op(GraphOp.View, [x], [2, ne0, ne1, 1, 1, stride, 0, 0, offset]);
 
-    /// <summary>Runs one step: <paramref name="emit"/> adds the graph over the weights' leaves and the inputs' and names its outputs.</summary>
+    /// <summary>Runs one step: <paramref name="emit"/> adds the graph over the weights' leaves and the inputs' and names its outputs. The last <paramref name="states"/>
+    /// of the weights are state, which the graph may write.</summary>
     private static float[][] Step((int Format, long[] Ne, Array Data)[] weights, (long[] Ne, float[] Data)[] inputs,
-        Func<GraphProgramBuilder, int[], int[], (int Node, long Floats)[]> emit)
+        Func<GraphProgramBuilder, int[], int[], (int Node, long Floats)[]> emit, Action<IGraphPlan> ran = null, int states = 0)
     {
         GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Metal);
         GCHandle[] pinned = weights.Select(w => GCHandle.Alloc(w.Data, GCHandleType.Pinned)).ToArray();
@@ -554,10 +573,11 @@ public sealed partial class MetalStepKernelTests(ITestOutputHelper output)
         {
             var g = new GraphProgramBuilder(record: true);
             int[] x = inputs.Select(i => g.Leaf(GraphLeafRole.Input, GraphFormat.F32, i.Ne, IntPtr.Zero, F * i.Data.Length)).ToArray();
-            int[] w = weights.Select((m, i) => g.Leaf(GraphLeafRole.Weight, m.Format, m.Ne, pinned[i].AddrOfPinnedObject(), Buffer.ByteLength(m.Data))).ToArray();
+            int[] w = weights.Select((m, i) => g.Leaf(i < weights.Length - states ? GraphLeafRole.Weight : GraphLeafRole.State, m.Format, m.Ne, pinned[i].AddrOfPinnedObject(), Buffer.ByteLength(m.Data))).ToArray();
             foreach ((int node, long floats) in emit(g, w, x)) g.Output(node, floats);
             using IGraphPlan plan = GgmlGraphExecutor.For(GgmlBackendType.Metal).Compile(g.ToProgram(replayable: true, reorder: false));
             Assert.True(plan.Run(x, data.Select(d => d.AddrOfPinnedObject()).ToArray(), inputs.Select(i => F * i.Data.Length).ToArray()), plan.LastError);
+            ran?.Invoke(plan);
             return plan.Outputs.Select(o => (float[])o.Clone()).ToArray();
         }
         finally
@@ -1076,15 +1096,75 @@ public sealed partial class MetalStepKernelTests(ITestOutputHelper output)
         }
     }
 
-    /// <summary>Past a few rows a write norms its streams for the read behind it, and a read leaves its mean as the half rows of the products
-    /// and routed experts that take it: bit for bit what the nodes make of them apart (behind a scale by one, which is none of them). A
-    /// write's second read norms for itself, and a mean that something reads as floats is left as both.</summary>
+    /// <summary>Past a few rows a write takes the streams of the write before it as halves, over a power of two of each, and leaves them so: from layer to
+    /// layer they lose the halves' rounding, whatever a stream's size, and nothing else. What takes the streams of one of the writes as floats gets
+    /// those.</summary>
     [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.Steps)]
-    [InlineData(512, 4, 64, 40, false)]
-    [InlineData(256, 8, 32, 70, true)]
-    [InlineData(2048, 4, 256, 100, false)]
-    [InlineData(256, 4, 32, 1100, true)]
-    public void AWriteNormsForItsReadAndAReadRoundsForItsProducts(int n, int hc, int rank, int rows, bool floats)
+    [InlineData(256, 4, 32, 17)]
+    [InlineData(512, 4, 64, 100)]
+    [InlineData(256, 8, 32, 40)]
+    [InlineData(4096, 4, 32, 33)]
+    [InlineData(8192, 4, 32, 20)]
+    [InlineData(256, 4, 32, 1100)]
+    public void StreamsGoFromWriteToWriteAsHalves(int n, int hc, int rank, int rows)
+    {
+        const int Layers = 6, Tapped = 2;
+        const float eps = 1e-6f;
+        int width = n * hc;
+        var rng = new Random(n + rows);
+        float[] gamma = Normal(rng, width, 0.1).Select(v => 0.6f + v).ToArray(), streams = Normal(rng, width * rows);
+        (int Format, byte[] Data) down = (Q8, Weights(Q8, width, rank, 0.02, 51)), inject = (Q8, Weights(Q8, width, hc, 0.02, 52)), up = (Q8, Weights(Q8, rank, width, 0.1, 53));
+        float[][] blocks = [.. Enumerable.Range(0, Layers).Select(_ => Normal(rng, n * rows))], weights = [.. Enumerable.Range(0, Layers).Select(_ => Normal(rng, hc * rows, 5))];
+        // Rows of every size, one of zeros, and a stream of one value.
+        double[] size = [.. Enumerable.Range(0, rows).Select(t => (t % 16) switch { 4 => 1e-3, 5 => 500, 7 => 0, 8 => 1e-12, 9 => 1e12, _ => 1 })];
+        for (int i = 0; i < streams.Length; i++) streams[i] *= (float)size[i / width];
+        foreach (float[] b in blocks)
+            for (int i = 0; i < b.Length; i++) b[i] *= (float)size[i / n];
+        Array.Clear(streams, 11 * width + n, n);
+        streams[11 * width + n + 3] = 1e6f;
+        float[][] y = null;
+        using (new MetalStepParts(GgmlMetalStepKernels.HyperConnections))
+            Assert.Equal(2 * Layers, Taken(() => y = Step(
+                [(GraphFormat.F32, [width], gamma), (down.Format, [width, rank], down.Data), (inject.Format, [width, hc], inject.Data), (up.Format, [rank, width], up.Data)],
+                [([width, rows], streams), .. blocks.Select(b => (new long[] { n, rows }, b)), .. weights.Select(v => (new long[] { hc, rows }, v))], (g, w, x) =>
+                {
+                    int s = x[0], tapped = 0;
+                    var results = new List<(int, long)>();
+                    for (int l = 0; l < Layers; l++)
+                    {
+                        s = HcWrite(g, s, x[1 + l], x[1 + Layers + l], n, hc, rows);
+                        if (l == Tapped) tapped = s;
+                        (int mixed, int injected) = HcRead(g, s, w[0], w[1], w[2], w[3], n, hc, rank, rows, eps);
+                        results.AddRange([(mixed, (long)n * rows), (injected, (long)hc * rows)]);
+                    }
+                    return [.. results, (tapped, (long)width * rows), (s, (long)width * rows)];
+                })));
+        double worst = 0;
+        foreach (int t in Enumerable.Range(0, rows).Where(t => n * rows < 60_000 || t < 12 || t is >= 1020 and < 1032 || t == rows - 1))
+        {
+            double[] s = streams[(t * width)..((t + 1) * width)].Select(v => (double)v).ToArray();
+            for (int l = 0; l < Layers; l++)
+            {
+                for (int i = 0; i < width; i++) s[i] += blocks[l][t * n + i % n] * 2 / (1 + Math.Exp(-(double)weights[l][t * hc + i / n] / hc));
+                (double[] mean, double[] into) = ExactRead(n, hc, rank, eps, gamma, down, inject, up, s);
+                double m = Distance(y[2 * l][(t * n)..((t + 1) * n)], mean), w = Distance(y[2 * l + 1][(t * hc)..((t + 1) * hc)], into);
+                double left = l == Tapped || l == Layers - 1 ? Distance(y[2 * Layers + (l == Tapped ? 0 : 1)][(t * width)..((t + 1) * width)], s) : 0;
+                worst = Math.Max(worst, left);
+                Assert.True(m < 1.8e-3 && w < 6e-3 && left < 6e-4, $"{hc} streams of {n}, row {t} of {rows}, layer {l}: mean {m:E2}, weights {w:E2}, streams {left:E2} off the exact ones");
+            }
+        }
+        output.WriteLine($"{hc} streams of {n}, {rows} rows: streams at most {worst:E2} off the exact ones after {Layers} writes");
+    }
+
+    /// <summary>Past a few rows a write leaves its streams as halves for the reads behind it, and a read its mean as the half rows of the products and
+    /// routed experts that take it: bit for bit what the nodes make of them apart (behind a scale by one, which is none of them). A read of another
+    /// eps than the first makes its halves of the floats, and a mean that something reads as floats is left as both.</summary>
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.Steps)]
+    [InlineData(512, 4, 64, 40, false, 1e-6f)]
+    [InlineData(256, 8, 32, 70, true, 1e-6f)]
+    [InlineData(2048, 4, 256, 100, false, 1e-5f)]
+    [InlineData(256, 4, 32, 1100, true, 1e-6f)]
+    public void AWriteRoundsForItsReadsAndAReadForItsProducts(int n, int hc, int rank, int rows, bool floats, float secondEps)
     {
         const int Inner = 64, Experts = 8, Routes = 2, Columns = 96;
         const float eps = 1e-6f;
@@ -1109,7 +1189,7 @@ public sealed partial class MetalStepKernelTests(ITestOutputHelper output)
             var results = new List<(int, long)> { (written, (long)width * rows) };
             for (int read = 0; read < 2; read++)
             {
-                (int mixed, int injected) = HcRead(g, Own(written), w[read], w[2], w[3], w[4], n, hc, rank, rows, eps);
+                (int mixed, int injected) = HcRead(g, Own(written), w[read], w[2], w[3], w[4], n, hc, rank, rows, read == 0 ? eps : secondEps);
                 if (floats) results.Add((mixed, (long)n * rows));
                 mixed = Own(mixed);
                 int b = Reshape(g, mixed, n, 1, rows);
@@ -1137,6 +1217,39 @@ public sealed partial class MetalStepKernelTests(ITestOutputHelper output)
             Assert.All(joined[o], v => Assert.True(float.IsFinite(v)));
             Assert.True(MemoryMarshal.AsBytes(joined[o].AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(apart[o].AsSpan())),
                 $"result {o} is {Distance(joined[o], apart[o].Select(v => (double)v).ToArray()):E2} off the nodes' apart");
+        }
+    }
+
+    /// <summary>A read of more rows than a few whose matrices are K-quants, for which it has no kernels, is ggml's ops, of which the dense
+    /// products take theirs.</summary>
+    [GgmlTheory(BackendType.GgmlMetal, Kernels = MetalKernels.Steps)]
+    [InlineData(Q4K, Q8)]
+    [InlineData(Q5K, Q5K)]
+    [InlineData(Q6K, Q8)]
+    [InlineData(Q8, Q5K)]
+    public void AReadOverKQuantsIsGgmls(int downFormat, int upFormat)
+    {
+        const int n = 256, hc = 4, rank = 256, width = n * hc, rows = 20;
+        const float eps = 1e-6f;
+        var rng = new Random(9);
+        float[] gamma = Normal(rng, width, 0.1).Select(v => 0.6f + v).ToArray(), streams = Normal(rng, width * rows);
+        (int, byte[]) down = (downFormat, Weights(downFormat, width, rank, 0.02, 51)), inject = (Q8, Weights(Q8, width, hc, 0.02, 52)), up = (upFormat, Weights(upFormat, rank, width, 0.1, 53));
+        float[][] y = null;
+        foreach (int parts in new[] { 0, GgmlMetalStepKernels.HyperConnections, GgmlMetalStepKernels.All })
+        {
+            using (new MetalStepParts(parts))
+            {
+                long taken = Taken(() => y = HyperConnections(n, hc, rank, eps, gamma, down, inject, up, streams, null, null));
+                Assert.Equal(parts == GgmlMetalStepKernels.All, taken > 0);
+            }
+            double mean = 0, weights = 0;
+            for (int t = 0; t < rows; t++)
+            {
+                (double[] m, double[] w) = ExactRead(n, hc, rank, eps, gamma, down, inject, up, streams[(t * width)..((t + 1) * width)].Select(v => (double)v).ToArray());
+                (mean, weights) = (Math.Max(mean, Distance(y[0][(t * n)..((t + 1) * n)], m)), Math.Max(weights, Distance(y[1][(t * hc)..((t + 1) * hc)], w)));
+            }
+            output.WriteLine($"parts {parts}: mean {mean:E2}, weights {weights:E2} off the exact ones");
+            Assert.True(mean < 1.5e-3 && weights < 5e-3, $"parts {parts}: mean {mean:E2}, weights {weights:E2} off the exact ones");
         }
     }
 
@@ -1185,7 +1298,7 @@ internal sealed class MetalStepParts : IDisposable
     public void Dispose() => GgmlMetalStepKernels.Parts = _before;
 }
 
-/// <summary>While it lives, a step's few-row and delta-net kernels whose names begin with <paramref name="kernels"/> have
+/// <summary>While it lives, a step's few-row and delta-net kernels and a prompt's INT4 tiles whose names begin with <paramref name="kernels"/> have
 /// <paramref name="threads"/> threads a threadgroup, as on another GPU.</summary>
 internal sealed class MetalThreads : IDisposable
 {

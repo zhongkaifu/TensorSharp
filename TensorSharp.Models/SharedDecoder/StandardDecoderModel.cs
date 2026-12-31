@@ -132,6 +132,8 @@ namespace TensorSharp.Models
         /// <summary>The runtime's graphs (GraphStep) and per-op products apply the model's NVFP4 prompt activations.</summary>
         protected override bool AppliesNvfp4PromptActivationsOnGgml => true;
 
+        protected override bool AppliesPromptProducts => true;
+
         private static bool IsHybrid(int tp, ITensorParallelGroup group, int stages)
             => group is not ILayerSplitGroup && stages > 1 && (tp > 1 || group != null);
 

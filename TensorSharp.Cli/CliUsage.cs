@@ -640,6 +640,16 @@ namespace TensorSharp.Cli
                     "products, such as gpt-oss's experts); elsewhere prompt rows use 8-bit activations either way. Default: fp4.",
                     TensorSharp.Models.Nvfp4PromptActivationsConfig.OptionName + " q8"),
             }),
+            ("Prompt products (--backend ggml_metal)", new[]
+            {
+                new OptionHelp(TensorSharp.Models.PromptProductsConfig.Flag + " <p>",
+                    "Arithmetic of a prompt's products with quantized weights on --backend ggml_metal: int8 rounds the rows they " +
+                    "multiply to 8 bits (a scale for every 32 inputs), which the neural accelerators of an M5-class GPU multiply " +
+                    "at twice the rate; f16 keeps them in floating point. Replies, verify windows and drafts never take the " +
+                    "rounded rows. Other backends and older GPUs run the same either way. Default: int8 for the model families " +
+                    "whose quality was measured with it (Mistral 5, Qwen 4 and Sophon-Realtime v2's thinker), f16 for the others.",
+                    TensorSharp.Models.PromptProductsConfig.Flag + " f16"),
+            }),
             ("Prompt attention (--backend cuda)", new[]
             {
                 new OptionHelp(TensorSharp.Graph.PromptAttentionConfig.Flag + " <p>",

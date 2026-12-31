@@ -242,9 +242,10 @@ namespace TensorSharp.Graph
         /// waits for them where their results are first read. Inputs: what the region reads. Results: what it computes.
         /// Executors that do not run it so compute the ops in place.</summary>
         ConcurrentBranch = 9,
-        /// <summary>A softmax router's selection: each row's top-K experts by their softmax probabilities (a tie to the lower
+        /// <summary>A router's selection: each row's top-K experts by their softmax probabilities (a tie to the lower
         /// expert) and their weights - the probabilities, renormalized over the K (Ip[1] = 1) or as they are. Inputs: the
-        /// router logits [E, rows]. Ip: K, renormalize. Results: the ids [K, rows] (I32) and the weights [1, K, rows].</summary>
+        /// router logits [E, rows]. Ip: K, renormalize; another router than that carries <see cref="GraphMoeRoutingParams"/>'
+        /// too. Results: the ids [K, rows] (I32) and the weights [1, K, rows].</summary>
         MoeSelect = 10,
         /// <summary>A gated attention output: attn * sigmoid(gate). Inputs: attn [d * heads, rows] and gate [d, heads, rows] (a
         /// view of the query projection, its heads interleaved with the queries). Result: [d * heads, rows].</summary>
@@ -705,15 +706,19 @@ namespace TensorSharp.Graph
         /// channels] and its state [dk, dv, heads], and of a verify window also the planes its operands are saved in (its saved rows of the
         /// convolved channels, of the decays' logs and of the betas, one after another) and its conv history [width - 1 + its rows, channels].
         /// A sequence without planes moves its window and state on past its rows inside the region; a verify window reads both and writes its
-        /// planes and history, what <see cref="DeltaProductCommit"/> reads. Ip: dk, dv, heads, updates, the conv width, then each sequence's
+        /// planes and history, what <see cref="DeltaProductCommit"/> reads. Where the windows' proposals branch, behind all of these for each
+        /// window the columns of its history in which its rows' convolutions find their inputs, I32 [its rows * the conv width], every row's
+        /// oldest one first (<see cref="GraphCapabilities.BranchingDeltaProducts"/>): the one before a row's own is that of the row it follows,
+        /// whose state it reads. Ip: dk, dv, heads, updates, the conv width, then each sequence's
         /// rows and saved rows (0: no verify window). Fp: the output norm's eps, the keys' eps, the least log decay (none from 0 on). Result:
         /// [dv * heads, rows].</summary>
         DeltaProduct = 83,
 
         /// <summary>The commit of <see cref="DeltaProduct"/>'s verify windows, any number of them on any layers of one shape: each state over the
         /// kept rows of its window, and the conv window after them. Inputs, for each window: its conv window, state, saved planes and history,
-        /// as there. Ip: dk, dv, heads, updates, the conv width, then each window's rows, saved rows and kept rows. Fp: the keys' eps. No
-        /// result: the region writes the states and conv windows.</summary>
+        /// as there; behind them, for windows whose proposals branched, each one's kept rows in order, I32 [kept rows] (else its first ones).
+        /// Ip: dk, dv, heads, updates, the conv width, then each window's rows, saved rows and kept rows. Fp: the keys' eps. No result: the
+        /// region writes the states and conv windows.</summary>
         DeltaProductCommit = 84,
 
         /// <summary>A sublayer's read of a residual of several streams with constant weights (Mistral 5's wide residual): the RMS norm of the

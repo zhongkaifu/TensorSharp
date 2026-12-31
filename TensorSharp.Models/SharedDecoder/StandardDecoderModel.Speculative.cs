@@ -532,6 +532,7 @@ namespace TensorSharp.Models
                 PrepareSpeculation(SpeculationOptions.FromEnvironment());
             using (TensorSharp.Runtime.StartupTimeline.Begin("configured verifier profile"))
                 WarmConfiguredSpeculativeVerifier();
+            WarmTokenRows();
         }
 
         /// <summary>
@@ -737,6 +738,25 @@ namespace TensorSharp.Models
         public int DraftBlock(int lastToken, float[] hPrev, int position, int[] draftOut, float[] confOut)
             => FamilyDrafter is { } family ? family.DraftBlock(lastToken, hPrev, position, draftOut, confOut)
                 : DFlashPropose(lastToken, hPrev, position, draftOut, confOut);
+
+        /// <summary>
+        /// Whether the drafter hands over what its pass knows of a block (<see cref="DraftLattice"/>), from which the runtime grows
+        /// proposals that branch: DFlash2's selector where the block runs as the runtime's graph program. A Markov head computes
+        /// each row's scores after the one token its chain chose, and the fused drafters return their chain alone.
+        /// </summary>
+        private bool DraftsLattices
+            => HasDFlash && FamilyDrafter == null && DFlashSettings is { HasSelector: true, MarkovRank: 0 } && GraphBlockDraftRefusal() == null;
+
+        public DraftLattice DraftBlockLattice(int lastToken, float[] hPrev, int position, int width)
+        {
+            if (!DraftsLattices) return null;
+            DraftLattice lattice = DFlashProposeLattice(lastToken, hPrev, position, width);
+            return lattice != null && LatticeForTests != null ? LatticeForTests(lastToken, position, lattice.Positions) : lattice;
+        }
+
+        /// <summary>Tests: what a drafter of random weights is taken to have found after an anchor (its token, its position) for so many positions: some
+        /// of it true.</summary>
+        internal Func<int, int, int, DraftLattice> LatticeForTests { get; set; }
 
         public void DraftCatchUp(int[] tokens, float[] hRows, int startPos)
         {

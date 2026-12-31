@@ -7,7 +7,7 @@
 // tsm/kernels/tsg_w4a8.metal, which states the arithmetic. ggml is not changed: a product is a node of TensorSharp's own
 // (TSG_GRAPH_INT4_PRODUCT), encoded between the stretches of ggml's nodes (tsg::NodeOffload).
 //
-// Measured on an M5 Pro (20-core GPU) at Muse-Glimmer 1.5 30B's shapes: 42 TOPS from 512 tokens (ggml-metal's mul_mm of
+// Measured on an M5 Pro (20-core GPU) at Muse-Glimmer 1.5 30B's shapes: 54 to 58 TOPS from 512 tokens (ggml-metal's mul_mm of
 // the same weights 20), and 265 GB/s of weights from 2 to 16 tokens, 275 at one (a 16-token verify window's products take
 // 1.05 times a one-token step's).
 #pragma once
@@ -32,4 +32,7 @@ void metal_w4a8_flush();
 bool metal_w4a8_finish();
 
 void metal_w4a8_release_scratch();
+
+// The products of more than 64 tokens encoded so far with both operands in registers (tsg_w4a8_tiles; tests).
+long metal_w4a8_tiled();
 } // namespace tsg

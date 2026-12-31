@@ -159,6 +159,98 @@ public sealed class BatchedBlockDraftTests : IDisposable
     [InlineData("dflash2")]
     public void ALaneDraftsTheSameBesideCopiesOfItselfOnGgmlCuda(string variant) => CopiesDraftAsOthers(BackendType.GgmlCuda, variant);
 
+    // ---------------------------------------------------------------- lattices
+
+    /// <summary>A pass that hands its lattice over holds the chain the drafter's own walk picks, each token with its confidence, for lanes
+    /// drafted together and for a request alone.</summary>
+    [Theory]
+    [InlineData("dflash2")]
+    [InlineData("dflash2-q8")]
+    [InlineData("dflash2-k3b5")]
+    [InlineData("dflash2-k2b2")]
+    public void ALatticeHoldsTheChainItsDrafterPicks(string variant) => LatticesHoldTheChains(BackendType.Cpu, variant);
+
+    [GgmlTheory(BackendType.GgmlCpu)]
+    [InlineData("dflash2")]
+    public void ALatticeHoldsTheChainItsDrafterPicksOnGgmlCpu(string variant) => LatticesHoldTheChains(BackendType.GgmlCpu, variant);
+
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData("dflash2")]
+    [InlineData("dflash2-q8")]
+    [InlineData("dflash2@128")]
+    [InlineData("dflash2-k4b8")]
+    public void ALatticeHoldsTheChainItsDrafterPicksOnMetal(string variant) => LatticesHoldTheChains(BackendType.GgmlMetal, variant);
+
+    [MlxTheory]
+    [InlineData("dflash2")]
+    public void ALatticeHoldsTheChainItsDrafterPicksOnMlx(string variant) => LatticesHoldTheChains(BackendType.Mlx, variant);
+
+    [CudaTheory]
+    [InlineData("dflash2")]
+    public void ALatticeHoldsTheChainItsDrafterPicksOnDirectCuda(string variant) => LatticesHoldTheChains(BackendType.Cuda, variant);
+
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData("dflash2")]
+    public void ALatticeHoldsTheChainItsDrafterPicksOnGgmlCuda(string variant) => LatticesHoldTheChains(BackendType.GgmlCuda, variant);
+
+    [GgmlTheory(BackendType.GgmlVulkan)]
+    [InlineData("dflash2")]
+    public void ALatticeHoldsTheChainItsDrafterPicksOnVulkan(string variant) => LatticesHoldTheChains(BackendType.GgmlVulkan, variant);
+
+    private void LatticesHoldTheChains(BackendType backend, string variant)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        var (target, draft) = Fixtures(variant);
+        using StandardDecoderModel together = Create("qwen35", target, draft, backend), alone = Create("qwen35", target, draft, backend);
+        var lanes = new Lanes(together, alone, Prompts, uniformAccepts: false, seed: 391);
+        // (A lattice is the walk's scores in halves on Metal's tensor units, its softmax the host's.)
+        double tolerance = backend is BackendType.Cpu or BackendType.GgmlCpu ? CpuTolerance : backend == BackendType.GgmlCuda ? Tf32Tolerance : 3e-3;
+        int[][] ids = null, aloneIds = null;
+        float[][] conf = null, aloneConf = null;
+        double worst = 0;
+        int compared = 0, ties = 0, walked = 0;
+        lanes.AfterDraft = (requests, last, pending, position) =>
+        {
+            int width = ids[0].Length;
+            var lattices = new DraftLattice[requests.Length];
+            Assert.True(together.TryDraftBatchLattices(requests, last, pending, position, width, lattices));
+            for (int r = 0; r < requests.Length; r++)
+            {
+                Compare($"cycle {lanes.Cycles} lane {r} together", lattices[r], ids[r], conf[r]);
+                alone.BindDraftState(requests[r]);
+                Compare($"cycle {lanes.Cycles} lane {r} alone", ((IDraftHead)alone).DraftBlockLattice(last[r], pending[r], position[r], width), aloneIds[r], aloneConf[r]);
+            }
+        };
+        lanes.Run(2, (_, tIds, tConf, aIds, aConf, _) => (ids, conf, aloneIds, aloneConf) = (tIds, tConf, aIds, aConf), null);
+        _output.WriteLine($"{backend} {variant}: {compared} of the walks' {walked} tokens within {worst:E2}, {ties} blocks parted at ties");
+        Assert.True(together.DraftLattices > 0 && alone.DraftLattices > 0);
+        Assert.True(walked > 0 && compared >= (backend is BackendType.Cpu or BackendType.GgmlCpu ? walked : 0.8 * walked), $"{compared} of {walked} tokens compared, {ties} ties");
+
+        void Compare(string which, DraftLattice lattice, int[] walk, float[] confidence)
+        {
+            Assert.NotNull(lattice);
+            Assert.Equal(walk.Length, lattice.Positions);
+            walked += walk.Length;
+            var tokens = new int[walk.Length];
+            var chances = new float[walk.Length];
+            Assert.Equal(walk.Length, lattice.Chain(tokens, chances));
+            for (int e = 0; e < walk.Length; e++)
+            {
+                if (tokens[e] != walk[e] && Math.Abs(chances[e] - confidence[e]) < 1e-2)
+                {
+                    // Two candidates of one chance: the rest of the block follows another one.
+                    ties++;
+                    Assert.True(backend is not (BackendType.Cpu or BackendType.GgmlCpu), $"{which}, position {e}: {tokens[e]}, the walk {walk[e]}");
+                    return;
+                }
+                Assert.True(tokens[e] == walk[e] && Math.Abs(chances[e] - confidence[e]) <= tolerance,
+                    $"{which}, position {e}: {tokens[e]} ({chances[e]:R}), the walk {walk[e]} ({confidence[e]:R})");
+                worst = Math.Max(worst, Math.Abs(chances[e] - confidence[e]));
+                compared++;
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- the engine's step
 
     /// <summary>The engine's unified step, three requests at once speculating through the drafter (prompts in 16-token
@@ -418,6 +510,9 @@ public sealed class BatchedBlockDraftTests : IDisposable
 
         public int Cycles { get; private set; }
 
+        /// <summary>Called after a cycle's blocks with the requests, their anchors, carried rows and positions, before the commit.</summary>
+        public Action<string[], int[], float[][], int[]> AfterDraft { get; set; }
+
         private float[] Features(int lane, int count)
         {
             var values = new float[count];
@@ -484,6 +579,7 @@ public sealed class BatchedBlockDraftTests : IDisposable
                     }
                 }
                 blocks?.Invoke(cycle, tIds, tConf, aIds, aConf, aTrace);
+                AfterDraft?.Invoke(_ids, last, pending, position);
                 CompareRings($"cycle {cycle} draft", rings);
 
                 // Commit: lane r keeps [anchor, its first accepted drafts], their catch-up rows the carried one and fresh ones.

@@ -21,9 +21,16 @@ M5 Pro (20 GPU cores), GPU µs a product by simdgroups, medians of three runs; b
 | Q8_0, 2,048 to 2,816 | 1 | 35.9 | 30.7 | 26.8 | 24.3 | **23.5** | 23.8 |
 | | 8 | 35.6 | 30.6 | 26.7 | 24.7 | **23.7** | 24.4 |
 | | 16 | 44.0 | 31.9 | 28.8 | 25.6 | **25.0** | 26.8 |
-| Q6_K, 2,048 to 248,320 | 1 | 1,972 | **1,599** | 1,632 | | | |
-| | 8 | 2,040 | **1,636** | 1,653 | | | |
-| | 16 | 2,071 | **1,679** | 1,679 | | | |
+| Q6_K, 2,048 to 248,320 | 1 | 1,701 | 1,574 | **1,530** | | | |
+| | 8 | 1,799 | 1,607 | **1,571** | | | |
+| | 16 | 1,994 | 1,677 | **1,621** | | | |
+| | 32 | 2,356 | 1,880 | **1,854** | | | |
+| Q4_K, 3,072 to 9,216 | 16 | 83.1 | **73.7** | 82.3 | | | |
+| | 32 | 91.2 | **81.0** | 96.6 | | | |
+| | 64 | **139** | 145 | 146 | | | |
+| Q6_K, 1,536 to 3,072 | 32 | 36.8 | **26.6** | 30.5 | | | |
+| | 512 | 217 | **211** | 245 | | | |
+| | 4,096 | **1,554** | 1,685 | 1,914 | | | |
 | Q8_0, 2,048 to 2,048 | 64 | 37.5 | 28.8 | **26.9** | 31.1 | | |
 | | 512 | 155 | **153** | 156 | 173 | | |
 | | 4,096 | **1,124** | 1,184 | 1,238 | 1,351 | | |
@@ -33,5 +40,5 @@ larger than the GPU's cache. Both matter: a single short launch runs below the c
 matrix that stays in the cache makes the kernel that waits for memory look as fast as the one that does not.
 
 The number it prints in brackets is the distance of the results from sums in F64 as a share of their size (root mean square): 1e-7 is the
-precision of F32, 1e-3 to 1e-4 that of halves. Up to 16 rows keep F32's, as each row is split in two halves; wider steps round
-their inputs to one.
+precision of F32, 1e-3 to 1e-4 that of halves. Up to 16 rows of Q8_0 keep F32's, as each row is split in two halves; the
+products of `tsg_step_rows.metal` round their inputs to one.

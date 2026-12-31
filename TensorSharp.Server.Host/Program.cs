@@ -262,6 +262,8 @@ try
     kvCacheDtypeFlagApplied = ServerOptionsBuilder.ApplyKvCacheDtypeCliFlag(args);
     // --nvfp4-prompt-activations: captured by every model made from here on.
     ServerOptionsBuilder.ApplyNvfp4PromptActivationsCliFlag(args);
+    // --prompt-products: likewise.
+    ServerOptionsBuilder.ApplyPromptProductsCliFlag(args);
     // Translate --max-context into MAX_CONTEXT, the context window every model loader reads (the flag wins over an
     // inherited value). Must run before the startup model is loaded.
     maxContextFlagApplied = ServerOptionsBuilder.ApplyMaxContextCliFlag(args);
