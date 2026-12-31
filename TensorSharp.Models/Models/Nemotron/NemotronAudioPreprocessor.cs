@@ -47,7 +47,7 @@ namespace TensorSharp.Models
             return ext switch
             {
                 ".wav" => DecodeWAV(File.ReadAllBytes(path)),
-                ".mp3" => DecodeMp3(path),
+                ".mp3" when TensorSharp.Models.Video.AudioIO.ReadsMp3(path) => DecodeMp3(path),
                 ".ogg" => DecodeOgg(path),
                 _ => DecodeViaPlatform(path),
             };
@@ -364,7 +364,8 @@ namespace TensorSharp.Models
             return win;
         }
 
-        private static float[] BuildSlaneyMelFilterBank(int numFreqBins, int numMels, int sampleRate)
+        /// <summary>The Slaney-scale, Slaney-area-normalized mel filters up to half the sample rate, [mels][bins].</summary>
+        internal static float[] BuildSlaneyMelFilterBank(int numFreqBins, int numMels, int sampleRate)
         {
             static double HzToMel(double f) => f < 1000 ? 3 * f / 200 : 15 + Math.Log(f / 1000) * 27 / Math.Log(6.4);
             static double MelToHz(double m) => m < 15 ? 200 * m / 3 : 1000 * Math.Exp(Math.Log(6.4) * (m - 15) / 27);
@@ -381,7 +382,7 @@ namespace TensorSharp.Models
 
             double[] fftFreqs = new double[numFreqBins];
             for (int i = 0; i < numFreqBins; i++)
-                fftFreqs[i] = (double)i * sampleRate / NFFT;
+                fftFreqs[i] = (double)i * sampleRate / (2 * (numFreqBins - 1));
 
             float[] filters = new float[numMels * numFreqBins];
             for (int mel = 0; mel < numMels; mel++)
@@ -404,7 +405,7 @@ namespace TensorSharp.Models
         /// <summary>
         /// In-place radix-2 Cooley-Tukey FFT for power-of-two lengths.
         /// </summary>
-        private static void FFTInPlace(Span<Complex> x)
+        internal static void FFTInPlace(Span<Complex> x)
         {
             int n = x.Length;
             int j = 0;

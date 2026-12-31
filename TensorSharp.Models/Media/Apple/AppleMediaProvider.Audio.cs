@@ -30,6 +30,8 @@ public sealed partial class AppleMediaProvider
     /// 48 kHz stereo is 1.4 GB if read in a single shot.</summary>
     private const int AudioChunkFrames = 1 << 18;
 
+    public DecodedAudio Decode(string path) => Decode(path, double.PositiveInfinity);
+
     /// <summary>
     /// Decode to planar float PCM at the file's OWN sample rate and channel count.
     ///
@@ -39,7 +41,7 @@ public sealed partial class AppleMediaProvider
     /// requested as non-interleaved float32 explicitly, which makes the plane layout the same
     /// for every container instead of depending on what the file happens to hold.</para>
     /// </summary>
-    public DecodedAudio Decode(string path)
+    public DecodedAudio Decode(string path, double mostSeconds)
     {
         if (string.IsNullOrWhiteSpace(path)) throw new ArgumentNullException(nameof(path));
         if (!File.Exists(path)) throw new FileNotFoundException($"audio file not found: {path}", path);
@@ -57,7 +59,7 @@ public sealed partial class AppleMediaProvider
         AVAudioFormat format = file.ProcessingFormat;
         int channels = (int)format.ChannelCount;
         int sampleRate = (int)Math.Round(format.SampleRate);
-        long totalFrames = file.Length;
+        long totalFrames = (long)Math.Min(file.Length, Math.Ceiling(mostSeconds * sampleRate));
         if (channels <= 0 || sampleRate <= 0)
             throw new InvalidDataException($"AVAudioFile reported {channels} channels at {sampleRate} Hz for '{Path.GetFileName(path)}'.");
         if (totalFrames <= 0)

@@ -49,7 +49,7 @@ namespace TensorSharp.Models
             float[] samples = ext switch
             {
                 ".wav" => DecodeWAV(File.ReadAllBytes(path)),
-                ".mp3" => DecodeMp3(path),
+                ".mp3" when TensorSharp.Models.Video.AudioIO.ReadsMp3(path) => DecodeMp3(path),
                 ".ogg" => DecodeOgg(path),
                 _ => DecodeViaPlatform(path),
             };

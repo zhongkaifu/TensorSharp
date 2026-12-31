@@ -183,6 +183,8 @@ namespace TensorSharp.Models.Media
         // IAudioDecoder
         // ------------------------------------------------------------------
 
-        public DecodedAudio Decode(string path) => AudioIO.DecodeManaged(path);
+        public DecodedAudio Decode(string path) => Decode(path, double.PositiveInfinity);
+
+        public DecodedAudio Decode(string path, double mostSeconds) => AudioIO.DecodeManaged(path, mostSeconds);
     }
 }

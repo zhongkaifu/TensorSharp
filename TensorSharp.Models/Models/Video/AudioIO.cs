@@ -13,8 +13,10 @@
 // folding the channels on the way in would throw away half of what it is being
 // asked to reference.
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using NLayer;
 using NVorbis;
 using TensorSharp.Models.Media;
@@ -29,6 +31,14 @@ namespace TensorSharp.Models.Video
         public int ChannelCount => Channels?.Length ?? 0;
         public int SampleCount => Channels is { Length: > 0 } ? Channels[0].Length : 0;
         public double DurationSeconds => SampleRate > 0 ? SampleCount / (double)SampleRate : 0;
+
+        /// <summary>Its first <paramref name="seconds"/>, or itself when it has no more.</summary>
+        public DecodedAudio First(double seconds)
+        {
+            if (DurationSeconds <= seconds) return this;
+            int frames = (int)Math.Min(SampleCount, Math.Ceiling(seconds * SampleRate));
+            return new DecodedAudio { Channels = Channels.Select(plane => plane.AsSpan(0, frames).ToArray()).ToArray(), SampleRate = SampleRate };
+        }
     }
 
     /// <summary>Reads WAV, MP3 and Ogg Vorbis into planar float PCM; anything else goes to
@@ -42,40 +52,46 @@ namespace TensorSharp.Models.Video
         /// on one side; a multi-channel source asked for fewer is averaged down.</para></summary>
         public static DecodedAudio Decode(string path, int targetRate, int targetChannels)
         {
-            if (string.IsNullOrWhiteSpace(path)) throw new ArgumentNullException(nameof(path));
-            if (!File.Exists(path)) throw new FileNotFoundException($"audio file not found: {path}", path);
             if (targetRate <= 0) throw new ArgumentOutOfRangeException(nameof(targetRate));
             if (targetChannels <= 0) throw new ArgumentOutOfRangeException(nameof(targetChannels));
 
-            DecodedAudio raw = TryDecodeManaged(path) ?? MediaCodecs.Audio.Decode(path);
-            return Conform(raw, targetRate, targetChannels);
+            return Conform(Decode(path), targetRate, targetChannels);
+        }
+
+        /// <summary>Decode an audio file at its own rate and channel count: all of it, or only its first
+        /// <paramref name="mostSeconds"/>, which cost the same however long the file is.</summary>
+        public static DecodedAudio Decode(string path, double mostSeconds = double.PositiveInfinity)
+        {
+            if (string.IsNullOrWhiteSpace(path)) throw new ArgumentNullException(nameof(path));
+            if (!File.Exists(path)) throw new FileNotFoundException($"audio file not found: {path}", path);
+            return TryDecodeManaged(path, mostSeconds) ?? MediaCodecs.Audio.Decode(path, mostSeconds);
         }
 
         /// <summary>The managed decoders' formats, by extension: WAV (own reader), MP3
-        /// (NLayer) and Ogg Vorbis (NVorbis). Null for anything else, so the caller can hand
+        /// (NLayer, <see cref="ReadsMp3"/>) and Ogg Vorbis (NVorbis). Null for anything else, so the caller can hand
         /// the file to the platform decoder; the format dispatch is by extension because
         /// that is what every caller has always keyed on.</summary>
-        internal static DecodedAudio TryDecodeManaged(string path)
+        internal static DecodedAudio TryDecodeManaged(string path, double mostSeconds)
         {
             string ext = Path.GetExtension(path).ToLowerInvariant();
             return ext switch
             {
-                ".wav" or ".wave" => DecodeWav(File.ReadAllBytes(path)),
-                ".mp3" => DecodeMp3(path),
-                ".ogg" or ".oga" => DecodeOgg(path),
+                ".wav" or ".wave" => DecodeWavFile(path, mostSeconds),
+                ".mp3" when ReadsMp3(path) => DecodeMp3(path, mostSeconds),
+                ".ogg" or ".oga" => DecodeOgg(path, mostSeconds),
                 _ => null,
             };
         }
 
         /// <summary>What <see cref="ManagedMediaProvider"/> serves: the managed formats, or a
         /// <see cref="NotSupportedException"/> that says which provider would read the file.</summary>
-        internal static DecodedAudio DecodeManaged(string path)
+        internal static DecodedAudio DecodeManaged(string path, double mostSeconds)
         {
             if (string.IsNullOrWhiteSpace(path)) throw new ArgumentNullException(nameof(path));
             if (!File.Exists(path)) throw new FileNotFoundException($"audio file not found: {path}", path);
-            return TryDecodeManaged(path) ?? throw new NotSupportedException(
+            return TryDecodeManaged(path, mostSeconds) ?? throw new NotSupportedException(
                 $"audio format '{Path.GetExtension(path)}' has no managed decoder (the managed media provider reads " +
-                ".wav, .mp3 and .ogg). Register a platform IAudioDecoder on MediaCodecs.Audio — AVFoundation " +
+                ".wav, .ogg and, from 32 kHz up, .mp3). Register a platform IAudioDecoder on MediaCodecs.Audio — AVFoundation " +
                 "(AVAudioFile) on iOS — to read .m4a, .aac, .caf, .flac and the rest.");
         }
 
@@ -145,26 +161,38 @@ namespace TensorSharp.Models.Video
             return outp;
         }
 
-        private static DecodedAudio DecodeMp3(string path)
+        /// <summary>NLayer reads this MP3. Of the rates below 32 kHz (MPEG-2 and 2.5, which speech is often stored in) it makes half as many samples, and
+        /// those are noise: such a file is for the platform's decoder.</summary>
+        internal static bool ReadsMp3(string path)
+        {
+            using var stream = File.OpenRead(path);
+            return new MpegFile(stream).SampleRate >= 32000;
+        }
+
+        private static DecodedAudio DecodeMp3(string path, double mostSeconds)
         {
             using var stream = File.OpenRead(path);
             var reader = new MpegFile(stream);
-            return Deinterleave(ReadAll(reader.ReadSamples), reader.Channels, reader.SampleRate);
+            return Deinterleave(ReadAll(reader.ReadSamples, Math.Ceiling(mostSeconds * reader.SampleRate) * reader.Channels), reader.Channels, reader.SampleRate);
         }
 
-        private static DecodedAudio DecodeOgg(string path)
+        private static DecodedAudio DecodeOgg(string path, double mostSeconds)
         {
-            using var vorbis = new VorbisReader(path);
-            return Deinterleave(ReadAll(vorbis.ReadSamples), vorbis.Channels, vorbis.SampleRate);
+            VorbisReader vorbis;
+            try { vorbis = new VorbisReader(path); }
+            catch (ArgumentException ex) { throw new InvalidDataException("not an Ogg Vorbis file", ex); }
+            using (vorbis)
+                return Deinterleave(ReadAll(vorbis.ReadSamples, Math.Ceiling(mostSeconds * vorbis.SampleRate) * vorbis.Channels), vorbis.Channels, vorbis.SampleRate);
         }
 
-        private static float[] ReadAll(Func<float[], int, int, int> read)
+        /// <summary>The first <paramref name="most"/> samples that <paramref name="read"/> gives.</summary>
+        private static float[] ReadAll(Func<float[], int, int, int> read, double most)
         {
             var all = new List<float>();
             var buf = new float[8192];
             int n;
-            while ((n = read(buf, 0, buf.Length)) > 0)
-                for (int i = 0; i < n; i++) all.Add(buf[i]);
+            while (all.Count < most && (n = read(buf, 0, buf.Length)) > 0)
+                for (int i = 0; i < n && all.Count < most; i++) all.Add(buf[i]);
             return all.ToArray();
         }
 
@@ -181,69 +209,95 @@ namespace TensorSharp.Models.Video
         }
 
         /// <summary>Parse a RIFF/WAVE file: PCM integer or IEEE float, any channel count.</summary>
-        public static DecodedAudio DecodeWav(byte[] data)
+        public static DecodedAudio DecodeWav(byte[] data) => DecodeWav(new MemoryStream(data));
+
+        private static DecodedAudio DecodeWavFile(string path, double mostSeconds)
         {
-            if (data.Length < 12 ||
-                System.Text.Encoding.ASCII.GetString(data, 0, 4) != "RIFF" ||
-                System.Text.Encoding.ASCII.GetString(data, 8, 4) != "WAVE")
+            using FileStream wav = File.OpenRead(path);
+            return DecodeWav(wav, mostSeconds);
+        }
+
+        /// <summary><see cref="DecodeWav(byte[])"/> of a stream that can seek; of its samples only those of the first
+        /// <paramref name="mostSeconds"/> are read. The sizes in it need not be true: a writer that cannot go back to fill
+        /// them in (into a pipe, or cut off) leaves 0 or 0xFFFFFFFF, and the samples then run to the end.</summary>
+        internal static DecodedAudio DecodeWav(Stream wav, double mostSeconds = double.PositiveInfinity)
+        {
+            Span<byte> head = stackalloc byte[26];
+            long length = wav.Length;
+            wav.Position = 0;
+            if (length >= 12) wav.ReadExactly(head[..12]);
+            if (!head.StartsWith("RIFF"u8) || !head[8..].StartsWith("WAVE"u8))
                 throw new InvalidDataException("not a RIFF/WAVE file");
 
             ushort format = 0;
             int channels = 0, rate = 0, bits = 0;
-            byte[] payload = null;
+            long samples = -1, bytes = 0;
 
-            int offset = 12;
-            while (offset + 8 <= data.Length)
+            for (long at = 12; at + 8 <= length;)
             {
-                string id = System.Text.Encoding.ASCII.GetString(data, offset, 4);
-                int size = BitConverter.ToInt32(data, offset + 4);
-                int end = (int)Math.Min((long)offset + 8 + size, data.Length);
-                if (id == "fmt " && end - offset - 8 >= 16)
+                wav.Position = at;
+                wav.ReadExactly(head[..8]);
+                uint size = BinaryPrimitives.ReadUInt32LittleEndian(head[4..]);
+                long body = at + 8, left = length - body;
+                if (head.StartsWith("fmt "u8) && Math.Min(size, left) >= 16)
                 {
-                    format = BitConverter.ToUInt16(data, offset + 8);
-                    channels = BitConverter.ToUInt16(data, offset + 10);
-                    rate = BitConverter.ToInt32(data, offset + 12);
-                    bits = BitConverter.ToUInt16(data, offset + 22);
+                    int fields = (int)Math.Min(Math.Min(size, left), head.Length);
+                    wav.ReadExactly(head[..fields]);
+                    format = BinaryPrimitives.ReadUInt16LittleEndian(head);
+                    channels = BinaryPrimitives.ReadUInt16LittleEndian(head[2..]);
+                    rate = BinaryPrimitives.ReadInt32LittleEndian(head[4..]);
+                    bits = BinaryPrimitives.ReadUInt16LittleEndian(head[14..]);
                     // WAVE_FORMAT_EXTENSIBLE hides the real format in its sub-GUID.
-                    if (format == 0xFFFE && end - offset - 8 >= 26)
-                        format = BitConverter.ToUInt16(data, offset + 32);
+                    if (format == 0xFFFE && fields >= 26)
+                        format = BinaryPrimitives.ReadUInt16LittleEndian(head[24..]);
                 }
-                else if (id == "data")
+                else if (head.StartsWith("data"u8))
                 {
-                    payload = new byte[end - offset - 8];
-                    Array.Copy(data, offset + 8, payload, 0, payload.Length);
+                    bool known = size is not (0 or uint.MaxValue) && size <= left;
+                    samples = body;
+                    bytes = known ? size : left;
+                    if (!known) break;
                 }
-                offset += 8 + size;
-                if (size % 2 != 0) offset++;   // chunks are word-aligned
+                at = body + size + (size & 1);   // chunks are word-aligned
             }
 
             if (channels <= 0 || rate <= 0) throw new InvalidDataException("WAV has no fmt chunk");
-            if (payload == null) throw new InvalidDataException("WAV has no data chunk");
+            if (samples < 0) throw new InvalidDataException("WAV has no data chunk");
             if (format != 1 && format != 3)
                 throw new NotSupportedException($"unsupported WAV format tag {format}; expected PCM or float.");
 
             int bytesPerSample = bits / 8;
             if (bytesPerSample <= 0) throw new InvalidDataException("WAV declares zero bits per sample");
-            int frames = payload.Length / (bytesPerSample * channels);
+            int bytesPerFrame = bytesPerSample * channels;
+            double most = Math.Min(bytes / bytesPerFrame, Math.Ceiling(mostSeconds * rate));
+            if (most > Array.MaxLength) throw new NotSupportedException($"a WAV of {most:F0} samples per channel is too long");
+            int frames = (int)most;
             var planes = new float[channels][];
             for (int c = 0; c < channels; c++) planes[c] = new float[frames];
 
-            for (int i = 0; i < frames; i++)
-                for (int c = 0; c < channels; c++)
-                {
-                    int off = (i * channels + c) * bytesPerSample;
-                    planes[c][i] = format switch
+            wav.Position = samples;
+            var part = new byte[Math.Min(frames, Math.Max(1, (1 << 20) / bytesPerFrame)) * bytesPerFrame];
+            for (int from = 0, n; from < frames; from += n)
+            {
+                n = Math.Min(frames - from, part.Length / bytesPerFrame);
+                wav.ReadExactly(part, 0, n * bytesPerFrame);
+                for (int i = 0; i < n; i++)
+                    for (int c = 0; c < channels; c++)
                     {
-                        3 when bits == 32 => BitConverter.ToSingle(payload, off),
-                        3 when bits == 64 => (float)BitConverter.ToDouble(payload, off),
-                        1 when bits == 8 => (payload[off] - 128) / 128f,
-                        1 when bits == 16 => BitConverter.ToInt16(payload, off) / 32768f,
-                        1 when bits == 24 => ((payload[off] | (payload[off + 1] << 8)
-                                               | ((sbyte)payload[off + 2] << 16))) / 8388608f,
-                        1 when bits == 32 => BitConverter.ToInt32(payload, off) / 2147483648f,
-                        _ => throw new NotSupportedException($"unsupported WAV depth {bits} bits"),
-                    };
-                }
+                        int off = i * bytesPerFrame + c * bytesPerSample;
+                        planes[c][from + i] = format switch
+                        {
+                            3 when bits == 32 => BitConverter.ToSingle(part, off),
+                            3 when bits == 64 => (float)BitConverter.ToDouble(part, off),
+                            1 when bits == 8 => (part[off] - 128) / 128f,
+                            1 when bits == 16 => BitConverter.ToInt16(part, off) / 32768f,
+                            1 when bits == 24 => ((part[off] | (part[off + 1] << 8)
+                                                   | ((sbyte)part[off + 2] << 16))) / 8388608f,
+                            1 when bits == 32 => BitConverter.ToInt32(part, off) / 2147483648f,
+                            _ => throw new NotSupportedException($"unsupported WAV depth {bits} bits"),
+                        };
+                    }
+            }
             return new DecodedAudio { Channels = planes, SampleRate = rate };
         }
     }

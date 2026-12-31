@@ -459,6 +459,74 @@ public class MediaProviderContractTests : IDisposable
         Assert.Equal(1600, NemotronAudioPreprocessor.DecodeAudioFile(wav).Length);
     }
 
+    /// <summary>The size of a WAV's samples is what its writer believed: 0 or 0xFFFFFFFF where it could not go back to fill it in, and the file can be cut
+    /// off. They then go on to its end.</summary>
+    [Theory]
+    [InlineData(0u)]
+    [InlineData(uint.MaxValue)]
+    [InlineData(0x80000000u)]
+    [InlineData(0xFFFFFFF8u)]
+    [InlineData(25u)]
+    public void AWavsSamplesGoToItsEndWhereTheirSizeIsNotTrue(uint size)
+    {
+        float[] left = { 0.5f, -0.25f, 1f }, right = { 0.125f, 0f, -1f };
+        byte[] wav = Lfm3AudioFrontEndTests.WavF32(22050, left, right);
+        BitConverter.GetBytes(size).CopyTo(wav, 40);
+        DecodedAudio audio = AudioIO.DecodeWav(wav);
+        Assert.Equal(22050, audio.SampleRate);
+        Assert.Equal(new[] { left, right }, audio.Channels);
+    }
+
+    /// <summary>Another chunk's size cannot send the reader back, or round in circles: -8 as an int is the chunk itself.</summary>
+    [Fact]
+    public void AWavWithoutSamplesIsRefused()
+    {
+        byte[] wav = Lfm3AudioFrontEndTests.WavF32(22050, new[] { 0.5f, -0.25f, 1f });
+        for (int length = 0; length < 44; length++) Assert.Throws<InvalidDataException>(() => AudioIO.DecodeWav(wav[..length]));
+        "LIST"u8.CopyTo(wav.AsSpan(36));
+        foreach (uint size in new[] { 0xFFFFFFF8u, uint.MaxValue, 0x80000000u, 1000u, 0u })
+        {
+            BitConverter.GetBytes(size).CopyTo(wav, 40);
+            Assert.Equal("WAV has no data chunk", Assert.Throws<InvalidDataException>(() => AudioIO.DecodeWav(wav)).Message);
+        }
+    }
+
+    /// <summary>The first seconds of a file are what all of it begins with, and cost no more when it is long.</summary>
+    [Fact]
+    public void TheFirstSecondsOfAFile()
+    {
+        const int rate = 16000;
+        float[][] talk = { SophonSyntheticCompanion.Clip(2, 1), SophonSyntheticCompanion.Clip(2, 2) };
+        string wav = Path.Combine(_dir, "talk.wav");
+        WavWriter.Write(wav, talk, rate);
+        DecodedAudio all = AudioIO.Decode(wav);
+        foreach (DecodedAudio first in new[] { AudioIO.Decode(wav, 0.70001), Managed.Decode(wav, 0.70001), all.First(0.70001) })
+        {
+            Assert.Equal(rate, first.SampleRate);
+            Assert.Equal(all.Channels.Select(plane => plane[..11201]), first.Channels);
+        }
+        Assert.Equal(all.Channels, AudioIO.Decode(wav, 3).Channels);
+        Assert.Same(all, all.First(2));
+
+        // An hour, silent after the first two seconds.
+        using (FileStream file = File.OpenWrite(wav))
+        {
+            file.SetLength(44 + 3600L * rate * 4);
+            file.Position = 40;
+            file.Write(BitConverter.GetBytes(3600 * rate * 4));
+        }
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        DecodedAudio start = AudioIO.Decode(wav, 1);
+        Assert.InRange(GC.GetAllocatedBytesForCurrentThread() - before, 0, 1 << 20);
+        Assert.Equal(all.Channels.Select(plane => plane[..rate]), start.Channels);
+
+        // A platform's decoder that cannot stop there is cut.
+        string m4a = Path.Combine(_dir, "talk.m4a");
+        File.WriteAllBytes(m4a, new byte[8]);
+        using (new CodecScope(audio: new StubAudioDecoder(rate: 8000, samples: 8000, channels: 2)))
+            Assert.Equal((2, 4000), (AudioIO.Decode(m4a, 0.5).ChannelCount, AudioIO.Decode(m4a, 0.5).SampleCount));
+    }
+
     [Fact]
     public void UnsupportedAudio_GoesToTheRegisteredDecoder_AndIsRefusedByTheManagedOne()
     {

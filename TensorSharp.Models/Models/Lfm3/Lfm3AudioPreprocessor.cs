@@ -418,15 +418,15 @@ namespace TensorSharp.Models
         /// </summary>
         public static float[] LoadAudio(string path)
         {
-            if (string.IsNullOrWhiteSpace(path)) throw new ArgumentNullException(nameof(path));
-            if (!File.Exists(path)) throw new FileNotFoundException($"audio file not found: {path}", path);
-            DecodedAudio raw = AudioIO.TryDecodeManaged(path) ?? MediaCodecs.Audio.Decode(path);
-            return ToMono16k(raw);
+            return ToMono16k(AudioIO.Decode(path));
         }
 
         /// <summary>Decoded PCM folded to mono (the channels' mean) and resampled to 16 kHz (band-limited windowed sinc,
         /// <see cref="Gemma4AudioResampler"/>; a 16 kHz source passes through unchanged).</summary>
-        public static float[] ToMono16k(DecodedAudio audio)
+        public static float[] ToMono16k(DecodedAudio audio) => ToMono(audio, SampleRate);
+
+        /// <summary><see cref="ToMono16k"/> at another rate.</summary>
+        internal static float[] ToMono(DecodedAudio audio, int rate)
         {
             if (audio?.Channels is not { Length: > 0 } || audio.SampleRate <= 0)
                 throw new InvalidDataException("the audio decoder returned no samples");
@@ -450,7 +450,7 @@ namespace TensorSharp.Models
             }
             foreach (float v in mono)
                 if (!float.IsFinite(v)) throw new InvalidDataException("the audio holds a non-finite sample");
-            return audio.SampleRate == SampleRate ? mono : Gemma4AudioResampler.Resample(mono, audio.SampleRate, SampleRate);
+            return audio.SampleRate == rate ? mono : Gemma4AudioResampler.Resample(mono, audio.SampleRate, rate);
         }
     }
 
