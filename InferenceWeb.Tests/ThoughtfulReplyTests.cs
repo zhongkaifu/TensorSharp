@@ -688,11 +688,11 @@ namespace InferenceWeb.Tests
             var model = new Model { Thought = new[] { (0.2, "They"), (3.0, " ask") }, WholeAfter = 9 };
             model.Clock.At(2.0, () => released.SetResult());
             model.Clauses.Enqueue(("", true));
-            model.Clauses.Enqueue(("Well, what a question that is for a Monday,", false));
+            model.Clauses.Enqueue(("Well, what a question that is for a morning,", false));
             model.GoOnAndOn(40);
             model.Rests.Enqueue(" and that is it.");
             ThoughtfulReply reply = Reply(model, out ReplyVoice voice, released: released.Task);
-            Assert.StartsWith("Well, what a question that is for a Monday,", Speak(model, reply, voice));
+            Assert.StartsWith("Well, what a question that is for a morning,", Speak(model, reply, voice));
             Assert.InRange(model.Asked[1].At, 2.0, 2.05);
             Assert.Equal("They", model.Asked[1].Thought);
         }

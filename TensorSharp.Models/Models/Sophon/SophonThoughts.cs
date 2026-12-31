@@ -162,10 +162,10 @@ namespace TensorSharp.Models.Sophon
         private static partial Regex Verdict();
 
         [GeneratedRegex(@"\d|\b(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty)\b|"
-            + "[一二三四五六七八九十两]个", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+            + @"[一二三四五六七八九十两]个|\b(mon|tues|wednes|thurs|fri|satur|sun)day\b|(星期|礼拜|周)[一二三四五六日天]", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
         private static partial Regex Number();
 
-        /// <summary>Where the text first gives the answer, a verdict or a number.</summary>
+        /// <summary>Where the text first gives the answer, a verdict, a number or a day of the week.</summary>
         public static int Conclusion(string text)
         {
             int first = -1;
@@ -209,7 +209,7 @@ namespace TensorSharp.Models.Sophon
         }
 
         /// <summary>The words at the end of a text with which <see cref="Answer"/>, <see cref="Verdict"/> or <see cref="Number"/> may begin.</summary>
-        [GeneratedRegex(@"(\b(answer|is|are|was|were|do|does|not|deductively|logically)\W+|答案?|不成?|是成?|[一二三四五六七八九十两])+$",
+        [GeneratedRegex(@"(\b(answer|is|are|was|were|do|does|not|a|on|deductively|logically)\W+|答案?|不成?|是成?|星期?|礼拜?|周|[一二三四五六七八九十两])+$",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
         private static partial Regex MayConclude();
 

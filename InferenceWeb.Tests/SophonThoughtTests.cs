@@ -126,8 +126,15 @@ public sealed class SophonThoughtTests
     [InlineData("It doesn't follow from that.", "doesn't follow")]
     [InlineData("所以答案是巴黎。", "答案是")]
     [InlineData("一共三个苹果。", "三个")]
+    [InlineData("It is a Friday.", "Friday")]
+    [InlineData("那天是星期五。", "星期五")]
+    [InlineData("下周三就到了。", "周三")]
     [InlineData("That is a lovely question about Paris.", null)]
+    [InlineData("That is a lovely way to end the week.", null)]
     [InlineData("这个问题很有意思。", null)]
+    [InlineData("这周的天气不错，周围也很安静。", null)]
+    [InlineData("我没法实时联网，所以不知道今天有什么新闻。", null)]
+    [InlineData("那一定是一次很棒的旅行。", null)]
     public void AConclusionIsRecognized(string text, string conclusion)
     {
         int at = Policy.Conclusion(text);
@@ -255,6 +262,9 @@ public sealed class SophonThoughtTests
     [InlineData("你说的这个论证不成", 7)]
     [InlineData("我觉得正确的答案", 6)]
     [InlineData("篮子里一共有三", 6)]
+    [InlineData("My dear friend, it is a Fri", 18)]
+    [InlineData("那一天应该是星", 5)]
+    [InlineData("我没法实时联网，所", 9)]
     [InlineData("我是Sophon", 0)]
     [InlineData("你好，我是Soph", 4)]
     public void AClauseInTheMakingIsSaidUpToWhatMayStillChange(string text, int sayable)
