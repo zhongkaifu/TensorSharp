@@ -279,8 +279,9 @@ namespace
     int rows_simdgroups(int type, std::int64_t K, std::int64_t N, std::int64_t T)
     {
         const std::int64_t groups = tiles(N) * tiles(T);
+        const bool q6 = type == GGML_TYPE_Q6_K;
         const std::int64_t s = !k_quant(type) ? groups > 1536 ? 1 : groups > 640 ? 2 : groups > 48 ? 4 : 8
-            : T > kRowTile ? groups > 128 ? 1 : groups > 64 ? 2 : 4 : groups > 48 && (groups <= 512 || type == GGML_TYPE_Q6_K) ? 2 : 4;
+            : T > kRowTile ? groups > (q6 ? 1536 : 128) ? 1 : groups > 64 ? 2 : 4 : groups > 48 && groups <= 512 && (!q6 || K < 3072) ? 2 : 4;
         return static_cast<int>(std::max<std::int64_t>(1, std::min(s, K / (k_quant(type) ? 256 : 32))));
     }
 

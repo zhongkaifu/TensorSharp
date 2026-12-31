@@ -269,6 +269,7 @@ public sealed class DraftTreeVerifyTests(ITestOutputHelper output) : IDisposable
     [InlineData(Muse, KvCacheDtype.F16)]
     [InlineData(Muse, KvCacheDtype.F32)]
     [InlineData(Nemo, KvCacheDtype.F16)]
+    [InlineData(NemoEveryPick, KvCacheDtype.F16)]
     public async Task ARequestWhoseProposalsBranchDecodesAsPlainDecodingDoes(string family, KvCacheDtype dtype)
     {
         KvCacheDtypeConfig.RestoreForTests(dtype, true);
@@ -277,6 +278,8 @@ public sealed class DraftTreeVerifyTests(ITestOutputHelper output) : IDisposable
         float[] chances = [.55f, .25f, .15f, .05f];
         BackendType backend = TestGates.PinnedGgmlBackend;
         int[][] prompts = [Text(40), Text(33, 1), Text(47, 2)];
+        // (Products of three requests' rows, more than 16 of them, round those to halves on Metal: NemoChonkSyntheticModelBuilder.EveryPick.)
+        if (family == Nemo && backend == BackendType.GgmlMetal) prompts = prompts[..2];
         var texts = new List<List<int>>();
         foreach (int[] prompt in prompts)
         {
@@ -304,7 +307,7 @@ public sealed class DraftTreeVerifyTests(ITestOutputHelper output) : IDisposable
             }, new SpeculationOptions { Enabled = true, LookupDisabledForTests = true }, $"{family}: branching proposals, {dtype} on {backend}", maxNew,
             prompts, nearTie: backend == BackendType.GgmlCpu ? 1e-3 : 5e-2, log: output.WriteLine, governed: true, verifyObserver: records.Add, served: served,
             throughLengthLimit: true);
-        foreach (int together in new[] { 1, prompts.Length })
+        foreach (int together in new[] { 1, prompts.Length }.Distinct())
         {
             List<BatchedVerifyRecord> steps = records.FindAll(r => r.Kept.Length == together);
             int branched = steps.Count(r => r.Parents != null), left = steps.Count(r => r.Paths != null);

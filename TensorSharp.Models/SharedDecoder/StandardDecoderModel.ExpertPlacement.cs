@@ -230,7 +230,7 @@ namespace TensorSharp.Models
             {
                 TokenRowsRead = gguf.WarmMappedRanges([(rows, bytes)], GgufFile.DefaultWarmThreads(), cancel);
                 MappedTableWarm.Touch(rows, bytes, cancel);
-            });
+            }, cancel);
         }
 
         /// <summary>The bytes <see cref="WarmTokenRows"/> found in memory or read (tests).</summary>

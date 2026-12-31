@@ -50,7 +50,7 @@ public sealed class TokenRowWarmTests : IDisposable
                 reads = model.HostWarmForTests;
             }
             Assert.Equal(backend is BackendType.GgmlMetal or BackendType.GgmlCpu, reads != null);
-            Assert.True(reads == null || reads.IsCompletedSuccessfully, $"{reads?.Status}");
+            Assert.True(reads == null || reads.IsCompletedSuccessfully || reads.IsCanceled, $"{reads?.Status} {reads?.Exception}");
         }
     }
 }
