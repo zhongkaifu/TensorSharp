@@ -525,6 +525,7 @@ namespace
         // (owned_node, run_owned_offload).
         std::deque<tsg_dsv4_fused_desc> owned_descs;
         int owned_nodes = 0;
+        std::int64_t few_experts_rows = 0;   // the most rows of a TSG_METAL_FEW_EXPERTS node of it
         // Nodes that take a causal mask by its pattern, with the mask they read otherwise: TSGgml_GraphCausalMasks gives their
         // descriptors its start, its floor and its block size at each run (i0, i1, i2; i2 0: by its values).
         std::vector<std::pair<ggml_tensor*, tsg_dsv4_fused_desc*>> causal_readers;
@@ -1923,6 +1924,7 @@ namespace
             ggml_tensor* node = owned_node(g, TSG_METAL_FEW_EXPERTS, hidden, rows + tsg::metal_few_experts_rows(hidden, inner, rows, routes), 1, 1, { x, ids, weights, gate, stack }, 0,
                                            "a step's routed experts");
             g->owned_descs.back().f0 = limit;
+            g->few_experts_rows = std::max(g->few_experts_rows, rows);
             results = { ggml_view_2d(g->ctx, node, hidden, rows, node->nb[1], 0) };
             return true;
         }
@@ -3110,6 +3112,7 @@ namespace
         const std::vector<tsg::HostMoeLateInput>* list = nullptr;
         std::size_t next = 0;
         int at = 0;   // the nodes before it are encoded
+        bool join = false;   // step_joins
         bool before(int node) const { return list != nullptr && next < list->size() && (*list)[next].node <= node; }
         void hold()
         {
@@ -3119,18 +3122,79 @@ namespace
     };
     thread_local StreamLate t_stream_late;
 
-    ggml_status metal_stream_stretch(ggml_cgraph* graph, int from, int to, void*)
+    // The owned nodes whose kernels have an encoder of their own (owned_node_metal_kernel): none of another node runs beside them.
+    bool encoded_apart(int kind)
     {
+        return (kind >= TSG_METAL_DECODE_ATTENTION && kind <= TSG_METAL_DECODE_ROW_READS) || kind == TSG_GRAPH_INT4_PRODUCT || kind == TSG_GRAPH_GQA_ATTENTION
+            || kind == TSG_GRAPH_QUANT_ROUND || kind == TSG_GRAPH_POOL_MAX_1D || kind == TSG_GRAPH_TOP_K;
+    }
+
+    // Whether a graph's kernels, ggml's among them, run beside each other as far as their operands allow: those of a step of few rows with routed experts, whose
+    // products leave the device room for the mixer's. More rows fill it, and what stands beside them then waits longer than it saves (M5 Pro, Mistral 5 Nano: a
+    // plain step 14.9 -> 14.3 ms and one of 8 rows 28.1 -> 27.7, but one of 16 rows 36.1 -> 36.5 and a block draft, which has no experts, 5.4 -> 5.7).
+    bool step_joins(const TsgGraph* g) { return g->few_experts_rows > 0 && g->few_experts_rows <= tsg::kMetalFewDenseRows && tsg::metal_nodes_join(); }
+
+    // Whether ggml's nodes [from, to) between two owned ones of such a step go into the encoder that the owned ones share (tsg_metal_encoder.h): where one of the
+    // two is in it, and where they are few. A long stretch has the encoders and the command buffers that ggml-metal's own graph compute would give it.
+    bool joins_owned(ggml_cgraph* graph, int from, int to)
+    {
+        constexpr int kMost = 64;
+        const auto shares = [graph](int i) {
+            const ggml_tensor* t = i >= 0 && i < ggml_graph_n_nodes(graph) ? ggml_graph_node(graph, i) : nullptr;
+            return t != nullptr && is_owned_node(t) && !encoded_apart(owned_kind(t));
+        };
+        if (!shares(from - 1) && !shares(to)) return false;
+        int work = 0;
+        for (int i = from; i < to && work <= kMost; i++)
+        {
+            const ggml_tensor* t = ggml_graph_node(graph, i);
+            work += t->op != GGML_OP_NONE && t->op != GGML_OP_VIEW && t->op != GGML_OP_RESHAPE && t->op != GGML_OP_PERMUTE && t->op != GGML_OP_TRANSPOSE;
+        }
+        return work <= kMost;
+    }
+
+    // Per node, whether its kernels may run ahead of the graph's order: those in the shared encoder.
+    std::vector<bool> nodes_ahead(ggml_cgraph* graph)
+    {
+        const int n = ggml_graph_n_nodes(graph);
+        std::vector<bool> ahead(static_cast<std::size_t>(n), false);
+        for (int i = 0; i < n;)
+        {
+            int to = i;
+            while (to < n && !is_owned_node(ggml_graph_node(graph, to))) to++;
+            const bool joined = to > i ? joins_owned(graph, i, to) : !encoded_apart(owned_kind(ggml_graph_node(graph, to++)));
+            for (; i < to; i++) ahead[static_cast<std::size_t>(i)] = joined;
+        }
+        return ahead;
+    }
+
+    // ggml's nodes [from, to) of the stream's graph, in the encoder of TensorSharp's own if they `join` it.
+    bool metal_stream_nodes(ggml_backend_t backend, ggml_cgraph* graph, int from, int to, bool join)
+    {
+        if (!join)
+        {
+            owned_node_metal_flush(nullptr);
+            return tsg::metal_stream_ggml(graph, from, to);
+        }
+        tsg::metal_w4a8_flush();
+        tsg::metal_decode_attn_flush();
+        return tsg::metal_nodes_ggml(backend, graph, from, to);
+    }
+
+    ggml_status metal_stream_stretch(ggml_cgraph* graph, int from, int to, void* ctx)
+    {
+        const auto backend = static_cast<ggml_backend_t>(ctx);
         StreamLate& late = t_stream_late;
+        const bool join = late.join && joins_owned(graph, from, to);
         while (late.before(to - 1))
         {
             const int reader = std::max(from, (*late.list)[late.next].node);
-            if (reader > from && !tsg::metal_stream_ggml(graph, from, reader)) return GGML_STATUS_FAILED;
+            if (reader > from && !metal_stream_nodes(backend, graph, from, reader, join)) return GGML_STATUS_FAILED;
             late.hold();
             from = reader;
         }
         late.at = to;
-        return tsg::metal_stream_ggml(graph, from, to) ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+        return metal_stream_nodes(backend, graph, from, to, join) ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
     }
 
     bool owned_node_metal_stream_run(ggml_tensor* node, void* backend)
@@ -3192,7 +3256,7 @@ namespace
     // work queued (TSGgml_GraphRunQueued).
     // `ahead`: the graph shares nothing with the work held back (tsg::metal_stream_held), which goes behind it.
     ggml_status run_owned_offload(ggml_backend_t backend, ggml_cgraph* graph, const char* tag, bool* queued = nullptr,
-                                  const std::vector<tsg::HostMoeLateInput>* late = nullptr, bool leaves = false, bool ahead = false)
+                                  const std::vector<tsg::HostMoeLateInput>* late = nullptr, bool leaves = false, bool ahead = false, bool join = false)
     {
         tsg::NodeOffload offload = owned_offload(backend);
         if (queued != nullptr) *queued = false;
@@ -3205,7 +3269,7 @@ namespace
         {
             offload.stretch = metal_stream_stretch;
             offload.run = owned_node_metal_stream_run;
-            t_stream_late = StreamLate{ graph, late };
+            t_stream_late = StreamLate{ graph, late, 0, 0, join };
             if (leaves) tsg::metal_stream_delay();
         }
 #endif
@@ -8870,6 +8934,13 @@ namespace
             return true;
         }
         g->galloc = new_graph_allocator(graph_backend(g));
+#if defined(TSG_GGML_USE_METAL)
+        // A step whose kernels run as early as what they read allows (tsg_metal_encoder.h): a result's memory is handed on about two
+        // layers behind its last reader, as far as a kernel goes ahead, or a node waits for readers that have nothing to do with it.
+        if (!g->ranked && g->host_moe.empty() && step_joins(g))
+            tsg_reuse_memory_late(ggml_backend_get_default_buffer_type(graph_backend(g)), g->ctx, g->graph, g->optimizer_storage, nodes_ahead(g->graph),
+                                  /*nodes*/ 96, /*bytes*/ std::size_t(4) << 20);
+#endif
         if (g->galloc == nullptr || !ggml_gallocr_alloc_graph(g->galloc, g->graph))
         {
             set_last_error("graph builder: failed to allocate the graph's compute memory.");
@@ -10522,8 +10593,12 @@ static int graph_run(TsgGraph* g, const int* inputs, void* const* input_data, co
         else if (g->owned_nodes > 0 && (g_backend_type == BACKEND_TYPE_METAL || g_backend_type == BACKEND_TYPE_VULKAN))
         {
             const std::uint64_t errors_before = g_ggml_error_count.load(std::memory_order_acquire);
+            bool joins = false;
+#if defined(TSG_GGML_USE_METAL)
+            joins = step_joins(g);
+#endif
             status = run_owned_offload(graph_backend(g), g->graph, g->replayable ? "graph builder decode" : "graph builder prefill",
-                                       &stream_queued.on, &late, queue, ahead);
+                                       &stream_queued.on, &late, queue, ahead, joins);
             if (g_ggml_error_count.load(std::memory_order_acquire) != errors_before)
                 g_backend_compute_failed.store(true, std::memory_order_release);
         }

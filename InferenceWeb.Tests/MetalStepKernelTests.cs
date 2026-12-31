@@ -561,9 +561,10 @@ public sealed partial class MetalStepKernelTests(ITestOutputHelper output)
     private static int View2(GraphProgramBuilder g, int x, long ne0, long ne1, long stride, long offset)
         => g.Op(GraphOp.View, [x], [2, ne0, ne1, 1, 1, stride, 0, 0, offset]);
 
-    /// <summary>Runs one step: <paramref name="emit"/> adds the graph over the weights' leaves and the inputs' and names its outputs.</summary>
+    /// <summary>Runs one step: <paramref name="emit"/> adds the graph over the weights' leaves and the inputs' and names its outputs. The last <paramref name="states"/>
+    /// of the weights are state, which the graph may write.</summary>
     private static float[][] Step((int Format, long[] Ne, Array Data)[] weights, (long[] Ne, float[] Data)[] inputs,
-        Func<GraphProgramBuilder, int[], int[], (int Node, long Floats)[]> emit)
+        Func<GraphProgramBuilder, int[], int[], (int Node, long Floats)[]> emit, Action<IGraphPlan> ran = null, int states = 0)
     {
         GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Metal);
         GCHandle[] pinned = weights.Select(w => GCHandle.Alloc(w.Data, GCHandleType.Pinned)).ToArray();
@@ -572,10 +573,11 @@ public sealed partial class MetalStepKernelTests(ITestOutputHelper output)
         {
             var g = new GraphProgramBuilder(record: true);
             int[] x = inputs.Select(i => g.Leaf(GraphLeafRole.Input, GraphFormat.F32, i.Ne, IntPtr.Zero, F * i.Data.Length)).ToArray();
-            int[] w = weights.Select((m, i) => g.Leaf(GraphLeafRole.Weight, m.Format, m.Ne, pinned[i].AddrOfPinnedObject(), Buffer.ByteLength(m.Data))).ToArray();
+            int[] w = weights.Select((m, i) => g.Leaf(i < weights.Length - states ? GraphLeafRole.Weight : GraphLeafRole.State, m.Format, m.Ne, pinned[i].AddrOfPinnedObject(), Buffer.ByteLength(m.Data))).ToArray();
             foreach ((int node, long floats) in emit(g, w, x)) g.Output(node, floats);
             using IGraphPlan plan = GgmlGraphExecutor.For(GgmlBackendType.Metal).Compile(g.ToProgram(replayable: true, reorder: false));
             Assert.True(plan.Run(x, data.Select(d => d.AddrOfPinnedObject()).ToArray(), inputs.Select(i => F * i.Data.Length).ToArray()), plan.LastError);
+            ran?.Invoke(plan);
             return plan.Outputs.Select(o => (float[])o.Clone()).ToArray();
         }
         finally

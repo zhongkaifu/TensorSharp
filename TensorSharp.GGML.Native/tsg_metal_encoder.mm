@@ -5,10 +5,14 @@
 #include "tsg_metal_encoder.h"
 #include "tsg_metal_stream.h"
 #include "ggml_ops_internal.h"
+#include "ggml-metal/ggml-metal-fusion.h"
+#include "ggml-metal/ggml-metal-ops.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <type_traits>
 
 namespace tsg::metal
 {
@@ -20,7 +24,8 @@ namespace
     // The kernels of one encoder: then the stream may submit its command buffer.
     constexpr int kKernelsAnEncoder = 48;
 
-    enum class Does : std::uint8_t { Pipeline, Buffer, Bytes, ThreadgroupMemory, Resource, Address, Threadgroups, Threads, Indirect };
+    enum class Does : std::uint8_t { Pipeline, Buffer, Bytes, ThreadgroupMemory, Resource, Address, Barrier, Threadgroups, Threads, Indirect };
+    bool dispatches(Does d) { return d == Does::Threadgroups || d == Does::Threads || d == Does::Indirect; }
 
     struct Call
     {
@@ -98,6 +103,13 @@ using tsg::metal::Does;
 {
     calls.push_back({ Does::Indirect, 0, (__bridge void*) buffer, offset, 0, {}, group });
 }
+// What ggml-metal's op encoder asks of an encoder besides: barriers, before a node or between the kernels of one (NodeEncoder::ggml), and its end.
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope
+{
+    (void) scope;
+    calls.push_back({ Does::Barrier, 0, nullptr, 0, 0, {}, {} });
+}
+- (void)endEncoding {}
 
 - (void)replayFrom:(std::uint32_t)first to:(std::uint32_t)last on:(id<MTLComputeCommandEncoder>)encoder
 {
@@ -111,7 +123,8 @@ using tsg::metal::Does;
         case Does::Bytes: [encoder setBytes:bytes.data() + c.at length:c.size atIndex:c.index]; break;
         case Does::ThreadgroupMemory: [encoder setThreadgroupMemoryLength:c.size atIndex:c.index]; break;
         case Does::Resource: [encoder useResource:(__bridge id<MTLResource>) c.object usage:static_cast<MTLResourceUsage>(c.size)]; break;
-        case Does::Address: break;
+        case Does::Address:
+        case Does::Barrier: break;
         case Does::Threadgroups: [encoder dispatchThreadgroups:c.grid threadsPerThreadgroup:c.group]; break;
         case Does::Threads: [encoder dispatchThreads:c.grid threadsPerThreadgroup:c.group]; break;
         case Does::Indirect:
@@ -122,6 +135,23 @@ using tsg::metal::Does;
 }
 @end
 
+// Stands in for the command buffer that ggml-metal's op encoder opens its encoder in, which is all that it asks of one.
+@interface TsgRecorderBuffer : NSObject
+{
+@public
+    TsgKernelRecorder* recorder;
+}
+@end
+
+@implementation TsgRecorderBuffer
+- (id)computeCommandEncoderWithDispatchType:(MTLDispatchType)type
+{
+    (void) type;
+    return recorder;
+}
+- (id)computeCommandEncoder { return recorder; }
+@end
+
 namespace tsg::metal
 {
 id<MTLComputeCommandEncoder> NodeEncoder::next(ggml_metal_device_t dev, const Range* reads, std::size_t nreads, const Range* writes, std::size_t nwrites)
@@ -130,11 +160,18 @@ id<MTLComputeCommandEncoder> NodeEncoder::next(ggml_metal_device_t dev, const Ra
     close_kernel();
     if (recorder_ == nil) recorder_ = [TsgKernelRecorder new];
     dev_ = dev;
+    std::size_t bytes = 0;
+    for (std::size_t i = 0; i < nreads; i++) bytes += reads[i].end - reads[i].begin;
+    open_kernel(g_node.load(std::memory_order_relaxed), g_kind.load(std::memory_order_relaxed), static_cast<std::uint32_t>(recorder_->calls.size()), reads, nreads, writes, nwrites, bytes);
+    return (id<MTLComputeCommandEncoder>) recorder_;
+}
+
+void NodeEncoder::open_kernel(long node, int kind, std::uint32_t first, const Range* reads, std::size_t nreads, const Range* writes, std::size_t nwrites, std::size_t bytes)
+{
     if (phases_.size() >= kPhasesAhead)
         @autoreleasepool { encode_phase(); }
     // Behind the last phase that writes what this kernel touches, or reads what it writes.
     std::size_t at = phases_.size();
-    const long node = g_node.load(std::memory_order_relaxed);
     const std::size_t from = !reorders() && !phases_.empty() ? phases_.size() - 1 : node == last_node_ ? static_cast<std::size_t>(std::max(0L, last_phase_ - gone_)) : 0;
     for (; at > from; at--)
     {
@@ -147,30 +184,119 @@ id<MTLComputeCommandEncoder> NodeEncoder::next(ggml_metal_device_t dev, const Ra
     last_node_ = node;
     last_phase_ = gone_ + static_cast<long>(at);
     Phase& phase = phases_[at];
-    std::size_t bytes = 0;
-    for (std::size_t i = 0; i < nreads; i++) bytes += reads[i].end - reads[i].begin;
     for (Kernel& k : phase.kernels) if (k.node == node) bytes = k.reads = std::max(bytes, k.reads);
-    const auto first = static_cast<std::uint32_t>(recorder_->calls.size());
-    phase.kernels.push_back({ first, first, bytes, static_cast<int>(names_.size()) - 1, g_kind.load(std::memory_order_relaxed), node });
+    phase.kernels.push_back({ first, first, bytes, static_cast<int>(names_.size()) - 1, kind, node });
     phase.reads.insert(phase.reads.end(), reads, reads + nreads);
     phase.writes.insert(phase.writes.end(), writes, writes + nwrites);
     open_phase_ = static_cast<int>(at);
     declared_.assign(reads, reads + nreads);
     declared_.insert(declared_.end(), writes, writes + nwrites);
-    return (id<MTLComputeCommandEncoder>) recorder_;
+}
+
+bool NodeEncoder::ggml(ggml_metal_device_t dev, ggml_cgraph* graph, int from, int to)
+{
+    std::lock_guard<std::mutex> lock(mu_);
+    close_kernel();
+    if (recorder_ == nil) recorder_ = [TsgKernelRecorder new];
+    dev_ = dev;
+    std::vector<ggml_tensor*> work;   // the nodes that ggml_metal_op_init counts
+    for (int i = from; i < to; i++)
+    {
+        ggml_tensor* t = ggml_graph_node(graph, i);
+        if (!ggml_op_is_empty(t->op) && !ggml_is_empty(t)) work.push_back(t);
+    }
+    const auto bytes_at = [](const ggml_tensor* t, std::size_t bytes) {
+        const ggml_backend_buffer_t buffer = t->view_src != nullptr ? t->view_src->buffer : t->buffer;
+        return range_of(ggml_metal_buffer_get_id(static_cast<ggml_metal_buffer_t>(buffer->context), t), bytes);
+    };
+    @autoreleasepool
+    {
+        TsgRecorderBuffer* buffer = [TsgRecorderBuffer new];
+        buffer->recorder = recorder_;
+        struct Free { void operator()(ggml_metal_op_t held) const { ggml_metal_op_free(held); } };
+        const std::unique_ptr<std::remove_pointer_t<ggml_metal_op_t>, Free> ops(ggml_metal_op_init(dev, (__bridge ggml_metal_cmd_buf_t) buffer, graph, ggml_metal_device_get_fusion_info(dev),
+                                                                                                   from, to, /*use_concurrency =*/ true, /*use_capture =*/ false, /*debug_graph =*/ 0));
+        std::vector<Call>& calls = recorder_->calls;
+        std::vector<Range> reads, writes;
+        const int n = ggml_metal_op_n_nodes(ops.get());
+        bool ok = n == static_cast<int>(work.size());
+        for (int i = 0; ok && i < n;)
+        {
+            const auto first = static_cast<std::uint32_t>(calls.size());
+            const int taken = ggml_metal_op_encode(ops.get(), i);
+            if (taken <= 0)
+            {
+                ok = false;
+                break;
+            }
+            // What the nodes that it fused, or the one, read and write: a result among them that a later one takes is no operand.
+            const auto group = work.begin() + i, behind = group + taken;
+            reads.clear();
+            writes.clear();
+            std::size_t bytes = 0;
+            for (auto t = group; t != behind; ++t)
+            {
+                for (const ggml_tensor* s : (*t)->src)
+                {
+                    if (s == nullptr || std::find(group, behind, s) != behind) continue;
+                    reads.push_back(bytes_at(s, ggml_nbytes(s)));
+                    bytes += (*t)->op == GGML_OP_GET_ROWS && s == (*t)->src[0] ? ggml_nbytes(*t) : ggml_nbytes(s);
+                }
+                // Behind a result's bytes ggml-metal keeps what its kernels need besides.
+                writes.push_back(bytes_at(*t, (*t)->view_src != nullptr ? ggml_nbytes(*t) : ggml_backend_buft_get_alloc_size((*t)->buffer->buft, *t)));
+            }
+            if (tsg::metal_stream_stats() == 3)
+            {
+                std::string what = "ggml";
+                for (auto t = group; t != behind; ++t) what += std::string(" ") + ggml_op_desc(*t);
+                if (const ggml_tensor* w = (*group)->src[0]; w != nullptr) what += std::string(" ") + ggml_type_name(w->type) + " " + std::to_string(w->ne[0]) + "x" + std::to_string((*group)->ne[0]);
+                names_.push_back(std::move(what));
+            }
+            // Its kernels, which its barriers part: each has what was set for the ones before it, and they keep their order.
+            const long node = g_node.fetch_add(1, std::memory_order_relaxed) + 1;
+            const auto last = static_cast<std::uint32_t>(calls.size());
+            for (std::uint32_t begin = first, at = first; at <= last; at++)
+            {
+                if (at < last && calls[at].does != Does::Barrier) continue;
+                if (!std::any_of(calls.begin() + begin, calls.begin() + at, [](const Call& c) { return dispatches(c.does); })) continue;   // (a barrier before the node: its bytes tell)
+                auto start = begin;
+                if (begin != first)
+                {
+                    start = static_cast<std::uint32_t>(calls.size());
+                    for (std::uint32_t c = first; c < at; c++)
+                        if (c >= begin || !dispatches(calls[c].does)) calls.push_back(Call(calls[c]));
+                }
+                open_kernel(node, -1, start, reads.data(), reads.size(), writes.data(), writes.size(), bytes);
+                close_kernel(begin != first ? static_cast<std::uint32_t>(calls.size()) : at);
+                begin = at + 1;
+            }
+            i += taken;
+            nodes_ += taken;   // (an encoder may end with them, and the stream count what it submits)
+        }
+        nodes_ += to - from - n;   // the views among them
+        return ok;
+    }
 }
 
 // Under mu_: the kernel being recorded has made its calls.
 void NodeEncoder::close_kernel()
 {
-    if (open_phase_ < 0) return;
+    if (open_phase_ >= 0) close_kernel(static_cast<std::uint32_t>(recorder_->calls.size()));
+}
+
+void NodeEncoder::close_kernel(std::uint32_t last)
+{
     Phase& phase = phases_[static_cast<std::size_t>(std::exchange(open_phase_, -1))];
     Kernel& k = phase.kernels.back();
-    k.last = static_cast<std::uint32_t>(recorder_->calls.size());
+    k.last = last;
     const auto calls = recorder_->calls.begin();
+    // (A kernel of ggml's touches what its nodes say, by which ggml-metal places its own barriers, but may bind a buffer from its start and keep the
+    // operands' places among its arguments: the addends of a fused sum. There the buffer alone tells.)
+    const bool ggmls = k.kind < 0;
     const bool declared = std::all_of(calls + k.first, calls + k.last, [&](const Call& c) {
         if ((c.does != Does::Buffer && c.does != Does::Indirect && c.does != Does::Address) || c.object == nullptr) return true;
-        return std::any_of(declared_.begin(), declared_.end(), [&](const Range& r) { return r.buffer == c.object && (r.base == c.at || (r.begin <= c.at && c.at < std::max(r.end, r.begin + 1))); });
+        return std::any_of(declared_.begin(), declared_.end(),
+                           [&](const Range& r) { return r.buffer == c.object && (ggmls || r.base == c.at || (r.begin <= c.at && c.at < std::max(r.end, r.begin + 1))); });
     });
     if (declared) return;
     // Nobody can tell what it waits for, or who for it: a phase of its own, which no later kernel passes.
@@ -313,6 +439,21 @@ NodeEncoder& node_encoder()
 } // namespace tsg::metal
 
 void tsg::metal_nodes_flush() { metal::node_encoder().end(); }
+// (The diagnostic's level 2 times each stretch of ggml's nodes in a command buffer of its own.)
+bool tsg::metal_nodes_join() { return metal::reorders() && metal_stream_stats() != 2; }
+bool tsg::metal_nodes_ggml(ggml_backend* backend, ggml_cgraph* graph, int from, int to)
+{
+    try
+    {
+        if (metal::node_encoder().ggml(metal::device_of(backend), graph, from, to)) return true;
+        set_last_error("metal nodes: ggml-metal could not encode a node");
+    }
+    catch (const std::exception& e)
+    {
+        set_last_error(std::string("metal nodes: ") + e.what());
+    }
+    return false;
+}
 void tsg::metal_nodes_name(std::string what) { metal::node_encoder().name(std::move(what)); }
 void tsg::metal_nodes_kind(int kind)
 {

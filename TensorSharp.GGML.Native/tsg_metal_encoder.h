@@ -10,6 +10,9 @@
 // between two phases. A layer whose experts read what its mixer does not write (Mistral 5) runs both chains beside each other
 // that way, and the device drains once for a phase instead of once for a kernel: an ordinary product of a decode step spends
 // 10 us of its 40 to 100 filling and draining the cores.
+//
+// ggml's own nodes between them go the same way (`ggml`): ggml-metal's op encoder writes to the recorder as to an encoder, and its
+// kernels run beside the others.
 #pragma once
 
 #include "tsg_metal_common.h"
@@ -22,6 +25,7 @@
 #include <vector>
 
 @class TsgKernelRecorder;
+struct ggml_cgraph;
 
 namespace tsg::metal
 {
@@ -48,6 +52,9 @@ public:
     }
     // The node whose dispatches were encoded is complete.
     void encoded();
+    // ggml's nodes [from, to) of a graph: ggml-metal's op encoder writes to the recorder, with its own kernels, arguments and fusions,
+    // and each kernel takes its place by the bytes of its nodes' operands and results. False where it could not encode a node.
+    bool ggml(ggml_metal_device_t dev, ggml_cgraph* graph, int from, int to);
     // Encodes what was recorded and ends the encoder, before anyone else encodes in the graph's command buffer; submits a
     // command buffer of its own.
     void end();
@@ -71,6 +78,9 @@ private:
     struct Phase { std::vector<Range> reads, writes; std::vector<Kernel> kernels; bool fence = false; };
 
     id<MTLComputeCommandEncoder> next(ggml_metal_device_t dev, const Range* reads, std::size_t nreads, const Range* writes, std::size_t nwrites);
+    // Under mu_: a kernel of `node` whose calls begin at `first` takes its place (`bytes`: how much it reads); its calls end at `last`.
+    void open_kernel(long node, int kind, std::uint32_t first, const Range* reads, std::size_t nreads, const Range* writes, std::size_t nwrites, std::size_t bytes);
+    void close_kernel(std::uint32_t last);
     void close_kernel();
     void encode_phase();
     void end_locked();

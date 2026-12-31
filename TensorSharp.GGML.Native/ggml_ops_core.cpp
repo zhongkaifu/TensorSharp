@@ -3431,8 +3431,8 @@ namespace tsg
                     }
                     if (!work) return GGML_STATUS_SUCCESS;
                 }
+                if (off.queued && off.stretch != nullptr) return off.stretch(graph, a, b, off.ctx);   // (which ends what has to end before them)
                 if (off.flush != nullptr) off.flush(off.ctx);
-                if (off.queued && off.stretch != nullptr) return off.stretch(graph, a, b, off.ctx);
                 ggml_cgraph view = ggml_graph_view(graph, a, b);
                 if (!off.queued) return tsg::compute_graph(backend, &view);
                 const std::uint64_t before = g_ggml_error_count.load(std::memory_order_acquire);

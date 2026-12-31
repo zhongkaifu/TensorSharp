@@ -62,6 +62,16 @@ int tsg_drop_allocation_nodes(ggml_cgraph * graph, const tsg_graph_optimize_stor
 // would otherwise hand to a node that runs concurrently with it. No-op off Metal builds.
 void tsg_add_metal_fusion_alloc_dependencies(ggml_context * ctx, ggml_cgraph * graph);
 
+// ggml's allocator hands a result's memory on as soon as its last reader has its place in the graph. Where kernels run as early as what
+// they read allows, ahead of the graph's order (tsg_metal_encoder.h), the node that is given the memory waits for those readers although
+// it reads nothing of theirs. This keeps each result's memory until `nodes` more nodes behind its last reader have their places, or as
+// many as take `bytes` of a buffer of that type together, temporaries included: the graph takes no more than those bytes besides what it
+// took (and what the allocator's order loses). `ahead`: whether a node's kernels may run ahead of the order; memory is handed on at once
+// where the next one's may not. Before the allocation; the nodes that say so are storage's (tsg_drop_allocation_nodes takes them out
+// again). Returns how many results it keeps; 0 also where the graph has no room for those nodes.
+int tsg_reuse_memory_late(ggml_backend_buffer_type_t type, ggml_context * ctx, ggml_cgraph * graph, tsg_graph_optimize_storage & storage,
+                          const std::vector<bool> & ahead, int nodes, size_t bytes);
+
 // Keeps ggml-metal from fusing a chain step whose other operand is a node of the same fused kernel. ggml-metal fuses
 // NORM/RMS_NORM + MUL (+ ADD) into one kernel that writes only the chain's last node and reads each step's other operand
 // from memory. Since ggml a142ec95 (llama/32300, in v1.1.1) a step may read the previous node as either operand, and

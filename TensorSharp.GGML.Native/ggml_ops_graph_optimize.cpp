@@ -159,6 +159,50 @@ void tsg_add_metal_fusion_alloc_dependencies(ggml_context * ctx, ggml_cgraph * g
 #endif
 }
 
+int tsg_reuse_memory_late(ggml_backend_buffer_type_t type, ggml_context * ctx, ggml_cgraph * graph, tsg_graph_optimize_storage & storage,
+                          const std::vector<bool> & ahead, int nodes, size_t bytes) {
+    const int n = graph ? graph->n_nodes : 0;
+    const auto root = [](ggml_tensor * t) {
+        while (t->view_src) t = t->view_src;
+        return t;
+    };
+    // The last node that reads each result or a view of it, in the order of the results, and what the nodes have taken so far.
+    std::vector<std::pair<ggml_tensor *, int>> results;
+    std::unordered_map<ggml_tensor *, size_t> place;
+    std::vector<size_t> taken(size_t(n) + 1, 0);
+    const auto read = [&](ggml_tensor * t, int at) {
+        t = root(t);
+        if (t->data || t->buffer || (t->flags & GGML_TENSOR_FLAG_OUTPUT)) return;
+        const auto [found, fresh] = place.emplace(t, results.size());
+        if (fresh) results.emplace_back(t, at);
+        else results[found->second].second = at;
+    };
+    for (int i = 0; i < n; ++i) {
+        ggml_tensor * node = graph->nodes[i];
+        read(node, i);
+        for (auto * src : node->src)
+            if (src) read(src, i);
+        taken[size_t(i) + 1] = taken[size_t(i)] + (node->view_src || node->data ? 0 : ggml_backend_buft_get_alloc_size(type, node));
+    }
+    // Every eighth node gives memory back, so that few nodes say it. One that would take more than is left does so behind it.
+    Dependencies until;
+    int kept = 0;
+    for (const auto & [tensor, at] : results) {
+        if (!ahead[size_t(at)]) continue;
+        int end = at;
+        while (end + 1 < n && ahead[size_t(end) + 1] && (end - at < nodes || (end + 1) % 8 != 0) && taken[size_t(end) + 2] - taken[size_t(at) + 1] <= bytes) ++end;
+        if (end == at) continue;
+        until[graph->nodes[end]].push_back(tensor);
+        ++kept;
+    }
+    size_t count = 0;
+    for (const auto & entry : until) count += (entry.second.size() + GGML_MAX_SRC - 1) / GGML_MAX_SRC;
+    if (count == 0 || count > size_t(graph->size - n)) return 0;
+    std::vector<Scratch> none;
+    insert_requests(ctx, &storage, graph, until, none);
+    return kept;
+}
+
 int tsg_refuse_metal_self_reading_fusions(ggml_cgraph * graph) {
 #if defined(TSG_GGML_USE_METAL)
     if (!graph) return 0;
