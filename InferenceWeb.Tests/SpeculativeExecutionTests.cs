@@ -1005,7 +1005,8 @@ public partial class SpeculativeExecutionTests
         var handle = engine.SubmitRequest(seq);
         var completion = handle.Completion.GetAwaiter().GetResult();
         Assert.True(completion.PrefillElapsedTicks > 0, "The engine must time all prompt chunks even when speculation is armed.");
-        Assert.True(completion.DecodeElapsedTicks > 0, "Plain and multi-token speculative decode steps must report compute time.");
+        // (One step of a fake can take less than a tick of the clock, 42 ns on Apple's.)
+        Assert.True(completion.DecodeElapsedTicks > 0 || maxNewTokens == 1, "Plain and multi-token speculative decode steps must report compute time.");
         beforeDispose?.Invoke();
         return seq;
     }
