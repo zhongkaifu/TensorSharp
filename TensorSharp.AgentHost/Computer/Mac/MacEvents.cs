@@ -63,7 +63,10 @@ namespace TensorSharp.AgentHost.Computer.Mac
             }).join("")).join("\n")
             """;
 
-        private readonly IntPtr _source = MacNative.CGEventSourceCreate(-1);
+        // That a key is one beside the letters, as the arrows, Delete and F1 are, or one of the number pad.
+        private const ulong KindOfKey = 0xE00000;
+
+        private readonly IntPtr _source = MacNative.CGEventSourceCreate(-1), _unused = MacNative.CGEventSourceCreate(-1);
         private readonly Dictionary<KeyStroke, (ushort Code, bool Shift)?> _found = new();
         private KeyModifiers _held;
         private PointerButton? _down;
@@ -126,12 +129,13 @@ namespace TensorSharp.AgentHost.Computer.Mac
             if (stroke.Key == NamedKey.None && Modifiers.TryGetValue(stroke.Modifiers, out var modifier) && stroke.Character == default)
             {
                 _held = down ? _held | stroke.Modifiers : _held & ~stroke.Modifiers;
-                Post(MacNative.CGEventCreateKeyboardEvent(_source, modifier.Code, down ? (byte)1 : (byte)0), HeldFlags);
+                Post(Stroke(modifier.Code, down), HeldFlags);
                 return;
             }
             if (stroke.Key != NamedKey.None)
             {
-                Post(Stroke(CodeOf(stroke.Key), down), HeldFlags);
+                ushort code = CodeOf(stroke.Key);
+                Post(Stroke(code, down), HeldFlags | KindOf(code));
                 return;
             }
             (ushort Code, bool Shift)? found = _found.GetValueOrDefault(stroke);
@@ -211,6 +215,18 @@ namespace TensorSharp.AgentHost.Computer.Mac
 
         private IntPtr Stroke(ushort code, bool down) => MacNative.CGEventCreateKeyboardEvent(_source, code, down ? (byte)1 : (byte)0);
 
+        /// <summary>
+        /// What a key says of its kind. A source that an arrow key was posted from says the same of all that is made from it later, and then Command+S
+        /// is Fn+Command+S, which no program knows: so a source is asked that nothing is posted from.
+        /// </summary>
+        internal ulong KindOf(ushort code)
+        {
+            IntPtr key = MacNative.CGEventCreateKeyboardEvent(_unused, code, 1);
+            ulong kind = MacNative.CGEventGetFlags(key) & KindOfKey;
+            MacNative.CFRelease(key);
+            return kind;
+        }
+
         private static void SetText(IntPtr key, string text)
         {
             fixed (char* characters = text)
@@ -220,11 +236,11 @@ namespace TensorSharp.AgentHost.Computer.Mac
         private ulong HeldFlags => Modifiers.Where(pair => (_held & pair.Key) != 0).Aggregate(0UL, (flags, pair) => flags | pair.Value.Flags);
 
         // Every event of the keyboard and the pointer goes through here, and is released.
-        private static void Post(IntPtr made, ulong held)
+        private static void Post(IntPtr made, ulong flags)
         {
-            const ulong AnyModifier = 0x1E207F;  // what an event says by itself of the modifiers, and which side's they are
+            const ulong FromTheSource = 0x1E207F | KindOfKey;  // what an event says by itself of the modifiers, which side's they are, and the last key
             const uint WhereHardwareEnters = 0;
-            MacNative.CGEventSetFlags(made, (MacNative.CGEventGetFlags(made) & ~AnyModifier) | held);
+            MacNative.CGEventSetFlags(made, (MacNative.CGEventGetFlags(made) & ~FromTheSource) | flags);
             MacNative.CGEventPost(WhereHardwareEnters, made);
             MacNative.CFRelease(made);
         }

@@ -475,7 +475,7 @@ namespace TensorSharp.AgentHost.Computer.Mac
         private void StillInFront(DesktopApp app)
         {
             Listed[] screen = Screen();
-            if (screen.Select(window => window.Pid).Distinct().Where(pid => pid != app.Pid).Select(Program).FirstOrDefault(ComputerPolicy.IsSystemDialog) is { } dialog)
+            if (ComputerPolicy.DialogOver(app, screen.Select(window => (window.Pid, window.Layer)), Program) is { } dialog)
                 throw new ComputerException(ComputerPolicy.Refusal(dialog, null, looking: true)!);
             if (MacNative.FrontProcess() is var front && front != 0 && front != app.Pid)
                 throw ComputerException.Displaced(app, Program(front));
