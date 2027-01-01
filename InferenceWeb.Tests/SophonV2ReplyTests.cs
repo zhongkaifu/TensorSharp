@@ -40,14 +40,17 @@ public sealed partial class SophonV2ReplyTests(SophonV2SyntheticCompanion files,
 
     private const int MostSaid = 60;
 
-    /// <summary>The toy's thoughts would never end by themselves, nor would its replies. Whether it finds something to think about is chance: of what it answers so much is enough.</summary>
-    private sealed class Thinker(string path, BackendType backend, Func<string, string> heard, double enough) : Qwen35RuntimeModel(path, backend), ISpokenThoughtModel
+    /// <summary>The toy's thoughts would never end by themselves, nor would its replies. Whether it finds something to think about is chance: of what it answers so much is enough.
+    /// </summary>
+    /// <param name="waits">Every clause states something: none is said before the thought is whole, however long that takes here. (Else a reply of so few words may be over before.)</param>
+    private sealed class Thinker(string path, BackendType backend, Func<string, string> heard, double enough, bool waits) : Qwen35RuntimeModel(path, backend), ISpokenThoughtModel
     {
         SpokenThoughtPolicy ISpokenThoughtModel.SpokenThought => Sophon.Ear == null ? null : SophonThoughts.Policy with
         {
-            MostThought = 40, ConclusionTokens = 6, ClauseTokens = 24, MostClauses = 4, MostCharacters = MostSaid, HoldSeconds = 0.5, EndSeconds = 0.5,
+            MostThought = 40, ConclusionTokens = 6, ClauseTokens = 24, MostClauses = 4, MostCharacters = MostSaid, HoldSeconds = waits ? 120 : 0.5, EndSeconds = 0.5,
             Heard = heard ?? SophonThoughts.Policy.Heard,
             Judgement = SophonThoughts.Policy.Judgement with { Least = enough },
+            Conclusion = waits ? _ => 0 : SophonThoughts.Policy.Conclusion,
         };
 
         /// <summary>How often somebody was about to encode something.</summary>
@@ -86,9 +89,9 @@ public sealed partial class SophonV2ReplyTests(SophonV2SyntheticCompanion files,
 
     private const double Always = 0, Never = 2;
 
-    private (ModelService Service, HostedRealtimeModel Model) Host(BackendType backend = BackendType.Cpu, Func<string, string> heard = null, double thinks = Always)
+    private (ModelService Service, HostedRealtimeModel Model) Host(BackendType backend = BackendType.Cpu, Func<string, string> heard = null, double thinks = Always, bool waits = false)
     {
-        var service = new ModelService(_log, (path, _, _, _) => new Thinker(path, backend, heard, thinks));
+        var service = new ModelService(_log, (path, _, _, _) => new Thinker(path, backend, heard, thinks, waits));
         service.LoadModel(files.Thinker, files.Ear, "cpu");
         Assert.True(service.HasSpeechOutput, service.SpeechOutputModel?.SpeechOutputUnavailableReason);
         return (service, new HostedRealtimeModel(service, EmbeddingEndpointTests.Options(embeddings: false), _log));
@@ -121,7 +124,7 @@ public sealed partial class SophonV2ReplyTests(SophonV2SyntheticCompanion files,
     [Fact]
     public async Task AReplyIsThoughtAboutWhileItIsSpoken()
     {
-        (ModelService service, HostedRealtimeModel model) = Host();
+        (ModelService service, HostedRealtimeModel model) = Host(waits: true);
         using (service)
         await using (model)
         {
@@ -206,7 +209,7 @@ public sealed partial class SophonV2ReplyTests(SophonV2SyntheticCompanion files,
         {
             read.Enqueue(words);
             return "(said)";
-        });
+        }, waits: true);
         using (service)
         await using (model)
         {
