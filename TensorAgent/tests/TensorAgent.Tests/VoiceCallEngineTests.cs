@@ -64,7 +64,7 @@ public sealed partial class WebUiPageTests
         navigator.mediaDevices = { getUserMedia: function () { return Promise.resolve({ getTracks: function () { return [track]; }, getAudioTracks: function () { return [track]; } }); } };
         R['/api/voice/call'] = { url: '/v1/realtime?token=t', sees: true, items: [], session: { type: 'realtime', audio: { input: { transcription: {} } } }, agent: {
           started: 'STARTED', added: 'ADDED', addition: '{request} [{words}]', idle: 'IDLE', stopped: 'STOPPED',
-          working: 'WORKING {doing} | {notes}', finished: 'FINISHED {answer}', failed: 'FAILED {answer}' } };
+          working: 'WORKING {now} AFTER {done}', finished: 'FINISHED {answer}', failed: 'FAILED {answer}' } };
         R['/api/chat/add'] = { read: true };
         var chat = { mount: __page.element('div'), captions: [], asked: [], turn: null, changes: [], messages: [],
           choices: function () { return { voice: 'anna' }; }, history: function () { return chat.messages; },
@@ -72,13 +72,13 @@ public sealed partial class WebUiPageTests
           working: function () { return chat.turn; },
           show: function (request, message) { return message || { role: 'user', content: request, call: 'task' }; },
           ask: function (message) {
-            var turn = chat.turn = { asked: message, request: message.content, session: 's1', since: Date.now() };
+            var turn = chat.turn = { asked: message, request: message.content, session: 's1', since: Date.now(), progress: TensorSharpVoice.progress() };
             turn.finished = new Promise(function (resolve) { turn.end = function (outcome) { chat.turn = null; resolve(outcome); }; });
             chat.asked.push(turn);
           },
           told: function () {},
           stop: function () { chat.stopped = true; chat.turn.end({ stopped: true }); },
-          doing: function () { return 'reading a page'; }, notes: function () { return 'It is long.'; },
+          doing: function () { return 'reading a page'; },
           changed: function (on, error) { chat.changes.push([on, error]); } };
         var call = null;
         // (A call's timers run as long as it does.)
@@ -98,7 +98,7 @@ public sealed partial class WebUiPageTests
         // What the voice was told, in short: the outputs of its functions, and "speak" where it was asked to say something.
         function told(from) { return line.sent.slice(from || 0).map(function (m) { return m.type === 'response.create' ? 'speak' : m.item && m.item.type === 'function_call_output' ? m.item.output : null; }).filter(Boolean); }
 
-        """ + File.ReadAllText(Path.Combine(Repo, "TensorSharp.Chat", "WebUi", "voice.js"));
+        """;
 
     [WebJavaScriptFact]
     public void ACallBeginsWithWhatTheChatWasAbout()
@@ -209,7 +209,7 @@ public sealed partial class WebUiPageTests
             }).then(function () { return wait(700); }).then(function () { want('check_agent'); return { told: told(), stopped: chat.stopped }; }).then(over);
             """);
 
-        const string working = "\"WORKING reading a page | It is long.\"";
+        const string working = "\"WORKING thinking about the next step, and nothing is running AFTER nothing yet\"";
         Assert.Equal($"""["IDLE","STARTED",{working},"speak",{working},{working},"speak",{working},{working},"STOPPED","speak","IDLE"]""", result.GetProperty("told").GetRawText());
         Assert.True(result.GetProperty("stopped").GetBoolean());
     }

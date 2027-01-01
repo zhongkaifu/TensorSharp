@@ -7,6 +7,8 @@ import { test } from 'node:test';
 import vm from 'node:vm';
 
 const html = readFileSync(new URL('../../TensorSharp.Server.Host/wwwroot/index.html', import.meta.url), 'utf8');
+const voice = { window: {}, location: { href: 'http://localhost/' } };
+vm.runInNewContext(readFileSync(new URL('../../TensorSharp.Chat/WebUi/voice.js', import.meta.url), 'utf8'), voice);
 
 function section(start, end) {
   const first = html.indexOf(start);
@@ -113,14 +115,14 @@ function page({ deferAbort = false, sessionReplies = [] } = {}) {
     requestAnimationFrame: action => { frames.set(++frameId, action); return frameId; },
     cancelAnimationFrame: id => frames.delete(id),
     scrollChatToBottom() {}, renderMarkdown: (element, content) => { element.textContent = content; },
-    clearCurrentActivity() {}, renderEmptyState: () => container.appendChild(new Element('empty-state')),
+    clearCurrentActivity() {}, updateToolProgress() {}, appendArtifactFiles() {}, renderEmptyState: () => container.appendChild(new Element('empty-state')),
     describeAttachments: () => 'Use these files', isImageModel: () => false,
     // No call, no speech, no reasoning effort and no MCP servers.
     activeCall: null, currentVideoCaps: null, currentEffortCaps: null, effortRequestField: () => null, mcpRoster: [], mcpExcluded: new Set(), mcpSelection: () => [],
     speechRequested: () => false, primeSpeechPlayback: () => null, releaseSpeechPlayback() {}, wakeSpeechPlayback() {}, setSpeechSession() {},
     // A call, whose page is all that the tests of calls need.
     currentCallCaps: { agent: true }, activeLiveSpeech: null, updateCallControl() {}, addCallNote: text => notes.push(text), uploadUrlForAttachment: att => '/uploads/' + att.file,
-    window: { TensorSharpVoice: { call: chat => Object.assign(phone, { chat, say: (...given) => phone.said.push(given), hangUp: () => { chat.changed(false, null); } }) } },
+    window: { TensorSharpVoice: { progress: voice.window.TensorSharpVoice.progress, call: chat => Object.assign(phone, { chat, say: (...given) => phone.said.push(given), hangUp: () => { chat.changed(false, null); } }) } },
     addUserBubble(content, attachments, index) {
       userBubbles.push({ content, attachments, index });
       const root = container.appendChild(new Element('message user'));
@@ -378,6 +380,18 @@ test('a call follows the reply that is being written, whoever has asked for it',
   const failed = chat.working().finished;
   await second;
   assert.equal((await failed).error, 'The disk is full.');
+});
+
+test('a call knows which steps the reply has taken, and what it is doing now', async () => {
+  const ui = page();
+  const first = ui.submit('Count to 300 in a script');
+  await settle();
+  const turn = ui.call().working(), frames = async (...all) => { all.forEach(frame => ui.streams[0].frame(frame)); await settle(); await settle(); return Object.values(turn.progress.told()); };
+  assert.match((await frames({ tool_progress: 'writing', tool: 'write_file', text: '{"path":' })).join(), /^nothing yet,.*has not begun: write file$/);
+  await frames({ tool_progress: 'running', tool: 'write_file', detail: 'count.py' }, { skill_step: 'write_file', agent_id: '/root', ok: true }, { tool_progress: 'finished', tool: 'write_file' });
+  assert.match((await frames({ tool_progress: 'running', tool: 'shell', detail: 'python count.py', seconds: 3 })).join(), /^write file: count\.py,running this, for 3 seconds.*: shell: python count\.py$/);
+  complete(ui.streams[0]);
+  await first;
 });
 
 test('what the agent is asked for on a call is in the chat at once, and has its answer behind it', async () => {

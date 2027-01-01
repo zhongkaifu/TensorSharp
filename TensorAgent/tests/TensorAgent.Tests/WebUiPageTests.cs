@@ -58,6 +58,8 @@ public sealed partial class WebUiPageTests : IDisposable
     private static string PageScript =>
         File.ReadAllText(Path.Combine(Repo, "TensorAgent", "src", "TensorAgent.Core", "WebUi", "tensoragent.js"));
 
+    private static string VoiceScript => File.ReadAllText(Path.Combine(Repo, "TensorSharp.Chat", "WebUi", "voice.js"));
+
     private static string Dom =>
         File.ReadAllText(Path.Combine(Repo, "TensorAgent", "tests", "TensorAgent.Tests", "PageDom.js"));
 
@@ -70,7 +72,8 @@ public sealed partial class WebUiPageTests : IDisposable
     {
         // The strings go in ahead of the page, as /i18n.js does in the WebView: the very
         // script the loopback server serves, in English (no test here changes the language).
-        string source = Dom + "\n" + Boot(routes) + "\n" + TensorAgent.Core.Localization.PageStrings.Script()
+        // So does voice.js; before the routes, which may put something in its place.
+        string source = Dom + "\n" + VoiceScript + "\n" + Boot(routes) + "\n" + TensorAgent.Core.Localization.PageStrings.Script()
             + "\n" + PageScript + "\n" + Settle(drive);
         var policy = new ExecutionPolicy(
             AllowScripts: true,

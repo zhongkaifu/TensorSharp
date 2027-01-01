@@ -1111,9 +1111,9 @@ public sealed class LoopbackServer : IDisposable
             + Localization.PageStrings.Tag() + "\n");
         html = InsertBefore(html, head, "</head>"u8, prependWhenMissing: true);
         byte[] tag = Encoding.UTF8.GetBytes("\n<link rel=\"stylesheet\" href=\"/mask-editor.css\">\n"
+            + "<link rel=\"stylesheet\" href=\"/voice.css\"><script src=\"/voice.js\"></script>\n"
             + "<script src=\"/mask-editor.js\"></script>\n<script src=\"/" + CompanionScriptName + "\"></script>\n"
-            + "<link rel=\"stylesheet\" href=\"/studio.css\"><script src=\"/studio.js\"></script>\n"
-            + "<link rel=\"stylesheet\" href=\"/voice.css\"><script src=\"/voice.js\"></script>\n");
+            + "<link rel=\"stylesheet\" href=\"/studio.css\"><script src=\"/studio.js\"></script>\n");
         return InsertBefore(html, tag, "</body>"u8);
     }
 

@@ -1572,6 +1572,8 @@ button.primary:hover { background: var(--accent-hover); }
   </div>
 </div>
 
+<!-- Before the page's own script: every reply keeps an account of itself for a call. -->
+<script src="/voice.js"></script>
 <script>
 const chatContainer = document.getElementById('chat-container');
 const messageInput = document.getElementById('message-input');
@@ -4461,6 +4463,7 @@ async function requestAssistantResponse(asked = chatHistory[chatHistory.length -
     // What a call is to know of it (voice.js), and how it ends: { answer }, { error } or { stopped }.
     request: wordsOf(asked),
     since: Date.now(),
+    progress: window.TensorSharpVoice.progress(),
     get session() { return currentSessionId; },
     finished: new Promise(resolve => { finishGeneration = resolve; })
   };
@@ -4653,6 +4656,7 @@ async function requestAssistantResponse(asked = chatHistory[chatHistory.length -
             tc.textContent += data.thinking;
             if (reasoningOn) scrollChatToBottom();
           }
+          generation.progress.take(data);
           if (data.skill_step) {
             if (data.skill_step === 'skills_install' && data.ok === true) {
               loadSkillsRoster();
@@ -5054,11 +5058,6 @@ function startCall() {
     doing() {
       const view = currentGeneration && currentGeneration.view, activity = view && view.querySelector('.current-activity-status');
       return !view ? '' : activity ? activity.textContent : view.querySelector('.bubble-text').textContent ? 'Writing the answer…' : 'Thinking…';
-    },
-    notes() {
-      const view = currentGeneration && currentGeneration.view, thoughts = view && view.querySelector('.thinking-content');
-      const answers = view && !view.querySelector('.current-activity-status') && view.querySelector('.bubble-text').textContent;
-      return thoughts && !answers ? thoughts.textContent : '';
     },
     unheard(messages) {
       if (gone()) return;
@@ -5505,6 +5504,5 @@ setInterval(pollQueueStatus, 1000);
 <link rel="stylesheet" href="/studio.css">
 <script src="/studio.js"></script>
 <link rel="stylesheet" href="/voice.css">
-<script src="/voice.js"></script>
 </body>
 </html>

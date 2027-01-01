@@ -133,6 +133,7 @@ public sealed class VoiceCallTests : IDisposable
         // The page fills in what stands in braces.
         JsonElement agent = call.GetProperty("agent");
         Assert.Contains("{answer}", agent.GetProperty("finished").GetString(), StringComparison.Ordinal);
+        Assert.All(["{done}", "{now}"], place => Assert.Contains(place, agent.GetProperty("working").GetString(), StringComparison.Ordinal));
         Assert.Equal("{request}\n(In the user's own words: {words})", agent.GetProperty("addition").GetString());
     }
 

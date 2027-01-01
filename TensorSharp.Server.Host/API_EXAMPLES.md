@@ -2358,6 +2358,12 @@ The answer has all that the page needs:
 - When the model calls `ask_agent`, answer with `agent.started` and send the request to `/api/chat` in the user's name, with
   `"call": "task"` on the message. Messages of what was said on the call carry `"call": "said"`: the agent then reads them as an
   account of the conversation and not as its own words.
+- While it works, answer `check_agent` with `agent.working`. `{done}` is what the agent has done so far: the `skill_step` frames
+  of its turn, such as `write file: count.py; shell: python count.py`, or `nothing yet`. `{now}` is what it is doing: that it
+  runs something and for how long (a `running` frame of `tool_progress`), that it prepares a step which has not begun
+  (`writing`), that it thinks and nothing is running, or that it writes its answer. Do not give the voice the agent's
+  `thinking`: it then says that something is done which the agent only means to do. `TensorSharpVoice.progress()` in
+  `/voice.js` makes both from the frames.
 - When that turn is over, give the voice its answer: a `function_call` item for `check_agent` that you make up, its
   `function_call_output` with `agent.finished` (or `agent.failed`), and a `response.create`. The words in braces, such as
   `{answer}`, are for you to fill in.

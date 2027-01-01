@@ -1533,7 +1533,9 @@ namespace TensorSharp.Server.Skills
                 // ReadCommand understands every shape the runner accepts, so the live line
                 // shows exactly what is running.
                 object raw = call.Arguments.TryGetValue("command", out object v) ? v : null;
-                return Truncate(ShellCommand.Summarize(ShellCommand.ReadCommand(raw)), 64);
+                string command = Truncate(ShellCommand.Summarize(ShellCommand.ReadCommand(raw)), 64);
+                // As a shell writes it: this one goes on when its call has ended.
+                return ShellTools.TryReadShell(call, out ShellRequest request, out _) && request.Background ? command + " &" : command;
             }
 
             if (SkillToolNames.IsApplyPatchAlias(call.Name)

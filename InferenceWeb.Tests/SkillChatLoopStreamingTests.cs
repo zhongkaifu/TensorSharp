@@ -329,6 +329,19 @@ public class SkillChatLoopStreamingTests : IDisposable
         Assert.Equal("get_weather", lastProgress.ToolProgressName);
     }
 
+    /// <summary>A command in the background has not ended when its call has: the line that the page shows of it, and tells the voice of a call, says so.</summary>
+    [Theory]
+    [InlineData("", "python3 count.py")]
+    [InlineData(", \"run_in_background\": true", "python3 count.py &")]
+    public async Task ARunningCommand_SaysWhetherItGoesOnInTheBackground(string argument, string shown)
+    {
+        WriteSkill("alpha", "does alpha things");
+        List<ChatStreamUpdate> updates = await Run(Plan(new[] { "alpha" }, codeRunner: new AlwaysReadyRunner()), Replay(
+            "<think>run it</think><tool_call>\n{\"name\": \"shell\", \"arguments\": {\"command\": \"python3 count.py\"" + argument + "}}\n</tool_call>",
+            "<think>fine</think>It runs."));
+        Assert.Equal(shown, Assert.Single(updates.Where(u => u.ToolProgressPhase == "running").Select(u => u.ToolProgressDetail).Distinct()));
+    }
+
     [Fact]
     public async Task ARoundThatCallsListFiles_IsAnsweredHere_AndTheNextRoundStreamsTheAnswer()
     {
