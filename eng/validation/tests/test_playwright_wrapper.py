@@ -109,6 +109,17 @@ class PlaywrightWrapperTests(unittest.TestCase):
                 self.generated_file(actual)
                 self.assertEqual(supplied, actual[1:])
 
+    @unittest.skipUnless(sys.platform == "darwin", "macOS alone has sandbox-exec")
+    def test_open_leaves_out_the_sandbox_of_chromium_where_none_can_start(self):
+        (self.bin / "npx").write_text("#!/bin/sh\necho \"${PLAYWRIGHT_MCP_SANDBOX-unset}\"\n")
+        self.env.pop("PLAYWRIGHT_MCP_SANDBOX", None)
+        inside = ["/usr/bin/sandbox-exec", "-p", "(version 1)(deny default)(allow file* process* sysctl-read mach-lookup ipc-posix-shm signal)"]
+        for outer, command, expected in (([], "open", "unset"), (inside, "open", "false"), (inside, "goto", "unset")):
+            with self.subTest(outer=outer[:1], command=command):
+                result = subprocess.run([*outer, "bash", str(WRAPPER), command, "https://example.test"], cwd=self.root, env=self.env,
+                                        capture_output=True, text=True, timeout=10, check=True)
+                self.assertEqual(expected, result.stdout.strip())
+
 
 if __name__ == "__main__":
     unittest.main()

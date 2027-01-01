@@ -21,6 +21,7 @@ function sourceBetween(startMarker, endMarker) {
 
 const sendSource = sourceBetween('async function sendMessage()', '// Finish the interrupted assistant entry');
 const videoSource = sourceBetween('async function runVideoGenerate(', 'async function requestAssistantResponse(');
+const composerSource = sourceBetween('function alignVideoFrames(', 'function appendVideoGenerationControls()');
 const referenceCaps = { supportsReferenceConditioning: true, maxReferenceImages: 3 };
 const keyframeCaps = { supportsImageConditioning: true, supportsEndImageConditioning: true };
 const wanCaps = { supportsImageConditioning: true, supportsEndImageConditioning: false };
@@ -34,6 +35,11 @@ async function postUploadedAttachments(caps, attachments) {
   const context = vm.createContext({
     currentVideoCaps: caps,
     currentLoadedModel: { architecture: 'video' },
+    currentArchitecture: 'video',
+    videoComposerMode: 'auto',
+    videoComposerFrames: 0,
+    videoComposerResolution: 'default',
+    activeCall: null,
     pendingAttachments: attachments,
     pendingUploadCount: 0,
     activeImageEditTarget: null,
@@ -46,6 +52,7 @@ async function postUploadedAttachments(caps, attachments) {
     cancelCurrentGeneration: () => {},
     setSendButtonState: () => {},
     ensureCurrentGeneration: () => {},
+    primeSpeechPlayback: () => {},
     alert: message => { throw new Error(message); },
     performance,
     TextDecoder,
@@ -56,7 +63,7 @@ async function postUploadedAttachments(caps, attachments) {
       return { ok: true, body: { getReader: () => ({ read: async () => ({ done: true }) }) } };
     },
   });
-  vm.runInContext(sendSource + '\n' + videoSource, context);
+  vm.runInContext([composerSource, sendSource, videoSource].join('\n'), context);
   let userMessage;
   context.drainChatSubmissions = async () => {
     assert.equal(context.queuedChatMessages.length, 1);
@@ -78,6 +85,7 @@ test('Ref2VA uploaded image carries reference mode, overriding a startup i2v def
     prompt: '保持人物全身入镜，让角色移动双手。',
     referenceImages: ['upload-banner.png'],
     videoMode: 'ref',
+    frames: 17,
   });
 });
 
@@ -138,7 +146,7 @@ test('Older server without capabilities still receives an uploaded first frame',
   assert.equal(payload.imagePath, 'upload.png');
 });
 
-test('Text-only video requests retain the server startup mode default', async () => {
+test('Text-only video requests ask for text-to-video, overriding a startup i2v default', async () => {
   const { payload } = await postUploadedAttachments(referenceCaps, []);
-  assert.deepEqual(payload, { prompt: '保持人物全身入镜，让角色移动双手。' });
+  assert.deepEqual(payload, { prompt: '保持人物全身入镜，让角色移动双手。', videoMode: 't2v' });
 });

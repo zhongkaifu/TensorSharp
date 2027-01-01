@@ -62,6 +62,17 @@ jobs:
           dotnet build eng/tests/NativeChatCompletion -c Release -p:TensorSharpSkipGgmlNative=true -p:TensorSharpSkipMlxNative=true
           dotnet run --project eng/tests/NativeChatCompletion -c Release --no-build -- examples/tensorsharp-native-chat/bin/Release/net11.0/TensorSharp.NativeChat.dll
 
+  page-scripts:
+    name: Page scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test the scripts of the Web UI's and TensorAgent's pages (no browser, no model)
+        run: |
+          node --version
+          git ls-files -z '*.test.mjs' | xargs -0 node --test
+
   moe-probe-contracts:
     name: MoE probe contracts (${{ matrix.os }})
     strategy:

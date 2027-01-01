@@ -470,7 +470,7 @@ API 端点（`/v1/chat/completions`、`/v1/responses`、`/v1/messages`、`/api/c
 
 **结构化输出。** 使用 JSON 模式或 JSON Schema 的请求会抑制内置工具循环，并内联选中技能说明，避免内部工具调用打断受 schema 约束的输出。
 
-**浏览器自动化。** `TensorAgent/skills/playwright` 是一个普通的技能包，而不是运行时功能：它的脚本通过 `npx` 运行固定版本的 `@playwright/cli`，模型完全通过 `skills_run` 驱动真实浏览器——导航、填表、快照、截图、数据提取，以及遇到登录或 CAPTCHA 时交给用户接手。没有屏幕或鼠标工具。它需要一个包含该技能的技能根目录、`--skills-allow-exec` 与 `--skills-allow-network`、宿主机上真实的 Node.js / npm / npx，实际使用中还需要 `--code-exec` 加 `--code-exec-allow-install` 与 `--code-exec-allow-network`；在 macOS 上，模型会在工作区写一个 `.playwright/cli.config.json` 来关闭 Chromium 的内层沙箱，因为已受 Seatbelt 约束的进程无法再启动第二层 Seatbelt 沙箱（外层沙箱保持开启）。完整的模型驱动流程记录于 macOS arm64。Windows 支持原生 JavaScript 技能执行器，并在显式无沙箱执行下完成脚本驱动的本地模拟登录/会话检查；这些检查不构成模型行为或用户实际可见性的验证。Linux 分离会话的存活时间仍未验证。TensorAgent 的 iOS 应用包不包含该技能，因为 iOS 不能启动子进程；它仍保留在 `TensorAgent/skills` 中供桌面宿主使用。→ [运行浏览器与原生运行时技能（英文）](docs/playwright_agent.md)
+**浏览器自动化。** `TensorAgent/skills/playwright` 是一个普通的技能包，而不是运行时功能：它的脚本通过 `npx` 运行固定版本的 `@playwright/cli`，模型完全通过 `skills_run` 驱动真实浏览器——导航、填表、快照、截图、数据提取，以及遇到登录或 CAPTCHA 时交给用户接手，不使用屏幕或鼠标工具（那些工具用来[操作电脑上的程序](docs/computer_use_zh-cn.md)）。它需要一个包含该技能的技能根目录、`--skills-allow-exec` 与 `--skills-allow-network`、宿主机上真实的 Node.js / npm / npx，实际使用中还需要 `--code-exec` 加 `--code-exec-allow-install` 与 `--code-exec-allow-network`；在 macOS 上，脚本会关闭 Chromium 的内层沙箱，因为已受 Seatbelt 约束的进程无法再启动第二层 Seatbelt 沙箱（外层沙箱保持开启）。完整的模型驱动流程记录于 macOS arm64。Windows 支持原生 JavaScript 技能执行器，并在显式无沙箱执行下完成脚本驱动的本地模拟登录/会话检查；这些检查不构成模型行为或用户实际可见性的验证。Linux 分离会话的存活时间仍未验证。TensorAgent 的 iOS 应用包不包含该技能，因为 iOS 不能启动子进程；它仍保留在 `TensorAgent/skills` 中供桌面宿主使用。→ [运行浏览器与原生运行时技能（英文）](docs/playwright_agent.md)
 
 选择技能：
 

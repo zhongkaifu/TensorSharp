@@ -119,9 +119,10 @@ Minimal example:
   with an empty profile. If the workspace itself is too long, use a shorter
   workspace location. The wrapper preserves caller profile/configuration choices.
 - If a flow depends on prior state, use a named `--session`.
-- On macOS under `sandbox-exec`, create the `chromiumSandbox:false` project
-  configuration described in SKILL.md before launching. A failed browser
-  launch can surface only as `Session closed` from the CLI daemon.
+- On macOS under `sandbox-exec`, open the browser through the wrapper. Chromium
+  cannot start its own sandbox there, and all the CLI says is `Target crashed`
+  or `Session closed`. A direct `playwright-cli open` needs
+  `PLAYWRIGHT_MCP_SANDBOX=false`.
 - Use `pwcli open --help` to check supported launch flags; do not guess flags.
 
 ## Account forms, handoff, and reuse

@@ -72,4 +72,11 @@ if [[ "${command_name}" == "snapshot" && "${has_filename_flag}" != "true" && "${
 fi
 cmd+=("$@")
 
+# Chromium confines its own processes. Inside a sandbox that allows no second one, as the host's does on macOS, they abort as they
+# start. There the host's sandbox has to do.
+if [[ "${command_name}" == "open" && -z "${PLAYWRIGHT_MCP_SANDBOX:-}" && -x /usr/bin/sandbox-exec ]] \
+  && ! /usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true 2>/dev/null; then
+  export PLAYWRIGHT_MCP_SANDBOX=false
+fi
+
 exec "${cmd[@]}"
