@@ -35,18 +35,9 @@ WSL, `uname`, or `command -v` for the Windows workflow.
 
 ## Browser setup (before the first open)
 
-On **macOS inside an existing `sandbox-exec` / Seatbelt sandbox** (reported by
-the shell tool), Chromium cannot initialize a second sandbox. Before `open`,
-create `.playwright/cli.config.json` in the workspace using `write_file`:
-
-```json
-{"browser":{"launchOptions":{"chromiumSandbox":false}}}
-```
-
-If the file already exists, read it and patch only that setting. Keep the host's
-outer sandbox enabled. Do not apply this setting on other hosts without a
-documented need. The CLI reads this project config automatically; its default
-is headless (there is no `--headless` flag). Reuse this setup for later calls.
+No setup is needed: `open` starts a headless browser (there is no `--headless`
+flag). Inside a sandbox that allows no second one, as `sandbox-exec` on macOS,
+the wrapper leaves out Chromium's own; the host's stays on.
 
 When `skills_run` is available, invoke the bundled wrapper with
 `skill="playwright"`, `path="scripts/playwright_cli.mjs"`, and separate `args`,
@@ -276,7 +267,7 @@ Open only what you need:
 - For search and summaries, filter results by their titles/snippets, then open relevant posts and read their content before summarizing. Include source links and distinguish posts from comments or your own inference. Attribute claims to their authors; reading a post does not independently verify its claims.
 - Keep attribution explicit for unverified explanations: say an author reports or a commenter suggests something, rather than declaring its cause or an official policy. A comment citing documentation remains a comment until that documentation is checked. Do not infer community consensus from a few selected comments; omit unrelated disputes and identify uncertainty where it affects the answer.
 - Preserve the basis of numerical comparisons (for example, this week versus last week is not one model versus another). Describe limits of the content you inspected; missing comments in a snapshot do not establish that the discussion contains no answer.
-- On `Session closed`, check the setup above and the CLI's documented configuration. Retry only after changing the cause. Do not repeatedly run the same failing command or investigate installed dependency source for an ordinary browsing task.
+- On `Session closed`, check that the wrapper opened the browser, and the CLI's documented configuration. Retry only after changing the cause. Do not repeatedly run the same failing command or investigate installed dependency source for an ordinary browsing task.
 - For login, use the account and missing-information workflow above: ask for missing information, fill supplied values, and verify the resulting account. Keep the session open while waiting for the user.
 - For CAPTCHA or another step requiring direct participation, make the handoff actionable: on a desktop, open that page with `--headed --persistent` if the current browser is headless, ask the user to complete that step and reply, and leave the browser open. Leave CAPTCHA controls (including "I'm not a robot") to the user; do not click or solve them. For other access blocks, report the observed blocker. Do not invent results or repeatedly try alternate clients to evade it.
 - Close your browser when finished, except while waiting for the user to sign in or when they ask to keep it open. Use `detach` for an externally attached browser.

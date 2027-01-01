@@ -191,13 +191,13 @@
   <p><code>--code-exec-packages</code>、<code>--code-exec-install-index</code> 与 <code>--code-exec-install-domains</code> 约束的是宿主安装器。一旦开放模型命令的无限制网络，它们就不再是安全边界，因为生成代码可以直接下载产物。技能脚本与代码工具的网络开关有意彼此独立。</p>
 
   <h2 id="playwright">浏览器自动化：Playwright 技能</h2>
-  <p>浏览器“computer use”是一个技能，而不是运行时功能：没有屏幕或鼠标工具，也没有浏览器桥接。<code>TensorAgent/skills</code> 中的 <code>playwright</code> 技能包通过 <code>skills_run</code> 和一个包装脚本驱动真实浏览器，该脚本用 <code>npx</code> 运行固定版本的 <code>@playwright/cli</code>。它的说明涵盖导航、填写表单、快照、截图与数据提取，在信息缺失时向用户询问，以及遇到登录或 CAPTCHA 时把有界面的持久化浏览器交给用户处理。</p>
+  <p>浏览器自动化是一个技能，而不是运行时功能：它不使用屏幕或鼠标工具（那些工具用来<a href="#computer-use">操作电脑上的程序</a>），也没有浏览器桥接。<code>TensorAgent/skills</code> 中的 <code>playwright</code> 技能包通过 <code>skills_run</code> 和一个包装脚本驱动真实浏览器，该脚本用 <code>npx</code> 运行固定版本的 <code>@playwright/cli</code>。它的说明涵盖导航、填写表单、快照、截图与数据提取，在信息缺失时向用户询问，以及遇到登录或 CAPTCHA 时把有界面的持久化浏览器交给用户处理。</p>
   <pre data-lang="bash"><code>dotnet run --project TensorSharp.Server.Host -c Release -- \
   --model models/model.gguf --backend ggml_metal --host 127.0.0.1 \
   --skills-dir ./TensorAgent/skills \
   --skills-allow-exec --skills-allow-network \
   --code-exec --code-exec-allow-install --code-exec-allow-network</code></pre>
-  <p>除这些授权外，宿主上还需要真实的 Node.js、npm 与 npx。在 macOS 上，技能会让模型用 <code>write_file</code> 创建 <code>.playwright/cli.config.json</code> 来关闭 Chromium 自己的沙箱，因为已被 Seatbelt 约束的进程无法再启动第二层沙箱；外层 Seatbelt 沙箱仍然开启。已记录的模型驱动工作流运行于 macOS arm64。Windows 另有针对本地合成登录页的真实技能运行器探针，检查原生 Node 包装、浏览器/会话生命周期与清理；这种有界集成不构成真实站点认证或模型驱动成功的验证。Linux 浏览器工作流尚未验证。iOS 应用包不包含它，因为 iOS 没有子进程，也没有 Node.js；<code>TensorAgent/skills</code> 仍为桌面宿主保留它。配置、账号交接与实测记录见 <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/playwright_agent.md" target="_blank" rel="noopener">docs/playwright_agent.md</a>。</p>
+  <p>除这些授权外，宿主上还需要真实的 Node.js、npm 与 npx。在 macOS 上，技能的脚本会关闭 Chromium 自己的沙箱，因为已被 Seatbelt 约束的进程无法再启动第二层沙箱；外层 Seatbelt 沙箱仍然开启。已记录的模型驱动工作流运行于 macOS arm64。Windows 另有针对本地合成登录页的真实技能运行器探针，检查原生 Node 包装、浏览器/会话生命周期与清理；这种有界集成不构成真实站点认证或模型驱动成功的验证。Linux 浏览器工作流尚未验证。iOS 应用包不包含它，因为 iOS 没有子进程，也没有 Node.js；<code>TensorAgent/skills</code> 仍为桌面宿主保留它。配置、账号交接与实测记录见 <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/playwright_agent.md" target="_blank" rel="noopener">docs/playwright_agent.md</a>。</p>
 
   <h2 id="start">启动一个智能体会话</h2>
   <p>使用技能并不要求执行代码：</p>

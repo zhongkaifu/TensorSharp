@@ -118,21 +118,16 @@ The host package installer accepts npm registry specs including scoped names and
 versions, and continues to reject URL, Git, local-path, and alias requirements.
 
 macOS does not allow a child already confined by Seatbelt to initialize a second
-Seatbelt sandbox. Applications that do this need their documented compatibility
-setting. The bundled skill now instructs the model to create the following
-**workspace project config** through `write_file` before opening the browser on
-macOS under `sandbox-exec`. The shell tool exposes the actual host platform and
-configured sandbox so the model can make that decision:
-
-`.playwright/cli.config.json`
-
-```json
-{"browser":{"launchOptions":{"chromiumSandbox":false}}}
-```
-
-This config disables Chromium's inner sandbox. TensorSharp's required outer
-Seatbelt sandbox remains enabled. It is ordinary CLI configuration, not an
-automatic host override. An existing config is patched rather than overwritten.
+Seatbelt sandbox. Chromium confines its own processes that way, so they abort as
+they start, and the CLI says no more than `Target crashed` or `Session closed`.
+The bundled wrapper therefore asks the system before an `open` whether another
+sandbox can start. Where none can, it sets the CLI's own
+`PLAYWRIGHT_MCP_SANDBOX=false`, which leaves out Chromium's sandbox; TensorSharp's
+outer one remains enabled. A value that the environment already has is kept.
+Neither the model nor the workspace needs anything for it. (The skill used to have
+the model write `.playwright/cli.config.json` first. A turn that opened the browser
+without reading the skill again skipped that and could not recover.) `playwright-cli`
+called without the wrapper needs the variable set by hand.
 Close the browser session when done, except during a pending login handoff.
 
 The macOS policy supports native event loops, child-process signalling, local

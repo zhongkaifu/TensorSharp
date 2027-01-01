@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { buildCliArgs, createInvocation, resolveNpxCli } from '../../../TensorAgent/skills/playwright/scripts/playwright_cli.mjs';
+import { browserSandbox, buildCliArgs, createInvocation, resolveNpxCli } from '../../../TensorAgent/skills/playwright/scripts/playwright_cli.mjs';
 
 const wrapper = fileURLToPath(new URL('../../../TensorAgent/skills/playwright/scripts/playwright_cli.mjs', import.meta.url));
 const prefix = ['--yes', '--prefer-offline', '--package', '@playwright/cli@0.1.21', 'playwright-cli'];
@@ -121,6 +121,30 @@ test('ordinary open does not gain launch flags and manual handoff flags survive'
   for (const supplied of [['open', 'https://example.test'],
     ['--session', 'account', 'open', 'https://example.test/login', '--headed', '--persistent']]) {
     assert.deepEqual(args(...supplied), supplied);
+  }
+});
+
+test('inside a sandbox that allows no second one, open alone leaves out the one of Chromium', () => {
+  const without = { PLAYWRIGHT_MCP_SANDBOX: 'false' };
+  const decide = (argv, { platform = 'darwin', env = {}, starts = false } = {}) => browserSandbox(argv, { platform, env, startsAnother: () => starts });
+  assert.deepEqual(decide(['open', 'https://example.test']), without);
+  assert.deepEqual(decide(['--session', 'account', 'open', '--headed']), without);
+  assert.deepEqual(decide(['open'], { starts: true }), {});
+  assert.deepEqual(decide(['open'], { platform: 'linux' }), {});
+  assert.deepEqual(decide(['open'], { env: { PLAYWRIGHT_MCP_SANDBOX: 'true' } }), {});
+  for (const running of [['goto', 'https://example.test'], ['snapshot'], ['fill', 'e3', 'open']]) assert.deepEqual(decide(running), {});
+});
+
+test('the wrapper finds out for itself that it runs in such a sandbox', { skip: process.platform !== 'darwin' && 'macOS alone has sandbox-exec' }, () => {
+  writeFileSync(path.join(root, 'npx'), '#!/usr/bin/env node\nconsole.log(process.env.PLAYWRIGHT_MCP_SANDBOX);\n');
+  chmodSync(path.join(root, 'npx'), 0o755);
+  const env = { ...process.env, PATH: root + path.delimiter + process.env.PATH };
+  delete env.PLAYWRIGHT_MCP_SANDBOX;
+  const inside = '(version 1)(deny default)(allow file* process* sysctl-read mach-lookup ipc-posix-shm signal)';
+  for (const [outer, command, expected] of [[[], 'open', 'undefined'], [['-p', inside], 'open', 'false'], [['-p', inside], 'goto', 'undefined']]) {
+    const call = [...(outer.length ? ['/usr/bin/sandbox-exec', ...outer] : []), process.execPath, wrapper, command, 'https://example.test'];
+    const result = spawnSync(call[0], call.slice(1), { cwd: root, env, encoding: 'utf8', timeout: 10_000 });
+    assert.equal(result.stdout.trim(), expected, `${command}: ${result.stderr}`);
   }
 });
 

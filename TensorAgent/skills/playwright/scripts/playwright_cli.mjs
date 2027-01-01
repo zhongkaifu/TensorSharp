@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Native Node entry point: Windows must not send a desktop browser into WSL.
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync, realpathSync } from 'node:fs';
 import path from 'node:path';
@@ -93,9 +93,21 @@ export function createInvocation(argv, options = {}) {
   };
 }
 
+function anotherSandboxStarts() {
+  const probe = spawnSync('/usr/bin/sandbox-exec', ['-p', '(version 1)(allow default)', '/usr/bin/true'], { stdio: 'ignore' });
+  return probe.error !== undefined || probe.status === 0;
+}
+
+// Chromium confines its own processes. Inside a sandbox that allows no second one, as the host's does on macOS, they abort as they
+// start, and the CLI says no more than "Target crashed" or "Session closed". There the host's sandbox has to do.
+export function browserSandbox(argv, { platform = process.platform, env = process.env, startsAnother = anotherSandboxStarts } = {}) {
+  const starts = platform === 'darwin' && parseOptions(argv).command === 'open';
+  return starts && !env.PLAYWRIGHT_MCP_SANDBOX && !startsAnother() ? { PLAYWRIGHT_MCP_SANDBOX: 'false' } : {};
+}
+
 export async function runCli(argv = process.argv.slice(2)) {
   const invocation = createInvocation(argv);
-  const env = { ...process.env };
+  const env = { ...process.env, ...browserSandbox(argv) };
   if (process.platform === 'win32') {
     // npm's cached command shim must also find this native Node installation,
     // including when the host launched a portable node.exe by absolute path.
