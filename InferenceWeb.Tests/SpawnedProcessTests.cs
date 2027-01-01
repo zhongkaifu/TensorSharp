@@ -22,6 +22,33 @@ using Xunit;
 
 namespace InferenceWeb.Tests;
 
+/// <summary>A host that starts two programs which would rather stay, writes their ids, and ends: <c>dotnet InferenceWeb.Tests.dll starts-and-ends</c>.</summary>
+internal static class EndingHostFixture
+{
+    public const string Verb = "starts-and-ends";
+
+    public static int Run()
+    {
+        using var started = new CountdownEvent(2);
+        for (int i = 0; i < 2; i++)
+        {
+            bool ok = SpawnedProcess.TryStart(new SpawnRequest
+            {
+                FileName = "/bin/sh",
+                Arguments = ["-c", "trap '' HUP INT TERM; echo $$; sleep 120"],
+                Environment = new Dictionary<string, string> { ["PATH"] = "/usr/bin:/bin" },
+                OnStdoutLine = id => { Console.WriteLine(id); started.Signal(); },
+            }, out _, out string error);
+            if (!ok)
+            {
+                Console.Error.WriteLine(error);
+                return 1;
+            }
+        }
+        return started.Wait(TimeSpan.FromSeconds(30)) ? 0 : 1;
+    }
+}
+
 /// <summary>
 /// Starting a child process without forking.
 ///
@@ -259,6 +286,37 @@ public class SpawnedProcessTests
             Assert.True(p.WaitForDrain(10_000), "the grandchild kept the pipe open, so it was not killed");
         }
         Assert.True(sw.Elapsed < TimeSpan.FromSeconds(20), $"took {sw.Elapsed}");
+    }
+
+    [Fact]
+    public void AHostThatEndsLeavesNothingRunning()
+    {
+        if (!OnUnix)
+            return;
+
+        // What it starts has a process group of its own, so neither its exit nor a Ctrl+C in its terminal reaches it.
+        var ids = new ConcurrentQueue<string>();
+        string? dotnet = Environment.ProcessPath;
+        if (dotnet == null || Path.GetFileNameWithoutExtension(dotnet) != "dotnet")
+            dotnet = "dotnet";
+        Assert.True(SpawnedProcess.TryStart(
+            Request(dotnet, [typeof(EndingHostFixture).Assembly.Location, EndingHostFixture.Verb], onOut: ids.Enqueue,
+                env: Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>()
+                    .ToDictionary(pair => (string)pair.Key, pair => (string?)pair.Value ?? "")),
+            out SpawnedProcess? host, out string error), error);
+        using (host)
+        {
+            Assert.True(host!.WaitForExit(120_000));
+            Assert.True(host.WaitForDrain(10_000));
+            Assert.Equal(0, host.ExitCode);
+        }
+
+        Assert.Equal(2, ids.Count);
+        foreach (int id in ids.Select(int.Parse))
+        {
+            for (var waited = Stopwatch.StartNew(); PosixSpawn.getpgid(id) >= 0; Thread.Sleep(20))
+                Assert.True(waited.Elapsed < TimeSpan.FromSeconds(10), $"{id} outlived the host that started it");
+        }
     }
 
     [Fact]

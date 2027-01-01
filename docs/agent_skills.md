@@ -967,7 +967,9 @@ gets as well — and every result likewise names what was not confined on this
 host. Network access is denied by default. `HOME` is the
 session's workspace, so `~` in a command is not your home folder. The result of a
 command that names it says so, and adds the path of your home folder, or that no
-command can read it where the sandbox keeps it closed. The explicit
+command can read it where the sandbox keeps it closed. Stopping a reply stops the
+command or the script it waits for. A command in the background goes on until its
+conversation or the host ends. The explicit
 `--code-exec-allow-network` / `TS_CODE_EXEC_ALLOW_NETWORK` opt-in gives every
 model-authored command unrestricted host IP-network access — including LAN/loopback
 services and IP listening sockets — while write and home-read confinement remains

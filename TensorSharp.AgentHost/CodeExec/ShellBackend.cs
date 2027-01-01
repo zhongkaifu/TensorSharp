@@ -228,14 +228,18 @@ namespace TensorSharp.AgentHost.CodeExec
         /// <param name="failure">Why it could not be started; <c>Started</c> is false.</param>
         bool TryStart(ShellLaunch launch, out IShellJob? job, out ConfinedResult failure);
 
-        /// <summary>Run <paramref name="launch"/> and wait for it, up to its own timeout.</summary>
+        /// <summary>
+        /// Run <paramref name="launch"/> and wait for it, up to its own timeout. When the tool call it runs for is stopped,
+        /// it is stopped too and this throws <see cref="OperationCanceledException"/>.
+        /// </summary>
         ConfinedResult Run(ShellLaunch launch)
         {
             ArgumentNullException.ThrowIfNull(launch);
+            ToolCallCancellation.ThrowIfRequested();
             if (!TryStart(launch, out IShellJob? job, out ConfinedResult failure))
                 return failure;
             using (job)
-                return job!.WaitForExit(launch.Timeout);
+                return ToolCallCancellation.WaitForExit(job!, launch.Timeout);
         }
     }
 
