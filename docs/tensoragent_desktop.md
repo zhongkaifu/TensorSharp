@@ -141,8 +141,8 @@ While an answer streams, the chat follows it only while you are at the bottom. S
 up to read an earlier part and it stays there; choose the **↓** button above the
 composer, or scroll back to the bottom, to follow the answer again. With a model that
 speaks (LFM3-Omni or Sophon-Realtime), **Speak replies** plays the reply while it is written.
-With Sophon-Realtime, **＋** beside the voices makes one from 3 to 12 seconds of a recording:
-use only your own voice, or one whose owner agreed.
+With Sophon-Realtime, **＋ My voice** beside it makes a voice for replies and calls from 3 to 12
+seconds of a recording: use only your own voice, or one whose owner agreed.
 
 With **Sophon-Realtime v2 29B** loaded, a telephone button beside the message box starts a **voice call**: you talk with the
 agent as on the phone, interrupt it at any time, and give it work that it does in the chat while you go on talking. The app

@@ -618,11 +618,24 @@
 
   function speaksReplies() { return !!state.speechOutput && state.speakReplies && !activeCall; }
 
-  /** The request's `speech`: true, or the voice picked when the model has several. */
-  function speechField() {
+  /** The voice that is shown as picked: the user's, if the loaded model has it, else its first. Null where there is no choice. */
+  function pickedVoice() {
     var voices = (state.speechOutput && state.speechOutput.voices) || [];
-    return state.speechVoice && voices.length > 1 && voices.indexOf(state.speechVoice) >= 0
-      ? { voice: state.speechVoice } : true;
+    return voices.length < 2 ? null : voices.indexOf(state.speechVoice) >= 0 ? state.speechVoice : voices[0];
+  }
+
+  /** Speaks in this voice from now on, after the next launch too. */
+  function pickVoice(name) {
+    state.speechVoice = name || null;
+    if (!state.settings) return;
+    state.settings = Object.assign({}, state.settings, { speechVoice: name || '' });
+    post('/api/agent/settings', state.settings).catch(function (e) { note('voice-not-kept', (e && e.message) || e); });
+  }
+
+  /** The request's `speech`: true, or the picked voice when the model has several. */
+  function speechField() {
+    var voice = pickedVoice();
+    return voice ? { voice: voice } : true;
   }
 
   function paintSpeech() {
@@ -632,16 +645,16 @@
     toggle.checked = speaksReplies();
     toggle.setAttribute('aria-checked', speaksReplies() ? 'true' : 'false');
     var voices = (state.speechOutput && state.speechOutput.voices) || [];
-    if (voices.indexOf(state.speechVoice) < 0) state.speechVoice = voices.length ? voices[0] : null;
     picker.innerHTML = '';
     voices.forEach(function (name) {
       var option = el('option', null, VOICE_NAMES[name] ? t(VOICE_NAMES[name]) : name);
       option.value = name;
       picker.appendChild(option);
     });
-    picker.value = state.speechVoice || '';
-    picker.style.display = speaksReplies() && voices.length > 1 ? '' : 'none';
-    $('speech-voices').style.display = speaksReplies() && state.speechOutput.cloning ? '' : 'none';
+    picker.value = pickedVoice() || '';
+    // A call speaks in this voice too, so nobody has to turn the switch on to find it.
+    picker.style.display = (speaksReplies() || state.calls && !activeCall) && voices.length > 1 ? '' : 'none';
+    $('speech-voices').style.display = state.speechOutput && state.speechOutput.cloning && !activeCall ? '' : 'none';
   }
 
   /**
@@ -1365,7 +1378,8 @@
       mount: $('callbar'),
       sound: state.sound,
       choices: function () {
-        var body = chatBody(), choices = { voice: state.speechVoice };
+        var body = chatBody(), choices = {}, voice = pickedVoice();
+        if (voice) choices.voice = voice;
         ['skills', 'skills_discovery'].forEach(function (key) { if (key in body) choices[key] = body[key]; });
         return choices;
       },
@@ -1451,6 +1465,7 @@
       },
     });
     paintCall();
+    paintSpeech();
   }
 
   /** Has the agent answer a message that stands in the chat already. */
@@ -4510,14 +4525,12 @@
     if (!state.speakReplies) { stopLiveSpeech(); speechSession('auto'); }
     paintSpeech();
   });
-  $('speech-voice').addEventListener('change', function () {
-    state.speechVoice = $('speech-voice').value || null;
-  });
+  $('speech-voice').addEventListener('change', function () { pickVoice($('speech-voice').value); });
   // The dialog that makes voices from recordings and forgets them (voice.js); a new one is picked at once.
   $('speech-voices').addEventListener('click', function () {
     window.TensorSharpVoice.voices(state.speechOutput.cloning, function (speechOutput, made) {
       if (speechOutput && speechOutput.available === true) state.speechOutput = speechOutput;
-      if (made) state.speechVoice = made;
+      if (made) pickVoice(made);
       paintSpeech();
     }, state.sound);
   });
@@ -6647,6 +6660,7 @@
     return fetch('/api/agent/settings').then(function (r) { return r.json(); }).then(function (s) {
       state.settings = s || null;
       if (s && typeof s.speechLanguage === 'string') state.speech = s.speechLanguage;
+      if (s && typeof s.speechVoice === 'string') { state.speechVoice = s.speechVoice || null; paintSpeech(); }
       if (seed) {
         state.think = thinkDefault();
         state.effort = effortDefault();

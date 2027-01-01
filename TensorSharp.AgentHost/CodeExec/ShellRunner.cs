@@ -3178,6 +3178,16 @@ namespace TensorSharp.AgentHost.CodeExec
             return gaps;
         }
 
+        /// <summary>What ~ is in a command, and where the user's own home folder is, or that no command can read it.</summary>
+        internal static string HomeNote(SkillSandboxCapabilities? enforced)
+        {
+            const string Workspace = "~ is this tool's workspace, not the user's home folder";
+            if (enforced?.ConfinesHomeReads == true)
+                return Workspace + ", and commands cannot read that one. Their files open with another tool, if there is one for it, or when they attach them.\n";
+            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            return Workspace + (home.Length > 0 ? ": that is " + home : string.Empty) + ".\n";
+        }
+
         private CodeExecResult Describe(
             string command,
             ConfinedResult run,
@@ -3304,6 +3314,10 @@ namespace TensorSharp.AgentHost.CodeExec
                 enforcedCapabilities, includeNetwork: !_options.AllowNetwork);
             if (gaps.Count > 0)
                 sb.Append("Not confined on this host: ").Append(string.Join("; ", gaps)).Append(".\n");
+
+            // "Open the letter in my home folder": an empty `ls ~` read as the answer that there is none.
+            if (ShellCommand.NamesHome(command))
+                sb.Append(HomeNote(enforcedCapabilities));
             if (_options.AllowNetwork)
             {
                 sb.Append("Network access is intentionally ENABLED by ")

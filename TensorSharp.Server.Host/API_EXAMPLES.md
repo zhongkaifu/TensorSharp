@@ -2302,8 +2302,8 @@ leaves an `<audio>` player and a **Download audio** link in the bubble when the
 reply is done. TensorAgent's chat does the same, with **Save audio** going
 through the app's save picker.
 
-When `cloning` is not `null`, both pages have a **＋** beside the voice picker while
-**Speak replies** is on. It opens the dialog **Voices from recordings**: record a
+When `cloning` is not `null`, both pages have the button **＋ My voice** beside
+**Speak replies**. It opens the dialog **Voices from recordings**: record a
 voice there (up to 12 seconds) or choose a file, name it, and confirm that it is
 your own voice or that its speaker allowed you to use it. The dialog also deletes
 voices. Recording silences a reply that is being spoken, so that it is not heard in it.

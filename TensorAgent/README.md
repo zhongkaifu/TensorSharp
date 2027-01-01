@@ -267,10 +267,11 @@ tables are not read aloud. If the speech stops, the answer still completes and a
 so. It speaks the language the message is written in. A spoken turn's prompt is the text turn's, so
 switching Speak replies on or off in a conversation keeps reusing its cached prompt. See [API_EXAMPLES.md → Spoken replies](../TensorSharp.Server.Host/API_EXAMPLES.md#spoken-replies-speech).
 
-**Voices from recordings.** With Sophon-Realtime loaded and Speak replies on, **＋** beside the voice picker makes a voice
+**Voices from recordings.** With Sophon-Realtime loaded, **＋ My voice** beside Speak replies makes a voice for replies and calls
 from 3 to 12 seconds of a recording. Record it there or choose a file, name the voice, and confirm that it is your own or
 that its speaker allowed you to use it: use only your own voice, or one whose owner agreed. The recording is not kept. The
-voice is a list of numbers in `voices.json` in the app's data folder, and the same dialog deletes it. See
+voice is a list of numbers in `voices.json` in the app's data folder, and the same dialog deletes it. The one you pick stays
+picked after the next launch. See
 [API_EXAMPLES.md → Voices from recordings](../TensorSharp.Server.Host/API_EXAMPLES.md#voices-from-recordings-v1audiovoices).
 
 **Voice calls.** With a model that hears and speaks loaded, a telephone button beside the message box calls the chat's agent

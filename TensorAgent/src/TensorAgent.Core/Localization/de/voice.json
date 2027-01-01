@@ -1,5 +1,6 @@
 {
   "voice.title": "Stimmen aus Aufnahmen",
+  "voice.mine": "＋ Meine Stimme",
   "voice.name": "Name",
   "voice.consent": "Das ist meine eigene Stimme, oder die sprechende Person hat mir die Nutzung erlaubt.",
   "voice.record": "● Aufnehmen",
@@ -12,7 +13,7 @@
   "voice.deleteForGood": "Endgültig löschen?",
   "voice.deleteNamed": "Stimme „{name}“ löschen",
   "voice.close": "Schließen",
-  "voice.how": "Antworten können mit der Stimme aus einer Aufnahme gesprochen werden: {least} bis {most} Sekunden, in denen eine Person deutlich spricht, in ruhiger Umgebung.",
+  "voice.how": "Antworten und Anrufe können die Stimme aus einer Aufnahme haben: {least} bis {most} Sekunden, in denen eine Person deutlich spricht, in ruhiger Umgebung.",
   "voice.example": "Du könntest das vorlesen: „Nach dem Mittagessen kam die Sonne heraus, also gingen wir am Fluss entlang, kauften zwei Kaffee und sprachen über den nächsten Sommer.“",
   "voice.noMicrophone": "Der Browser erlaubt das Mikrofon nur Seiten auf localhost oder über HTTPS.",
   "voice.noRecording": "Diese App kann hier nicht aufnehmen. Wähle stattdessen eine Aufnahme aus.",

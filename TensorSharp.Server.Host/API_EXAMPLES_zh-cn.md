@@ -2030,8 +2030,8 @@ data: {"done":true,"tokenCount":41,"elapsed":2.9,"tokPerSec":19.3,"aborted":fals
 立即播放，回复完成后在气泡中留下 `<audio>` 播放器和 **Download audio** 链接。TensorAgent 的聊天界面同样如此，
 其 **保存音频** 通过应用的保存对话框完成。
 
-`cloning` 不为 `null` 且 **Speak replies** 打开时，两个页面的声音选择旁边都有一个 **＋**。它打开对话框 **Voices from recordings**
-（TensorAgent 的中文界面为 **从录音制作声音**）：在那里录音（最长 12 秒）或选择文件，起一个名称，并确认这是你自己的声音，或者说话人
+`cloning` 不为 `null` 时，两个页面的 **Speak replies** 旁边都有按钮 **＋ My voice**（TensorAgent 的中文界面为 **＋ 我的声音**）。它打开对话框
+**Voices from recordings**（中文为 **从录音制作声音**）：在那里录音（最长 12 秒）或选择文件，起一个名称，并确认这是你自己的声音，或者说话人
 允许你使用它。也可以在这个对话框里删除音色。录音时，正在朗读的回复会停止，以免被录进去。浏览器只允许 `localhost` 或 HTTPS 上的页面使用
 麦克风；选择文件则没有这个限制。
 

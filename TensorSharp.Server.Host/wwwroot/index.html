@@ -1440,8 +1440,8 @@ button.primary:hover { background: var(--accent-hover); }
           <span class="toggle-track"></span>
           <span>Speak replies</span>
         </label>
-        <select id="speech-voice" class="speech-voice" style="display:none" title="Voice of spoken replies" aria-label="Voice of spoken replies"></select>
-        <button type="button" id="speech-voices" class="speech-voice" style="display:none" onclick="openVoices()" title="Voices from recordings" aria-label="Voices from recordings">&#xFF0B;</button>
+        <select id="speech-voice" class="speech-voice" style="display:none" onchange="pickVoice(this.value)" title="Voice of spoken replies and calls" aria-label="Voice of spoken replies and calls"></select>
+        <button type="button" id="speech-voices" class="speech-voice" style="display:none" onclick="openVoices()" title="Voices from recordings">&#xFF0B; My voice</button>
       </span>
       <button type="button" class="model-value skills-pill" id="skills-pill" style="display:none" onclick="openSkillsModal()" title="Agent Skills the model can use">&#x1F9E9; Skills</button>
       <button type="button" class="model-value skills-pill" id="mcp-pill" style="display:none" onclick="openMcpModal()" title="MCP servers whose tools the model can use">&#x1F50C; MCP</button>
@@ -1786,7 +1786,6 @@ async function fetchServerState() {
     updateSkillsControl();
     loadMcp();
     currentSpeechCaps = (data && data.speechOutput && data.speechOutput.available === true) ? data.speechOutput : null;
-    updateSpeechControl();
     currentCallCaps = (data && data.calls && data.calls.available === true) ? data.calls : null;
     updateCallControl();
     takesSpokenTurns = !!(data && data.spokenTurns);
@@ -4995,6 +4994,7 @@ function updateCallControl() {
   pill.style.display = currentCallCaps && !activeCall ? '' : 'none';
   pill.title = currentCallCaps && currentCallCaps.agent ? 'Talk with the agent as on the phone, while it works for you' : 'Talk with the model as on the phone';
   document.body.classList.toggle('on-call', !!activeCall);
+  updateSpeechControl();
 }
 
 function startCall() {
@@ -5184,7 +5184,7 @@ function updateSpeechControl() {
   }
   label.style.display = '';
   const voices = Array.isArray(currentSpeechCaps.voices) ? currentSpeechCaps.voices : [];
-  const keep = voice.value;
+  const picked = pickedVoice || voice.value;
   voice.innerHTML = '';
   voices.forEach(name => {
     const option = document.createElement('option');
@@ -5192,17 +5192,27 @@ function updateSpeechControl() {
     option.textContent = name.charAt(0).toUpperCase() + name.slice(1);
     voice.appendChild(option);
   });
-  if (keep && voices.includes(keep)) voice.value = keep;
-  voice.style.display = toggle.checked && voices.length > 1 ? '' : 'none';
-  ownVoices.style.display = toggle.checked && currentSpeechCaps.cloning ? '' : 'none';
+  if (voices.includes(picked)) voice.value = picked;
+  // A call speaks in this voice too, so nobody has to turn the switch on to find it.
+  voice.style.display = (toggle.checked || currentCallCaps) && !activeCall && voices.length > 1 ? '' : 'none';
+  ownVoices.style.display = currentSpeechCaps.cloning && !activeCall ? '' : 'none';
+}
+
+/** The voice picked in this browser. It is kept while a model without it is loaded. */
+let pickedVoice = null;
+try { pickedVoice = window.localStorage.getItem('tensorsharp.speech.voice'); } catch (_) { /* Storage can be disabled. */ }
+
+function pickVoice(name) {
+  pickedVoice = name || null;
+  try { window.localStorage.setItem('tensorsharp.speech.voice', name || ''); } catch (_) { /* Storage can be disabled. */ }
 }
 
 /** The dialog that makes voices from recordings and forgets them (voice.js). A new one is picked at once. */
 function openVoices() {
   window.TensorSharpVoice.voices(currentSpeechCaps.cloning, (speechOutput, made) => {
     if (speechOutput && speechOutput.available === true) currentSpeechCaps = speechOutput;
+    if (made) pickVoice(made);
     updateSpeechControl();
-    if (made) document.getElementById('speech-voice').value = made;
   });
 }
 

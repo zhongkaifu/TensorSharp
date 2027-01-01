@@ -130,7 +130,7 @@ async def ask(q, turn):
         while time.monotonic() - t0 < len(a) / RATE + A.timeout:
             x = a[k:k + STEP] if k < len(a) else np.zeros(STEP, np.float32); x = x + rng.normal(0, 1e-4, STEP).astype(np.float32); k += STEP; n += 1
             await ws.send(json.dumps(dict(type='input_audio_buffer.append', **frame(x))))
-            if k > len(a) and ended is not None and time.monotonic() - t0 > ended + 1.5 or reader.done(): break
+            if k > len(a) and ended is not None and ended > said and time.monotonic() - t0 > ended + 1.5 or reader.done(): break    # a reply to its first words alone is not the last
             if A.brief and k > len(a) and times and times[0][0] > said: break
             await asyncio.sleep(max(0, t0 + n * STEP / RATE - time.monotonic()))
         reader.cancel()

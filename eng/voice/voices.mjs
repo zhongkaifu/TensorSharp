@@ -25,8 +25,8 @@ const status = () => page.run(() => document.querySelector('.ts-voice-status').t
 const picker = () => page.run(() => ({ voices: [...document.querySelectorAll('#speech-voice option')].map(o => o.value), picked: document.getElementById('speech-voice').value }));
 try {
   await page.until(() => document.getElementById('speech-toggle').offsetParent !== null || getComputedStyle(document.getElementById('speech-toggle').closest('label')).display !== 'none', 30, 'the switch for spoken replies');
-  if (!await page.run(() => document.getElementById('speech-toggle').checked)) await page.click('#speech-toggle');
-  await page.until(() => getComputedStyle(document.getElementById('speech-voices')).display !== 'none', 5, 'the button of the voices');
+  assert.equal(await page.run(() => document.getElementById('speech-toggle').checked), false);
+  await page.until(() => getComputedStyle(document.getElementById('speech-voices')).display !== 'none', 5, 'the button of the voices, without spoken replies');
   const before = (await picker()).voices;
   await page.click('#speech-voices');
   await page.until(() => document.querySelector('.ts-voice-panel'), 5);

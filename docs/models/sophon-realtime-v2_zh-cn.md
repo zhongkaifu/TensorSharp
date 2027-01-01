@@ -154,7 +154,7 @@ ear 旁边有图片编码器时，模型就能看图。所有聊天 API、Web UI
 模型用 `chelsie` 的音色说话，也可以用由录音制作的音色。录音需要 3 到 12 秒，只有一个人说话，吐字清楚，环境安静。**只能使用你自己的声音，
 或者声音的主人已经同意你使用的声音。**
 
-在 Web UI 与 TensorAgent 中，打开 **Speak replies**，再点击音色列表旁边的 **＋**。在对话框里可以录音，也可以选择文件。通过 HTTP：
+在 Web UI 与 TensorAgent 中，点击 **Speak replies** 旁边的 **＋ My voice**（TensorAgent 的中文界面为 **＋ 我的声音**）。在对话框里可以录音，也可以选择文件。之后朗读回复和通话都使用这个音色。通过 HTTP：
 
 ```bash
 curl http://localhost:5000/v1/audio/voices -F name=Anna -F consent=true -F audio_sample=@anna.wav

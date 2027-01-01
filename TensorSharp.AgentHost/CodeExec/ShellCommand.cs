@@ -14,6 +14,7 @@ using System.Globalization;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace TensorSharp.AgentHost.CodeExec
 {
@@ -43,6 +44,16 @@ namespace TensorSharp.AgentHost.CodeExec
     /// </summary>
     public static class ShellCommand
     {
+        private static readonly Regex Home = new(
+            @"(?<![^\s=:;|&(""'])~(?![^\s/\\;|&)""'])|\$\{?HOME\b|\$env:(?:HOME|USERPROFILE)\b|%(?:HOME|USERPROFILE)%",
+            RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+
+        /// <summary>
+        /// Whether <paramref name="command"/> speaks of the home folder: ~ as a word or at the start of a path, or the
+        /// variable with its name. Not of another user's (~ann), nor where ~ is part of a word (HEAD~2, notes.txt~).
+        /// </summary>
+        public static bool NamesHome(string? command) => !string.IsNullOrEmpty(command) && Home.IsMatch(command);
+
         /// <summary>
         /// Read the <c>command</c> argument, whatever shape it arrived in.
         ///

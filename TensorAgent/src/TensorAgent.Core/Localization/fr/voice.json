@@ -1,5 +1,6 @@
 {
   "voice.title": "Voix tirées d’enregistrements",
+  "voice.mine": "＋ Ma voix",
   "voice.name": "Nom",
   "voice.consent": "C’est ma propre voix, ou la personne qui parle m’a autorisé à l’utiliser.",
   "voice.record": "● Enregistrer",
@@ -12,7 +13,7 @@
   "voice.deleteForGood": "Supprimer définitivement ?",
   "voice.deleteNamed": "Supprimer la voix « {name} »",
   "voice.close": "Fermer",
-  "voice.how": "Les réponses peuvent être lues avec la voix d’un enregistrement : {least} à {most} secondes d’une seule personne qui parle clairement, dans un endroit calme.",
+  "voice.how": "Les réponses et les appels peuvent avoir la voix d’un enregistrement : {least} à {most} secondes d’une seule personne qui parle clairement, dans un endroit calme.",
   "voice.example": "Vous pouvez lire ceci : « Après le déjeuner, le soleil est sorti, alors nous avons marché le long de la rivière, acheté deux cafés et parlé de l’été prochain. »",
   "voice.noMicrophone": "Le navigateur n’autorise le microphone que pour les pages de localhost ou en HTTPS.",
   "voice.noRecording": "Cette app ne peut pas enregistrer ici. Choisissez plutôt un enregistrement.",
