@@ -355,7 +355,7 @@ public sealed class FakeShellBackendTests : IDisposable
     [InlineData("echo $HOMEBREW_PREFIX", false)]
     public void AResult_SaysWhatTheHomeFolderIs_WhenTheCommandNamesIt(string command, bool says)
     {
-        const string Note = "~ is this tool's workspace, not the user's home folder";
+        const string Note = "~ is this tool's workspace";
         string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         foreach (bool readable in new[] { false, true })
         {
@@ -369,9 +369,9 @@ public sealed class FakeShellBackendTests : IDisposable
             if (!says)
                 Assert.DoesNotContain(Note, content, StringComparison.Ordinal);
             else if (readable)
-                Assert.Contains($"{Note}: that is {home}.\n", content, StringComparison.Ordinal);
+                Assert.Contains($"{Note}. The user's home folder is {home}.\n", content, StringComparison.Ordinal);
             else
-                Assert.Contains(Note + ", and commands cannot read that one.", content, StringComparison.Ordinal);
+                Assert.Contains(Note + ", not the user's home folder, and commands cannot read that one.", content, StringComparison.Ordinal);
         }
     }
 

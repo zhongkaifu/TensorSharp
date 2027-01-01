@@ -3181,11 +3181,12 @@ namespace TensorSharp.AgentHost.CodeExec
         /// <summary>What ~ is in a command, and where the user's own home folder is, or that no command can read it.</summary>
         internal static string HomeNote(SkillSandboxCapabilities? enforced)
         {
-            const string Workspace = "~ is this tool's workspace, not the user's home folder";
+            const string Workspace = "~ is this tool's workspace", Other = ", not the user's home folder";
             if (enforced?.ConfinesHomeReads == true)
-                return Workspace + ", and commands cannot read that one. Their files open with another tool, if there is one for it, or when they attach them.\n";
+                return Workspace + Other + ", and commands cannot read that one. Their files open with another tool, if there is one for it, or when they attach them.\n";
+            // (Two sentences: after "not the user's home folder: that is PATH" a model went there next in 13 of 36 tries, after these in 35.)
             string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            return Workspace + (home.Length > 0 ? ": that is " + home : string.Empty) + ".\n";
+            return Workspace + (home.Length > 0 ? ". The user's home folder is " + home : Other) + ".\n";
         }
 
         private CodeExecResult Describe(
