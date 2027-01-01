@@ -131,6 +131,7 @@ namespace
         }
         default:
             if constexpr (kFormats > 0)
+            {
                 switch (w.type)
                 {
                 case GGML_TYPE_Q2_K: quantized_row<GGML_TYPE_Q2_K, kColumns>(w, a, row, sums); break;
@@ -142,6 +143,7 @@ namespace
                 case GGML_TYPE_IQ4_XS: quantized_row<GGML_TYPE_IQ4_XS, kColumns>(w, a, row, sums); break;
                 default: break;
                 }
+            }
             break;
         }
         // The lanes of the four warps, then a warp's lanes.

@@ -41,7 +41,7 @@ the library therefore decides (`keeps_cuda_dependent_launch` in
 
 | Kernels | PDL | Checked |
 |---|---|---|
-| sm_120 (compute capability 12.0) built with CUDA 13.0, 13.2 or 13.4 | on, ggml's default | yes, with ggml v1.3.0 on an RTX PRO 4000 Blackwell: the machine code and `GgmlCudaDependentLaunchTests` for nvcc 13.0.88, 13.2.86 and 13.4.92 (CUDA 13.4.3, which builds the release packages), the runtime's lanes for the last two, the captures for 13.2.86 |
+| sm_120 (compute capability 12.0) built with CUDA 13.0, 13.2 or 13.4 | on, ggml's default | yes, with ggml v1.3.0 on an RTX PRO 4000 Blackwell: the machine code and `GgmlCudaDependentLaunchTests` for nvcc 13.0.88, 13.2.86 and 13.4.92 (CUDA 13.4.3, which builds the release packages), the runtime's lanes for the last two, the captures for 13.2.86. With ggml v1.4.0: the machine code for the same three compilers, no device run |
 | sm_120 built with any other version, or compiled by the driver because the library has no sm_120 machine code | off: the library sets `GGML_CUDA_PDL=0` and says so in a startup line | **no** |
 | sm_121 (compute capability 12.1, GB10), any version | off, likewise | **no** |
 
@@ -67,6 +67,10 @@ a kernel fails it):
    `tests/cuda_launch_policy_test.cpp`.
 
 A pass holds for that compiler and that ggml: repeat the check after an update of either.
+For ggml v1.4.0 (`f60c9ab3`) only step 1 has been repeated. It lists 44 kernels for each of the
+three compilers, all of them `mul_mat_q_few`, among 7,609 (nvcc 13.0.88), 7,607 (13.2.86) and
+7,609 (13.4.92) sm_120 kernels, of which 4,082, 4,082 and 4,084 wait. Steps 2 and 3 are still to
+be done on a Blackwell GPU.
 The `cuda-launch-policy-*` CTests pin the version table and need no GPU;
 `cuda-launch-policy-device-*` check what the real backend starts with.
 
@@ -80,7 +84,7 @@ ggml did have races of this kind then: helpers of its vector flash-attention ker
 the query above the kernel's wait (ggml-org/llama.cpp#33384, fixed on 2026-12-02, in ggml
 v1.3.0). How many kernels such a race reaches depends on the compiler: in ggml `da8e2a54`
 the check of step 1 lists 4 flash-attention kernels built with CUDA 13.2.86, 60 built with
-13.4.92 and 131 built with 13.0.88; in v1.3.0 it lists none with any of them. The fixture
+13.4.92 and 131 built with 13.0.88; in v1.3.0 and v1.4.0 it lists none with any of them. The fixture
 passed in all of these builds, so a clean device run does not rule such a race out: the
 machine code decides. Not tested yet: an RTX 5090 with a current build and PDL on.
 

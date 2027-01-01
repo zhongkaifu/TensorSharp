@@ -417,7 +417,10 @@ namespace
             __syncthreads();   // the stage takes the block after next
         }
 
+        // (The braces are needed: where nvcc reads a template only at its instantiation, as on Windows, a branch that is not taken, has no braces
+        // and ends in one takes the next statement with it.)
         if constexpr (PARTS == 2)
+        {
 #pragma unroll
             for (int n = 0; n < N / 2; ++n)
 #pragma unroll
@@ -426,6 +429,7 @@ namespace
                     y[n][e] = y[2 * n][e] + y[2 * n + 1][e];
                     if constexpr (GATED) z[n][e] = z[2 * n][e] + z[2 * n + 1][e];
                 }
+        }
         const int row = row0 + mine;
 #pragma unroll
         for (int n = 0; n < N / PARTS; ++n)
