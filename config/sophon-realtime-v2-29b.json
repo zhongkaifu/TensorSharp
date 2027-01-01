@@ -39,7 +39,11 @@
   "top-p": 0.95,
   "min-p": 0,
   "repeat-penalty": 1,
-  "max-tokens": 4096,
+  // No "max-tokens": a reply takes memory as it grows, and ends where the model ends it. A limit holds for each step of an
+  // agent, its thinking included: with 4,096 tokens one that was asked for a web page ended in the middle of the file.
+  // What an agent may think before a step is limited instead (3,072 tokens, as those 4,096 did): left to itself the model
+  // thought about that page for 6,100.
+  "environment": { "TS_THINKING_BUDGET": "3072" },
 
   "model": {
     "path": "${root}/DuplexJev-27B-Q8_0.gguf",

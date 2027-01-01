@@ -64,7 +64,7 @@ public sealed partial class WebUiPageTests
         navigator.mediaDevices = { getUserMedia: function () { return Promise.resolve({ getTracks: function () { return [track]; }, getAudioTracks: function () { return [track]; } }); } };
         R['/api/voice/call'] = { url: '/v1/realtime?token=t', sees: true, items: [], session: { type: 'realtime', audio: { input: { transcription: {} } } }, agent: {
           started: 'STARTED', added: 'ADDED', addition: '{request} [{words}]', idle: 'IDLE', stopped: 'STOPPED',
-          working: 'WORKING {now} AFTER {done}', finished: 'FINISHED {answer}', failed: 'FAILED {answer}' } };
+          working: 'WORKING {now} AFTER {done}', finished: 'FINISHED {answer}', cut: 'CUT {answer}', failed: 'FAILED {answer}' } };
         R['/api/chat/add'] = { read: true };
         var chat = { mount: __page.element('div'), captions: [], asked: [], turn: null, changes: [], messages: [],
           choices: function () { return { voice: 'anna' }; }, history: function () { return chat.messages; },

@@ -224,6 +224,13 @@ namespace TensorSharp.Server.Realtime
 
                 Tell the user what came of it now, in one to three spoken sentences in the language of their own last words. If the agent asks for something, ask the user for it.
                 """,
+            cut = $"""
+                The agent has stopped before it was done, because its reply had reached the longest it may be. It has done this: {Done}. What it wrote last, which the user sees in the chat:
+
+                {Answer}
+
+                Tell the user in one or two short sentences that it is not finished and what is done so far, and ask whether the agent is to go on.
+                """,
             failed = $"The agent could not do it: {Answer}. Tell the user so in one short sentence, and ask what they would like to do.",
         };
     }

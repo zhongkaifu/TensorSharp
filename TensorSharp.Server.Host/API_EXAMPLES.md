@@ -2347,7 +2347,7 @@ The answer has all that the page needs:
   "session": { "type": "realtime", "audio": { "input": { "transcription": {} }, "output": { "language": "auto", "voice": "chelsie" } },
                "instructions": "...", "reasoning": { "instructions": "..." }, "tools": [ "... ask_agent, check_agent, stop_agent ..." ] },
   "items": [ { "type": "message", "role": "user", "content": [ { "type": "input_text", "text": "(What was said in this chat so far:)\n..." } ] } ],
-  "agent": { "started": "...", "added": "...", "addition": "...", "working": "...", "idle": "...", "stopped": "...", "finished": "...", "failed": "..." },
+  "agent": { "started": "...", "added": "...", "addition": "...", "working": "...", "idle": "...", "stopped": "...", "finished": "...", "cut": "...", "failed": "..." },
   "sees": true
 }
 ```
@@ -2365,8 +2365,9 @@ The answer has all that the page needs:
   `thinking`: it then says that something is done which the agent only means to do. `TensorSharpVoice.progress()` in
   `/voice.js` makes both from the frames.
 - When that turn is over, give the voice its answer: a `function_call` item for `check_agent` that you make up, its
-  `function_call_output` with `agent.finished` (or `agent.failed`), and a `response.create`. The words in braces, such as
-  `{answer}`, are for you to fill in.
+  `function_call_output` with `agent.finished`, and a `response.create`. Give it `agent.cut` instead if the turn's `done` frame
+  has `"truncated": true`, since the reply then reached its limit before the work was done, and `agent.failed` after an error.
+  The words in braces, such as `{answer}`, are for you to fill in.
 - `agent` is `null` if the model calls no functions in a spoken conversation; the session then has no instructions and no
   functions. `sees` says whether it takes pictures.
 - A model that cannot be called is HTTP 409 with the reason in `error`.

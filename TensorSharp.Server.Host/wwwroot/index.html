@@ -4460,7 +4460,7 @@ async function requestAssistantResponse(asked = chatHistory[chatHistory.length -
     // What it answers. On a call more is said while it works: that comes after its answer.
     asked,
     view: null,
-    // What a call is to know of it (voice.js), and how it ends: { answer }, { error } or { stopped }.
+    // What a call is to know of it (voice.js), and how it ends: { answer }, with `cut` if it reached its limit, { error } or { stopped }.
     request: wordsOf(asked),
     since: Date.now(),
     progress: window.TensorSharpVoice.progress(),
@@ -4475,7 +4475,7 @@ async function requestAssistantResponse(asked = chatHistory[chatHistory.length -
   if (asked !== chatHistory[chatHistory.length - 1]) chatContainer.insertBefore(assistDiv, divOf(asked).nextSibling);
   const bubbleText = assistDiv.querySelector('.bubble-text');
   const statsDiv = assistDiv.querySelector('.stats');
-  let failure = null;
+  let failure = null, cut = false;
 
   // A spoken reply: heard while it is generated (where the browser can play it), and
   // kept as a player and a download once it is done.
@@ -4743,7 +4743,8 @@ async function requestAssistantResponse(asked = chatHistory[chatHistory.length -
               // The reply stopped because it ran out of max-tokens budget, not
               // because the model was done. Say so, otherwise an answer that
               // ends mid-word just looks like the model broke.
-              if (data.truncated) stats += ' \u00B7 truncated (max tokens reached)';
+              cut = data.truncated === true;
+              if (cut) stats += ' \u00B7 truncated (max tokens reached)';
               if (typeof data.audioSeconds === 'number') stats += ` \u00B7 spoken ${data.audioSeconds.toFixed(1)}s`;
               statsDiv.textContent = stats;
               if (data.audioId) {
@@ -4800,7 +4801,7 @@ async function requestAssistantResponse(asked = chatHistory[chatHistory.length -
     if (liveSpeech) liveSpeech.end(); else releaseSpeechPlayback();
     const indicator = assistDiv.querySelector('.typing-indicator');
     if (indicator) indicator.remove();
-    finishGeneration(failure ? { error: failure } : generation.controller.signal.aborted ? { stopped: true } : { answer: fullText });
+    finishGeneration(failure ? { error: failure } : generation.controller.signal.aborted ? { stopped: true } : cut ? { answer: fullText, cut } : { answer: fullText });
   }
 }
 

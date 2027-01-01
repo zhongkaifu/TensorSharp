@@ -10,7 +10,7 @@ const source = readFileSync(new URL('../../TensorSharp.Chat/WebUi/voice.js', imp
 
 const TEXTS = {
   addition: '{request} (in their words: {words})', started: 'STARTED', added: 'ADDED', working: 'WORKING {now} AFTER {done}',
-  idle: 'IDLE', stopped: 'STOPPED', finished: 'FINISHED {answer}', failed: 'FAILED {answer}',
+  idle: 'IDLE', stopped: 'STOPPED', finished: 'FINISHED {answer}', cut: 'CUT {done} THEN {answer}', failed: 'FAILED {answer}',
 };
 
 class Element {
@@ -222,6 +222,22 @@ test('the voice is told what the agent has done and is doing, and not what it th
   const steps = (await told()).split(' AFTER ')[1].split('; ');
   assert.deepEqual([steps.length, steps[0], steps[1], steps.at(-1)], [11, '…', 'read file: 20.txt', 'read file: 29.txt']);
   assert.ok((await told({ tool_progress: 'running', tool: 'skills_run', detail: 'x'.repeat(5000) })).length < 600);
+});
+
+test('a reply of the agent that reached its limit is not told as finished: the voice hears what is done, and that it was cut', async () => {
+  const made = [{ tool_progress: 'running', tool: 'shell', detail: 'mkdir site', seconds: 0 }, { skill_step: 'shell', agent_id: '/root', ok: true }, { tool_progress: 'finished', tool: 'shell' }];
+  for (const [steps, outcome, told] of [
+    [made, { answer: 'Now the page:', cut: true }, 'CUT shell: mkdir site THEN Now the page:'],
+    [[], { answer: '', cut: true }, 'CUT nothing yet THEN (nothing)'],
+    [made, { answer: '' }, 'FINISHED (nothing)'],
+  ]) {
+    const ui = phone(), turn = ui.begins({ role: 'user', content: 'Make a page and open it' });
+    await ui.starts();
+    steps.forEach(turn.progress.take);
+    await turn.end(outcome);
+    await ui.clock.pass(1);
+    assert.equal(ui.outputs.at(-1), told);
+  }
 });
 
 test('what an earlier call has asked for is told to the voice as such, and it can stop it', async () => {
