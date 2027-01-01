@@ -265,9 +265,10 @@ public sealed class GgmlCudaRowInvariantOpsTests
     }
 
     /// <summary>Experts of a row count ggml-cuda's one-token mat-vec does not tile (LFM3's depthformer head: 2,017 codes a
-    /// codebook table, one table a row, 64-value rows) keep the values the step computes with the switch off. Merged into one
-    /// token, the mat-vec's last block of each expert wrote rows past it into the next route's result (its row bound is the
-    /// token's stride), and the head's codebooks came back wrong (max |error| 2.5 against 0.06).</summary>
+    /// codebook table, one table a row, 64-value rows) keep the values the step computes with the switch off. Before ggml 1.4.0
+    /// the mat-vec's last block of each expert wrote rows past it into the next route's result (its row bound was the token's
+    /// stride), and the head's codebooks came back wrong (max |error| 2.5 against 0.06) where a step's tokens are merged into
+    /// one.</summary>
     [GgmlTheory(BackendType.GgmlCuda)]
     [InlineData("Q8_0", 8, 32, 34, 64)]
     [InlineData("Q4_0", 2, 32, 18, 64)]
