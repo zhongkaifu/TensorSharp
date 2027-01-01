@@ -7,12 +7,13 @@ name: CUDA native build
 # new ggml could stop the CUDA packages on the day of a release (1.4.0 did). This
 # runs once a day, and on pull requests that change what goes into those builds.
 #
-# It takes the release's toolkit, compilers and build scripts, and the oldest and
-# the newest GPU generation of the release's list: the two that the sources tell
-# apart. Everything is compiled, linked and, on Linux, loaded; then the release's
-# check of the Blackwell machine code runs, and on Linux one that Windows gets the
-# same code. No GPU is involved and no kernel runs: whether the kernels compute the
-# right thing is for the GPU lanes (DEVELOPMENT.md, "Test lanes").
+# It takes the release's toolkit, compilers and build scripts, and of the x64
+# packages' GPU generations the oldest and the newest: the two that the sources
+# tell apart. GB10 has its own. Everything is compiled, linked and, on Linux,
+# loaded; then the release's check of the Blackwell machine code runs, and on Linux
+# one that Windows gets the same code. No GPU is involved and no kernel runs:
+# whether the kernels compute the right thing is for the GPU lanes (DEVELOPMENT.md,
+# "Test lanes").
 
 on:
   schedule:
@@ -56,9 +57,20 @@ jobs:
           - rid: linux-x64
             os: ubuntu-latest
             timeout: 75
+            native: "75-real;120-real"
+            kernels: "75,120"
           - rid: win-x64
             os: windows-latest
             timeout: 110
+            native: "75-real;120-real"
+            kernels: "75,120"
+          - rid: linux-arm64-GB10
+            os: ubuntu-24.04-arm
+            timeout: 45
+            native: "121a-real"  # these four as eng/Dockerfile.gb10 and eng/package-gb10.sh
+            kernels: "121"
+            kernel_ptx: compute_121
+            cudnn: "OFF"
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.timeout }}
     env:
@@ -68,8 +80,10 @@ jobs:
       TENSORSHARP_GGML_NATIVE_ENABLE_CUDA: "ON"
       TENSORSHARP_GGML_NATIVE_ENABLE_VULKAN: "OFF"
       TENSORSHARP_GGML_NATIVE_PORTABLE_CPU: "ON"
-      TENSORSHARP_GGML_NATIVE_CUDA_ARCHITECTURES: "75-real;120-real"
-      CudaFatbinArchitectures: "75,120"
+      TENSORSHARP_GGML_NATIVE_CUDA_ARCHITECTURES: ${{ matrix.native }}
+      CudaFatbinArchitectures: ${{ matrix.kernels }}
+      TENSORSHARP_CUDA_ARCH: ${{ matrix.kernel_ptx }}  # empty: the project's default
+      TENSORSHARP_CUDNN: ${{ matrix.cudnn }}  # empty: on
     steps:
       - uses: actions/checkout@v4
 
@@ -158,7 +172,9 @@ jobs:
           PY
 
       - name: Check the dependency waits of the CUDA kernels
-        # The release's own check, on the same kernels: see that step there.
+        # The release's own check, on the same kernels: see that step there. On GB10
+        # the library does not use these waits (ggml_ops_cuda_launch_policy.h).
+        if: ${{ matrix.rid != 'linux-arm64-GB10' }}
         shell: bash
         env:
           LIBRARY: ${{ steps.native.outputs.library }}
@@ -167,7 +183,7 @@ jobs:
       - name: Check that Windows gets the same CUDA code (Linux)
         # There nvcc reads templates in another way, and can lose a statement without a
         # word. No GPU lane runs on Windows, so this stands in for one: see the script.
-        if: ${{ runner.os == 'Linux' && !cancelled() && steps.toolkit.outcome == 'success' }}
+        if: ${{ matrix.rid == 'linux-x64' && !cancelled() && steps.toolkit.outcome == 'success' }}
         shell: bash
         run: python eng/validation/cuda-windows-templates.py TensorSharp.GGML.Native/build
 
