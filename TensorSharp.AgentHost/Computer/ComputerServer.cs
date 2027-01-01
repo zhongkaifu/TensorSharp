@@ -155,9 +155,10 @@ namespace TensorSharp.AgentHost.Computer
             [
                 Tool("list_apps", "The programs that have a window open. installed: true lists the ones that can be opened instead.", true,
                     [("installed", "boolean", null)]),
-                Tool("open_app", "Open a program, or bring it to the front if it is running, and read its window.", false,
-                    [("name", "string", null), ("file", "string", "A document to open in it: its path. The name is enough for one in the user's home folder, "
-                        + "on their desktop or in their documents or downloads.")], "name"),
+                Tool("open_app", "Open a program, or bring it to the front if it is running, and read its window. The user's own files open with it too: "
+                    + "a shell here has another home folder, without them.", false,
+                    [("name", "string", null), ("file", "string", "A document to open in it: its path. The name is enough, with or without its ending, for one in "
+                        + "the user's home folder, on their desktop or in their documents or downloads.")], "name"),
                 Tool("snapshot", "Read what a program's window shows as text: one line per element, with a ref for the other tools. Use it to see a window; "
                     + "take_screenshot is for what is not text.", true, [app, ("ref", "string", "Only this element, in more detail.")]),
                 Tool("click", "Click an element of a window. Like every action, it answers with a new snapshot." + Ask, false,
@@ -425,14 +426,35 @@ namespace TensorSharp.AgentHost.Computer
                 return null;
             string given = file.Trim();
             bool whole = Path.IsPathRooted(given);
-            string[] found = (whole ? [given] : given.StartsWith("~/", StringComparison.Ordinal) ? [Path.Combine(DocumentFolders[0], given[2..])]
+            string[] places = (whole ? [given] : given.StartsWith("~/", StringComparison.Ordinal) ? [Path.Combine(DocumentFolders[0], given[2..])]
                 : DocumentFolders.Where(folder => folder.Length > 0).Select(folder => Path.Combine(folder, given)))
-                .Select(Path.GetFullPath).Distinct().Where(path => File.Exists(path) || Directory.Exists(path)).ToArray();
+                .Select(Path.GetFullPath).Distinct().ToArray();
+            string[] found = places.Where(path => File.Exists(path) || Directory.Exists(path)).ToArray();
+            if (found.Length == 0)
+                found = places.SelectMany(NamedAlike).Distinct().ToArray();
             if (found.Length == 0)
                 throw new ComputerException($"There is no file '{file}'" + (whole ? "." : " in the user's home folder, on their desktop or in their documents or downloads. Give its full path."));
             if (found.Length > 1)
                 throw new ComputerException($"There are several: {string.Join(", ", found)}. Give the full path of the one that is meant.");
             return found[0];
+        }
+
+        /// <summary>What is in the folder of <paramref name="path"/> and has its name as people say one: notes.txt is "notes", and Shopping-List.md "shopping list".</summary>
+        private static IReadOnlyList<string> NamedAlike(string path)
+        {
+            string key = Key(Path.GetFileName(path));
+            if (key.Length == 0 || Path.GetDirectoryName(path) is not { Length: > 0 } folder)
+                return [];
+            try
+            {
+                return Directory.EnumerateFileSystemEntries(folder).Where(entry => Path.GetFileName(entry) is var name && name[0] != '.'
+                    && (Key(name) == key || Key(Path.GetFileNameWithoutExtension(name)) == key)).Order(StringComparer.Ordinal).ToArray();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // There is no such folder, or the system does not let this program look into it.
+                return [];
+            }
         }
 
         private static string NoSuchProgram(string name, IReadOnlyList<InstalledApp> installed)

@@ -63,7 +63,7 @@ thing: its `browser_click` is `click` here.
 | Tool | Does |
 |---|---|
 | `list_apps` | Names the programs that have a window open or, with `installed`, those that can be opened |
-| `open_app` | Opens a program or brings it to the front. `file`: a document to open in it, by its path, or by its name alone if it is in your home folder, on the desktop or in your documents or downloads |
+| `open_app` | Opens a program or brings it to the front. `file`: a document to open in it, by its path, or by its name alone if it is in your home folder, on the desktop or in your documents or downloads. "notes" finds `notes.txt` there |
 | `snapshot` | Reads a window as text. `ref`: one element of it, in more detail |
 | `click` | Clicks an element (`ref`) or a point of the last screenshot (`x`, `y`, both from 0 to 1000). `button`, `doubleClick` |
 | `type` | Types into a field (`ref`), or where the keyboard focus is. `submit`: presses Enter afterwards |
