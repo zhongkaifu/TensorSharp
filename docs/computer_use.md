@@ -16,7 +16,8 @@ it is part of TensorSharp: nothing is downloaded and no other program is started
 ## Turning it on
 
 - **Server and CLI.** Start with `--mcp computer`. In a CLI chat, `/mcp on computer` does the same. In the Web UI use the
-  **MCP** button, in a browser on the server's own machine.
+  **MCP** button, in a browser on the server's own machine opened with [the link the server prints at
+  start](mcp.md#who-may-change-servers).
 - **TensorAgent on a Mac.** Open **☰ → MCP servers** and switch on **Computer**. Only this switch makes macOS ask for the
   permission.
 
@@ -151,8 +152,8 @@ is an instruction, and a model can fail to follow it.
 
 - The model acts with your rights and outside the sandbox. In a mail program it can send a mail, in a file manager it can
   delete a file or start a script with a double click.
-- Everyone who can use the server's chat can use the desktop of the server's machine. Only a browser on that machine can
-  turn servers on, but a server that is on serves every chat, and every API request that names it in `mcp_servers`. Do not
+- Everyone who can use the server's chat can use the desktop of the server's machine. Only your
+  browser on that machine can turn servers on, but a server that is on serves every chat, and every API request that names it in `mcp_servers`. Do not
   turn it on where others can reach the server.
 - What a window shows was often written by someone else: a web page, a mail, a document. Such a text can try to give the
   model orders ([Security](mcp.md#security)). Stay near while it works, or give it a user account or a virtual

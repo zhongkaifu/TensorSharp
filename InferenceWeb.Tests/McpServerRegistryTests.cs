@@ -407,28 +407,147 @@ public sealed class McpServerRegistryTests : IDisposable
 
     // ---------------------------------------------------------------- the Web UI's endpoints
 
-    [Fact]
-    public async Task TheWebUiAddsEditsDeletesAndRestoresServers()
-    {
-        await using McpToolHost host = McpToolHost.CreateEmpty();
-        McpServerRegistry registry = Registry(host, McpUserServers.Load(StorePath));
-        ServerHostingOptions options = ServerOptionsBuilder.Build(new[] { "--no-skills" }, _root);
-        options.AttachMcp(registry);
+    private const string Code = "0123456789abcdef";
 
+    /// <summary>A server with the MCP endpoints alone, at an address of its own.</summary>
+    private async Task<(WebApplication App, string Address)> ServeAsync(McpToolHost host)
+    {
+        ServerHostingOptions options = ServerOptionsBuilder.Build(new[] { "--no-skills" }, _root);
+        options.AttachMcp(Registry(host, McpUserServers.Load(StorePath)));
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Production" });
         builder.Logging.ClearProviders();
         builder.WebHost.UseUrls("http://127.0.0.1:0");
         builder.Services.AddSingleton(options);
-        await using WebApplication app = builder.Build();
-        app.MapMcpEndpoints();
+        WebApplication app = builder.Build();
+        app.MapMcpEndpoints(Code);
         await app.StartAsync();
-        string address = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
+        return (app, app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single());
+    }
+
+    /// <summary>
+    /// The agent's browser can run a script in the host's own page, and its shell may reach the host's address: both send
+    /// whatever header and origin they like from this machine. What they do not have is the code of the terminal.
+    /// </summary>
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("1")]   // what was enough before there was a code
+    [InlineData("0123456789abcdeF")]
+    [InlineData("0123456789abcdef0")]
+    public async Task AChangeWithoutTheCodeOfTheTerminalIsRefused(string? sent)
+    {
+        await using McpToolHost host = McpToolHost.CreateEmpty();
+        (WebApplication app, string address) = await ServeAsync(host);
+        await using WebApplication _ = app;
         using var client = new HttpClient { BaseAddress = new Uri(address) };
+        await host.AddAsync(McpConfig.Parse("{ \"mcpServers\": { \"there\": " + FixtureJson() + " } }", "there.json").Servers.Single());
+
+        async Task<HttpResponseMessage> Send(HttpMethod method, string path, string? body, string? code, string? origin)
+        {
+            using var request = new HttpRequestMessage(method, path);
+            if (code != null)
+                request.Headers.TryAddWithoutValidation(McpEndpoints.MutationHeader, code);
+            if (origin != null)
+                request.Headers.Add("Origin", origin);
+            if (body != null)
+                request.Content = new StringContent(body);
+            return await client.SendAsync(request);
+        }
+
+        (HttpMethod Method, string Path, string? Body)[] guarded =
+        [
+            (HttpMethod.Post, "/api/mcp/fetch", "{\"enabled\": true}"),
+            (HttpMethod.Post, "/api/mcp/there", "{\"enabled\": false}"),
+            (HttpMethod.Get, "/api/mcp/servers/fetch", null),
+            (HttpMethod.Put, "/api/mcp/servers/probe", "{\"server\": " + FixtureJson() + "}"),
+            (HttpMethod.Delete, "/api/mcp/servers/fetch", null),
+            (HttpMethod.Post, "/api/mcp/servers/fetch/restore", null),
+            (HttpMethod.Post, "/api/mcp/servers", "{\"mcpServers\": {\"probe\": " + FixtureJson() + "}}"),
+        ];
+        foreach (var (method, path, body) in guarded)
+            foreach (string? origin in new[] { null, address.TrimEnd('/') })
+            {
+                using HttpResponseMessage refused = await Send(method, path, body, sent, origin);
+                Assert.True(refused.StatusCode == HttpStatusCode.Forbidden, $"{method} {path} answered {refused.StatusCode}");
+                string answer = await refused.Content.ReadAsStringAsync();
+                Assert.Contains("printed in its terminal", answer);
+                Assert.DoesNotContain(Code, answer);
+            }
+
+        // The list stays readable, says what is missing, and gives neither the code nor the file's place away.
+        using HttpResponseMessage read = await Send(HttpMethod.Get, "/api/mcp", null, sent, null);
+        string listed = await read.Content.ReadAsStringAsync();
+        Assert.DoesNotContain(Code, listed);
+        JsonElement list = JsonDocument.Parse(listed).RootElement;
+        Assert.False(list.GetProperty("canManage").GetBoolean());
+        Assert.True(list.GetProperty("needsCode").GetBoolean());
+        Assert.Equal(JsonValueKind.Null, list.GetProperty("storePath").ValueKind);
+        Assert.Contains(list.GetProperty("servers").EnumerateArray(), row => row.GetProperty("id").GetString() == "fetch");
+
+        // Nothing changed.
+        Assert.True(host.Has("there"));
+        Assert.False(host.Has("probe"));
+        Assert.False(File.Exists(StorePath));
+
+        // And the code is no pass for another site's page.
+        using HttpResponseMessage elsewhere = await Send(HttpMethod.Put, guarded[3].Path, guarded[3].Body, Code, "https://example.com");
+        Assert.Equal(HttpStatusCode.Forbidden, elsewhere.StatusCode);
+    }
+
+    [Theory]
+    [InlineData("http://0.0.0.0:5000", "http://127.0.0.1:5000/#mcp=" + Code)]
+    [InlineData("http://[::]:5000", "http://127.0.0.1:5000/#mcp=" + Code)]
+    [InlineData("http://*:8080", "http://127.0.0.1:8080/#mcp=" + Code)]
+    [InlineData("http://localhost:5001", "http://localhost:5001/#mcp=" + Code)]
+    [InlineData("http://192.168.1.4:5000;https://127.0.0.1:5443", "https://127.0.0.1:5443/#mcp=" + Code)]
+    [InlineData("http://192.168.1.4:5000", null)]   // No browser can come from this machine's loopback address there.
+    public void TheTerminalShowsTheLinkToChangeServersWith(string addresses, string? link)
+    {
+        string? page = McpEndpoints.DescribeAccess(addresses.Split(';'), Code, webUi: true);
+        string? api = McpEndpoints.DescribeAccess(addresses.Split(';'), Code, webUi: false);
+        if (link == null)
+        {
+            Assert.Null(page);
+            Assert.Null(api);
+            return;
+        }
+        Assert.EndsWith("\n  " + link, page);
+        Assert.EndsWith("\n  X-TensorSharp-Mcp: " + Code, api);
+    }
+
+    [Fact]
+    public void EveryStartHasACodeOfItsOwn()
+    {
+        string code = McpEndpoints.NewChangeCode();
+        Assert.Matches("^[0-9a-f]{48}$", code);
+        Assert.NotEqual(code, McpEndpoints.NewChangeCode());
+    }
+
+    /// <summary>The page takes the code from the link's fragment, out of the address bar, and sends it with every MCP request.</summary>
+    [Fact]
+    public void ThePageSendsTheCodeOfTheLinkAndSaysWhereToFindIt()
+    {
+        string html = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "wwwroot", "index.html"));
+        Assert.DoesNotContain("'X-TensorSharp-Mcp': '1'", html);
+        Assert.Equal(2, html.Split("'X-TensorSharp-Mcp': mcpCode").Length - 1);   // the list, and everything else
+        Assert.Contains("const link = /^#mcp=([0-9a-f]+)$/.exec(window.location.hash);", html);
+        Assert.Contains("window.history.replaceState(null, '', window.location.pathname + window.location.search);", html);
+        Assert.Contains("window.addEventListener('hashchange', takeMcpCode);", html);
+        Assert.Contains("'To turn servers on or off or change them, open the link that the server printed in its terminal when it last started.'", html);
+    }
+
+    [Fact]
+    public async Task TheWebUiAddsEditsDeletesAndRestoresServers()
+    {
+        await using McpToolHost host = McpToolHost.CreateEmpty();
+        (WebApplication app, string address) = await ServeAsync(host);
+        await using WebApplication _ = app;
+        using var client = new HttpClient { BaseAddress = new Uri(address) };
+        client.DefaultRequestHeaders.Add(McpEndpoints.MutationHeader, Code);
 
         HttpRequestMessage Change(HttpMethod method, string path, object? body = null)
         {
             var request = new HttpRequestMessage(method, path);
-            request.Headers.Add(McpEndpoints.MutationHeader, "1");
             request.Headers.Add("Origin", address.TrimEnd('/'));
             if (body != null)
                 request.Content = body is string text ? new StringContent(text) : JsonContent.Create(body);
@@ -437,12 +556,9 @@ public sealed class McpServerRegistryTests : IDisposable
 
         JsonElement list = await client.GetFromJsonAsync<JsonElement>("/api/mcp");
         Assert.True(list.GetProperty("canManage").GetBoolean());
+        Assert.False(list.GetProperty("needsCode").GetBoolean());
         Assert.Equal(StorePath, list.GetProperty("storePath").GetString());
         Assert.Contains(list.GetProperty("servers").EnumerateArray(), r => r.GetProperty("id").GetString() == "fetch");
-
-        // A change without the page's header and origin is refused.
-        using (var bare = await client.PutAsJsonAsync("/api/mcp/servers/mine", new { server = JsonDocument.Parse(FixtureJson()).RootElement }))
-            Assert.Equal(HttpStatusCode.Forbidden, bare.StatusCode);
 
         // Add: saved and started.
         using (var put = await client.SendAsync(Change(HttpMethod.Put, "/api/mcp/servers/mine",
@@ -456,9 +572,7 @@ public sealed class McpServerRegistryTests : IDisposable
         }
         Assert.True(host.Has("mine"));
 
-        // Its settings, for the editor: only with the page's header, as they can hold a token.
-        using (var bareRead = await client.GetAsync("/api/mcp/servers/mine"))
-            Assert.Equal(HttpStatusCode.Forbidden, bareRead.StatusCode);
+        // Its settings, for the editor.
         using var read = await client.SendAsync(Change(HttpMethod.Get, "/api/mcp/servers/mine"));
         JsonElement settings = await read.Content.ReadFromJsonAsync<JsonElement>();
         Assert.Equal("Mine", settings.GetProperty("name").GetString());

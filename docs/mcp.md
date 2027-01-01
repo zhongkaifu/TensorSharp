@@ -99,10 +99,10 @@ By task: **web analysis** `chrome-devtools`, `fetch`, `playwright`, `exa`, `mark
 
 - **Web UI.** The **MCP** button beside **Skills** lists the catalog, your own servers and the servers of `--mcp-config`
   with their state, tool count, any error, and what a server that is on still needs (macOS's permission for `computer`),
-  with a filter box. In a browser on the same machine as the server it also turns servers on and off while the server runs
-  (`POST /api/mcp/{id}` with `{"enabled": true}`; refused from other machines and other origins, like Studio's controls);
-  what it turns on is saved and starts again with the server. Each chat can leave out servers that are on, and sends the
-  ones it wants as `mcp_servers`.
+  with a filter box. It also turns servers on and off while the server runs (`POST /api/mcp/{id}` with
+  `{"enabled": true}`), in a browser on the same machine as the server that was opened with [the link the server
+  prints](#who-may-change-servers); what it turns on is saved and starts again with the server. Each chat can
+  leave out servers that are on, and sends the ones it wants as `mcp_servers`.
 - **An API request** on `/v1/chat/completions`, `/v1/responses`, `/v1/messages` or `/api/chat/ollama` opts in with
   `"mcp_servers": ["fetch", "time"]` and is offered the tools of only the servers it lists, and of no other server that is
   on; a listed name the host does not have adds nothing. Without the field (or with `[]`) it gets no MCP tools, as it
@@ -136,12 +136,12 @@ Where:
 
 - **Web UI.** The MCP dialog's **+ Add server**, **Import JSON**, and each row's **Edit**, **Reset** and **Delete**, with a
   form (a local program or a remote URL, its arguments, environment, headers and tool filters) or the server object as
-  JSON. Only a browser on the server's machine sees these. The endpoints, which take the same `X-TensorSharp-Mcp: 1`
-  header and same-origin rule as the switch:
+  JSON. They appear only in a browser on the server's machine that was opened with the link the server prints. The
+  endpoints, all but the first of which need the code of [that link](#who-may-change-servers):
 
   | Request | Does |
   |---|---|
-  | `GET /api/mcp` | The list (each row's `source`: `catalog`, `custom` or `config`; `customized`; `editable`), the removed catalog servers, the file's path |
+  | `GET /api/mcp` | The list (each row's `source`: `catalog`, `custom` or `config`; `customized`; `editable`), the removed catalog servers, whether the request may change them (`canManage`) or lacks only the code (`needsCode`), and, where it may, the file's path |
   | `GET /api/mcp/servers/{id}` | A server's settings, for an editor |
   | `PUT /api/mcp/servers/{id}` | `{"server": {...}, "name": "...", "description": "..."}`: add or edit; answers with the row, any ignored keys (`warnings`) and why it did not start (`error`) |
   | `DELETE /api/mcp/servers/{id}` | Delete yours, or take a catalog server off the list |
@@ -263,6 +263,40 @@ filters to leave out tools with side effects you do not want (deleting files, se
 whose tool descriptions or results are written by someone else (a web page a browser server reads, an issue body a tracker
 server returns) is a prompt-injection channel, just like a web page fetched by a skill.
 
+### Who may change servers
+
+Adding a server means running any program with your rights, so the server host takes a change only from you. At each start
+it prints a link in its terminal:
+
+```text
+To change MCP servers in the Web UI, open this link in your own browser (it holds until the server stops; do not share it):
+  http://127.0.0.1:5000/#mcp=<code>
+```
+
+Open it in the browser you use, on the same machine. The page remembers the code and can change servers until the server
+stops; after a restart, open the new link. Everything else, chatting and seeing the list included, needs no code. A page
+that lacks it says so in the MCP dialog.
+
+The code is there for the agent's sake. The browser that an MCP server such as `playwright` drives, and a shell command
+with network access, run on the same machine as yours. Without a code, a web page that misleads the model could have it
+open the host's page and add a server there. They do not have the code: the host keeps it in memory, writes it to no file,
+log or environment variable, and no endpoint returns it. Nor does the link's part after `#` go out with a request.
+
+A program of your own sends the code as the header `X-TensorSharp-Mcp: <code>`, from the same machine; a browser also has to
+be on the host's own page. With `--no-webui` the host prints that header instead of a link.
+
+What this does not cover:
+
+- A command that runs **outside** the sandbox (`--code-exec-unconfined` where there is no sandbox, as on Windows, or a
+  local MCP server) has your rights already. It can edit `~/.tensorsharp/mcp-servers.json` or read your browser's storage.
+- If you send the host's output to a file, the code is in that file. Keep it in your home folder, which the sandbox hides
+  from the agent's commands, or anywhere else they cannot read.
+- A browser MCP server that is attached to the browser you work in, rather than to one of its own, has what that browser has.
+
+TensorAgent needs none of this: all of its page and its endpoints are closed to anything but the app's own window.
+
+### Frames
+
 The page of the server host and that of TensorAgent, which turn servers on, cannot be shown in a frame of another page.
 There, a click meant for the other page could reach them.
 
@@ -293,7 +327,7 @@ released dependency broke.
 its own, without a model ([what it covers](computer_use.md#how-it-was-checked)).
 
 [eng/agent-harness/mcp-catalog/run.sh](../eng/agent-harness/mcp-catalog/run.sh) checks the catalog as users get it: it
-starts every catalog server whose launcher is installed with `--mcp`, turns `time` on through `POST /api/mcp/time`, and
+starts every catalog server whose launcher is installed with `--mcp`, turns `time` on through `POST /api/mcp/time` (with the code from the server's output), and
 sends a real model the 18 tasks of [cases.json](../eng/agent-harness/mcp-catalog/cases.json): a file read and write, a
 commit and the working tree's status, a fetched page, a click on a local page, a fact stored and recalled in another
 chat, two time questions, and one lookup on each knowledge and documentation server. Each task names its server
