@@ -15,7 +15,8 @@ that is not taken then ends at the wrong place if it has no braces and its state
 If the lost statement declares something, the Windows build fails. If not, the compiler says nothing and the kernel computes
 something else. With --no_parse_templates the front end reads templates that way on Linux too, so this compiles every source to PTX
 both ways and compares the two. Before that it does so with the lines above, to see that this nvcc still loses the statement: a
-check that cannot fail says nothing.
+check that cannot fail says nothing. Only the optimizer's first level is used: above it the same kernel does not always become the
+same code (some of ggml-cuda's for flash attention come out in two or three forms, by turns).
 
 BUILD_DIR is a build of TensorSharp.GGML.Native with a compile_commands.json: configured with CMAKE_EXPORT_COMPILE_COMMANDS=ON in
 the environment or on CMake's command line. Nothing has to be built in it. The code is made for the build's own GPU generations
@@ -34,6 +35,7 @@ import sys
 import tempfile
 
 AS_WINDOWS = ["-Xcudafe", "--no_parse_templates"]
+STEADY = ["-Xcicc", "-O1"]
 SAMPLE = """
 template <int PARTS> __device__ __forceinline__ void sample(int* to)
 {
@@ -44,8 +46,11 @@ template <int PARTS> __device__ __forceinline__ void sample(int* to)
 __global__ void kernel(int* to) { sample<1>(to); }
 """
 COMMENT = re.compile(r"//.*")
-# A label names its function by the place in the file, and the two readings can instantiate the kernels in another order.
-LABEL = re.compile(r"\$L__BB\d+_")
+# A label and a function's own memory are named by the function's place in the file, and the two readings can instantiate the kernels
+# in another order.
+PLACE = re.compile(r"(\$L__BB|__local_depot)\d+")
+# The name of something that only its file can see holds the compiler's process id (and, before it, the length with that id).
+INTERNAL = re.compile(r"\d*(_INTERNAL_[0-9a-f]{8}_\d+_\w+?_[0-9a-f]{8}_)\d+")
 ARCHITECTURE = re.compile(r"(?:^|[=,])arch=compute_(\w+)")
 FUNCTION = re.compile(r"^\s*(?:\.\w+\s+)*\.(?:entry|func)\s+(?:\(.*?\)\s*)?([\w$]+)", re.M)
 
@@ -68,17 +73,17 @@ def compiler_call(entry):
 
 def ptx(call, directory, arch, windows, output):
     """The code of one source: (the text of each kernel and function by its name, errors)."""
-    run = subprocess.run([*call, "-ptx", f"-arch=sm_{arch}", *(AS_WINDOWS if windows else []), "-o", output],
+    run = subprocess.run([*call, "-ptx", f"-arch=sm_{arch}", *STEADY, *(AS_WINDOWS if windows else []), "-o", output],
                          cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     if run.returncode != 0:
         errors = [line for line in run.stdout.splitlines() if "error" in line.lower()] or run.stdout.splitlines()
         return None, list(dict.fromkeys(errors))
     with open(output, encoding="utf-8") as file:
-        text = LABEL.sub("$L__BB_", COMMENT.sub("", file.read()))
+        text = INTERNAL.sub(r"\1", PLACE.sub(r"\1", COMMENT.sub("", file.read())))
     os.remove(output)
     starts = list(FUNCTION.finditer(text))
     edges = [start.start() for start in starts] + [len(text)]
-    code = {"(before the first function)": text[:edges[0]]}
+    code = {"(before the first function)": sorted(text[:edges[0]].splitlines())}   # (constants: their order says nothing)
     code.update((start.group(1), text[start.start():end]) for start, end in zip(starts, edges[1:]))
     return code, []
 
