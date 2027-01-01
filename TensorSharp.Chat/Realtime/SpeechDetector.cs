@@ -34,7 +34,7 @@ namespace TensorSharp.Server.Realtime
         /// <summary>The rate of the audio it takes, and a frame's samples.</summary>
         public const int SampleRate = 16000, FrameSamples = SampleRate / 50;
 
-        private const double FrameSeconds = 0.02, Beginning = 0.1, Quietest = 0.012, OverNoise = 3.5, LoudestNoise = 0.05;
+        private const double FrameSeconds = 0.02, Quietest = 0.012, OverNoise = 3.5, LoudestNoise = 0.05;
 
         private double _noise = 0.003;
         private int _speech, _silence;     // frames
@@ -42,10 +42,13 @@ namespace TensorSharp.Server.Realtime
         /// <summary>How loud speech must be: 0.5 is the rule as it was tuned, 0 takes a quarter of that level, 1 four times it.</summary>
         public double Threshold { get; set; } = 0.5;
 
+        /// <summary>How long a sound must last to be known for speech: a click is none.</summary>
+        public double Beginning { get; set; } = 0.1;
+
         /// <summary>A turn is open: speech has begun and <see cref="EndTurn"/> has not been called.</summary>
         public bool InTurn { get; private set; }
 
-        /// <summary>Speech in the turn so far, its pauses left out.</summary>
+        /// <summary>Speech in the turn so far, its pauses left out; before it, the sound that may become one.</summary>
         public double SpeechSeconds => _speech * FrameSeconds;
 
         /// <summary>The silence the turn is in now (0 while the user speaks).</summary>

@@ -406,6 +406,7 @@ namespace TensorSharp.Server.Realtime
             reply.SpeechSeconds = reply.Speech.Count / (double)_model.SpeechRate;
             Send(reply, reply.ToWire.Add(samples));
             if (reply.FirstAudioAt == null) FirstSpoken(reply);
+            Plays(samples.Length / (double)_model.SpeechRate);
             if (_toTranscribe.Count > 0 && reply.SpeechSeconds - _time.GetElapsedTime(reply.FirstAudioAt.Value).TotalSeconds >= WellAhead) TranscribeWaiting();
         }
 

@@ -991,6 +991,54 @@ public sealed class RealtimeSessionTests
         Assert.Single(talk.Told.OfType<RealtimeItemTruncated>());
     }
 
+    /// <summary>What cancels the loudspeaker's echo has yet to learn the room when a conversation's first reply is told, and lets some of it through: the reply
+    /// does not break itself off, and no turn is made of that. Later it does not happen.</summary>
+    [Fact]
+    public async Task AConversationsFirstWordsDoNotInterruptThemselves()
+    {
+        await using var talk = new RealtimeTalk();
+        await talk.Speak(1.0);
+        await talk.Pause(0.6);
+        ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
+        reply.Say(Counting).Speak(4);
+        await talk.Next<RealtimeAudioDelta>();
+        await talk.Pause(0.6);
+        await talk.Speak(0.5);
+        await talk.Pause(1.2);
+        Assert.False(reply.Stop.IsCancellationRequested);
+        Assert.Single(talk.Told.OfType<RealtimeSpeechStarted>());
+        // They have been heard for two seconds: from now on a sound is somebody else's.
+        await talk.Speak(0.12);
+        Assert.Equal(2, talk.Told.OfType<RealtimeSpeechStarted>().Count());
+        Assert.True((await talk.Next<RealtimeResponseDone>()).Response.UserSpoke);
+    }
+
+    [Fact]
+    public async Task WhoGoesOnOverAConversationsFirstWordsIsHeardFromTheirFirst()
+    {
+        await using var talk = new RealtimeTalk();
+        await talk.Exchange(Counting, spoken: 4);
+        await talk.Pause(1.9);
+        await talk.Speak(1.0);
+        await talk.Pause(0.6);
+        string[] heard = (await talk.Model.NextReply()).Heard;
+        // What they heard of the reply ends where they began to speak, and their turn has the 0.3 s before that, as any other.
+        Assert.Equal(new[] { "assistant: One, two, three, four [cut]", "user <1.4s>" }, heard[1..]);
+    }
+
+    /// <summary>A short answer to a conversation's first words, which were short, too.</summary>
+    [Fact]
+    public async Task AShortWordAfterAConversationsFirstWordsIsATurn()
+    {
+        await using var talk = new RealtimeTalk();
+        await talk.Exchange("Yes?", spoken: 0.7);
+        await talk.Pause(1.0);
+        await talk.Speak(0.3);
+        await talk.Pause(0.6);
+        string[] heard = (await talk.Model.NextReply()).Heard;
+        Assert.Equal(new[] { "assistant: Yes?", "user <0.7s>" }, heard[1..]);
+    }
+
     /// <summary>The user goes on in their turn, and the client then throws that audio away: the reply to the turn's first part was the
     /// model's last word after all.</summary>
     [Fact]
@@ -1003,7 +1051,7 @@ public sealed class RealtimeSessionTests
         (await talk.Model.NextReply()).Say(Counting).Speak(4);
         await talk.Next<RealtimeAudioDelta>();
         await talk.Pause(1.3);
-        await talk.Speak(0.5);
+        await talk.Speak(0.7);
         Assert.True((await talk.Next<RealtimeResponseDone>()).Response.UserSpoke);
         talk.Session.ClearAudio();
         talk.Wait(5);
