@@ -1628,7 +1628,7 @@ public sealed class MainPage : ContentPage
     /// E2E hook (Debug builds only): a script outside the app has its page at its hands, as it has a browser's (<c>eng/voice/browser.mjs</c>, which holds calls).
     ///
     /// <para>
-    /// Launched with <c>TENSORAGENT_PAGE_DRIVER=FOLDER</c>. Once the model is loaded, each <c>1.js</c>, <c>2.js</c> ... that appears there is evaluated in the
+    /// Launched with <c>TENSORAGENT_PAGE_DRIVER=FOLDER</c>. Once the model is loaded, if one is chosen, each <c>1.js</c>, <c>2.js</c> ... that appears there is evaluated in the
     /// page as an expression, and what it comes to, awaited, is written beside it as <c>1.json</c>: <c>{ "value": ... }</c> or <c>{ "error": "..." }</c>.
     /// Files are to be moved into place whole. It goes on until the app ends.
     /// </para>
@@ -1644,7 +1644,8 @@ public sealed class MainPage : ContentPage
             + "'),function(c){return c.charCodeAt(0);})))"));
 
         Core.Hosting.AgentAppHost app = _host.App;
-        for (int i = 0; i < 1200 && (app.ModelLoad != Core.Hosting.AgentAppHost.ModelLoadState.Loaded || !app.PrefixCacheIsWarm); i++)
+        bool chosen = Environment.GetEnvironmentVariable("TENSORAGENT_USE_MODEL") is { Length: > 0 } || app.Settings.Load().SelectedModelId is { Length: > 0 };
+        for (int i = 0; i < 1200 && chosen && (app.ModelLoad != Core.Hosting.AgentAppHost.ModelLoadState.Loaded || !app.PrefixCacheIsWarm); i++)
             await Task.Delay(500);
         Console.WriteLine($"TensorAgent: pagedriver model={app.ModelLoad} warm={app.PrefixCacheIsWarm} folder={folder}");
         for (int next = 1; ; next++)
