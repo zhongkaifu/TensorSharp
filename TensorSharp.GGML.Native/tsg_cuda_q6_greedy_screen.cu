@@ -7,8 +7,8 @@
 #include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/quantize.cuh"
-#include "ggml-cuda/vecdotq.cuh"
 #include "tsg_cuda_device.cuh"
+#include "tsg_cuda_vec_dot.cuh"
 
 #include <climits>
 #include <cmath>
@@ -33,7 +33,8 @@ namespace
     constexpr std::size_t delta_offset = scales_offset + scales_bytes;
     constexpr std::size_t bounds_offset = delta_offset + delta_bytes;
     constexpr std::size_t packed_bytes = bounds_offset + std::size_t(vocab) * sizeof(float);
-    constexpr int lanes_per_q6 = QI6_K / VDR_Q6_K_Q8_1_MMVQ;
+    using Q6 = tsg_cuda_vec_dot::dot<GGML_TYPE_Q6_K>;
+    constexpr int lanes_per_q6 = QI6_K / Q6::vdr;
     static_assert(sizeof(block_q6_K) == 210 && packed_bytes == 227461120);
     static_assert(lanes_per_q6 * blocks_per_row == 4 * WARP_SIZE);
 
@@ -191,14 +192,14 @@ namespace
         const bool sparse = !Seed && scratch->count <= candidate_limit;
         const int rows = Seed ? 1 : sparse ? scratch->count : vocab;
         const int block = threadIdx.x / lanes_per_q6;
-        const int kqs = (threadIdx.x % lanes_per_q6) * VDR_Q6_K_Q8_1_MMVQ;
+        const int kqs = (threadIdx.x % lanes_per_q6) * Q6::vdr;
         for (int i = blockIdx.x; i < rows; i += gridDim.x)
         {
             const int row = Seed ? scratch->seed.id : sparse ? scratch->candidates[i] : i;
             const block_q6_K* weight = weights + std::size_t(row) * blocks_per_row;
             const block_q8_1* x = scratch->quant + block * (QK_K / QK8_1);
             // One original Q6 MMVQ partial per thread, then its ordered cross-warp and butterfly sums.
-            float sum = __fadd_rn(0.0f, vec_dot_q6_K_q8_1(weight, x, block, kqs));
+            float sum = __fadd_rn(0.0f, Q6::f(weight, x, block, kqs));
             if (warp > 0) partial[warp - 1][lane] = sum;
             __syncthreads();
             if (warp == 0)

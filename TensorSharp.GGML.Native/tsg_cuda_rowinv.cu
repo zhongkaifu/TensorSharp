@@ -2,11 +2,11 @@
 // Licensed under the BSD-3-Clause license in the repository root.
 //
 // Row-invariant products of quantized matrices (tsg_rowinv.h): every column of a product of several is computed with
-// the arithmetic of ggml-cuda's one-column mat-vec (mul_mat_vec_q<type, 1> in ggml-cuda/mmvq.cu, ggml v1.3.0) on the
-// devices whose one-column layout is MMVQ_PARAMETERS_GENERIC (NVIDIA from Ampere on, except DGX Spark and Jetson Orin):
-// four warps a row block; a thread sums its blocks kbx = tid / (qi / vdr), then every vdr * 128 / qi blocks, with ggml's
-// dot of the type; warps 1 to 3 hand their partial sums over shared memory and warp 0 adds them in that order, then
-// reduces its lanes with the XOR shuffle. A block computes one row for all its columns, so the matrix is read once for the
+// the arithmetic of ggml-cuda's one-column mat-vec (ggml_cuda_mmvq_kernel<type, 1> in ggml-cuda/mmvq.cu, ggml v1.4.0) on the
+// devices that give it 128 threads a row (mmvq-config-*.cuh: NVIDIA from Ampere on; not DGX Spark, which takes 256 for long
+// rows, nor Jetson Orin, never tried): four warps; a thread sums its blocks kbx = tid / (qi / vdr), then every vdr * 128 / qi
+// blocks, with ggml's dot of the type; warps 1 to 3 hand their partial sums over shared memory and warp 0 adds them in that
+// order, then reduces its lanes with the XOR shuffle. A block computes one row for all its columns, so the matrix is read once for the
 // columns where one-column products would read it once a column. GgmlCudaRowInvariantOpsTests holds every column to the
 // one-column product's bits.
 
@@ -29,7 +29,7 @@ namespace tsg_rowinv_mmvq
     namespace
     {
         constexpr int warp = 32;
-        constexpr int nwarps = 4;   // calc_nwarps(type, 1, MMVQ_PARAMETERS_GENERIC)
+        constexpr int nwarps = 4;   // the 128 threads of one column in those tables
 
         using tsg_cuda_vec_dot::dot;
 
@@ -127,7 +127,7 @@ namespace tsg_rowinv_mmvq
         if (backend == nullptr || !has_dot(type)) return false;
         const auto* context = static_cast<const ggml_backend_cuda_context*>(backend->context);
         const int cc = ggml_cuda_info().devices[context->device].cc;
-        // get_device_table_id(cc) == MMVQ_PARAMETERS_GENERIC on NVIDIA: Ampere and newer kernels, not GB10 or Orin.
+        // Ampere and newer kernels, not GB10 or Orin (ggml_cuda_mmvq_get_config picks its table alike).
         const int arch = ggml_cuda_highest_compiled_arch(cc);
         return GGML_CUDA_CC_IS_NVIDIA(cc) && arch >= GGML_CUDA_CC_AMPERE && arch != GGML_CUDA_CC_GB10 && arch != GGML_CUDA_CC_ORIN;
     }

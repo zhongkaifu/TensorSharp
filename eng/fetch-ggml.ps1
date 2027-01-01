@@ -12,7 +12,7 @@
 #
 # Environment overrides:
 #   TENSORSHARP_GGML_GIT_URL   git URL                (default: ggml-org/ggml)
-#   TENSORSHARP_GGML_GIT_REF   branch/tag/commit to pin, e.g. v1.3.0 to reproduce
+#   TENSORSHARP_GGML_GIT_REF   branch/tag/commit to pin, e.g. v1.4.0 to reproduce
 #                              a build (default: latest-release, the highest
 #                              stable vX.Y.Z tag at the URL)
 #   TENSORSHARP_GGML_NO_UPDATE if set to 1/ON/true and a checkout or complete

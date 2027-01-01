@@ -7,8 +7,8 @@
 #include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/quantize.cuh"
 #include "ggml-cuda/unary.cuh"
-#include "ggml-cuda/vecdotq.cuh"
 #include "tsg_cuda_device.cuh"
+#include "tsg_cuda_vec_dot.cuh"
 
 #include <cstdint>
 
@@ -16,24 +16,26 @@ namespace tsg_q4_expert_down
 {
     namespace
     {
+        using Q4 = tsg_cuda_vec_dot::dot<GGML_TYPE_Q4_K>;
+        using Iq4 = tsg_cuda_vec_dot::dot<GGML_TYPE_IQ4_XS>;
         constexpr int warp = 32;
         constexpr int q4_blocks = inner / QK_K;
         constexpr int q8_blocks = inner / QK8_1;
-        constexpr int lanes_per_q4_block = QI4_K / VDR_Q4_K_Q8_1_MMVQ;
+        constexpr int lanes_per_q4_block = QI4_K / Q4::vdr;
         static_assert(q4_blocks * lanes_per_q4_block == warp);
         static_assert(q8_values == QK8_1 && q8_bytes == sizeof(block_q8_1));
 
         constexpr int gate_up_rows_per_block = 4;
         constexpr int gate_up_blocks = hidden / QK_K;
-        constexpr int lanes_per_iq4_block = QI4_XS / VDR_IQ4_XS_Q8_1_MMVQ;
+        constexpr int lanes_per_iq4_block = QI4_XS / Iq4::vdr;
         constexpr int iq4_blocks_per_warp = warp / lanes_per_iq4_block;
         static_assert(gate_up_blocks == 2 * iq4_blocks_per_warp);
 
         __device__ __forceinline__ float2 c1_iq4_dot(const block_iq4_xs* up, const block_iq4_xs* gate,
                                                    const block_q8_1* input, int weight_block, int chunk)
         {
-            return make_float2(__fadd_rn(0.0f, vec_dot_iq4_xs_q8_1(up, input, weight_block, chunk)),
-                               __fadd_rn(0.0f, vec_dot_iq4_xs_q8_1(gate, input, weight_block, chunk)));
+            return make_float2(__fadd_rn(0.0f, Iq4::f(up, input, weight_block, chunk)),
+                               __fadd_rn(0.0f, Iq4::f(gate, input, weight_block, chunk)));
         }
 
         __device__ __forceinline__ float c1_iq4_sum(float first, float second)
@@ -52,7 +54,7 @@ namespace tsg_q4_expert_down
             const int row_in_tile = threadIdx.y;
             const int row = blockIdx.x * gate_up_rows_per_block + row_in_tile;
             const int block = lane / lanes_per_iq4_block;
-            const int chunk = (lane % lanes_per_iq4_block) * VDR_IQ4_XS_Q8_1_MMVQ;
+            const int chunk = (lane % lanes_per_iq4_block) * Iq4::vdr;
             const int weight_block = (ids[route] * inner + row) * gate_up_blocks + block;
             const auto* activation = input + block * (QK_K / QK8_1);
             const float2 first = c1_iq4_dot(up, gate, activation, weight_block, chunk);
@@ -78,7 +80,7 @@ namespace tsg_q4_expert_down
             const int first_column = blockIdx.x * output_columns_per_block;
             const int expert = ids[token * ids_pitch + route];
             const int block = lane / lanes_per_q4_block;
-            const int packed_index = (lane % lanes_per_q4_block) * VDR_Q4_K_Q8_1_MMVQ;
+            const int packed_index = (lane % lanes_per_q4_block) * Q4::vdr;
             const block_q8_1* activation = input + (token * routes + route) * q8_blocks + block * (QK_K / QK8_1);
 
 #pragma unroll
@@ -86,7 +88,7 @@ namespace tsg_q4_expert_down
             {
                 const int weight_block = ((expert * hidden + first_column + column) * q4_blocks) + block;
                 float sum = 0.0f;
-                sum += vec_dot_q4_K_q8_1(experts, activation, weight_block, packed_index);
+                sum += Q4::f(experts, activation, weight_block, packed_index);
                 sum = warp_reduce_sum<warp>(sum);
                 if (lane == 0) products[column][route] = sum;
             }
@@ -118,7 +120,7 @@ namespace tsg_q4_expert_down
         if (backend == nullptr) return false;
         const auto* context = static_cast<const ggml_backend_cuda_context*>(backend->context);
         const int cc = ggml_cuda_info().devices[context->device].cc;
-        return cc == GGML_CUDA_CC_BLACKWELL && input->ne[2] <= get_mmvq_mmid_max_batch(experts->type, cc)
+        return cc == GGML_CUDA_CC_BLACKWELL && input->ne[2] <= ggml_cuda_mmvq_get_mmid_max_batch(experts->type, cc)
             && !ggml_cuda_should_use_mmq_few(experts, input, ids, tsg_cuda_product_without_precision_request(), cc);
     }
 

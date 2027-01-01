@@ -2,7 +2,7 @@
 // Licensed under the BSD-3-Clause license in the repository root.
 //
 // See tsg_grouped_products.h: a launch whose blocks are the rows of several matrices, four warps a row of quantized weights, as ggml-cuda's
-// one-column mat-vec lays them out on an Ampere or newer GPU (mul_mat_vec_q in ggml-cuda/mmvq.cu); rows of float weights, a warp a part of
+// one-column mat-vec lays them out on an Ampere or newer GPU (ggml_cuda_mmvq_kernel in ggml-cuda/mmvq.cu); rows of float weights, a warp a part of
 // tsg_cuda_rows_order.cuh, share a block.
 #include "tsg_grouped_products.h"
 

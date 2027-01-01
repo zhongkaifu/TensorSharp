@@ -92,7 +92,7 @@ public sealed class GgmlCudaRowInvariantOpsTests
         return x;
     }
 
-    private static float[] Product(int type, byte[] w, int k, float[] x, int n)
+    private static float[] Product(int type, byte[] w, int k, float[] x, int n, int rows = M)
     {
         IntPtr wp = Marshal.AllocHGlobal(w.Length), xp = Marshal.AllocHGlobal(x.Length * sizeof(float));
         try
@@ -101,9 +101,9 @@ public sealed class GgmlCudaRowInvariantOpsTests
             Marshal.Copy(x, 0, xp, x.Length);
             var b = new GraphProgramBuilder(record: true);
             b.MarkRowSteps();   // a decode step's or verify window's program (GraphProgram.RowSteps)
-            int wl = b.Leaf(GraphLeafRole.Weight, type, stackalloc long[] { k, M }, wp, w.Length);
+            int wl = b.Leaf(GraphLeafRole.Weight, type, stackalloc long[] { k, rows }, wp, w.Length);
             int xl = b.Leaf(GraphLeafRole.Weight, GraphFormat.F32, stackalloc long[] { k, n }, xp, (long)x.Length * sizeof(float));
-            b.Output(b.Op(GraphOp.MulMat, wl, xl), (long)M * n);
+            b.Output(b.Op(GraphOp.MulMat, wl, xl), (long)rows * n);
             using IGraphPlan plan = GgmlGraphExecutor.For(GgmlBackendType.Cuda).Compile(b.ToProgram(replayable: false, reorder: false));
             Assert.True(plan.Run(ReadOnlySpan<int>.Empty, ReadOnlySpan<IntPtr>.Empty, ReadOnlySpan<long>.Empty), plan.LastError);
             return (float[])plan.Outputs[0].Clone();
@@ -119,8 +119,8 @@ public sealed class GgmlCudaRowInvariantOpsTests
     }
 
     /// <summary>Column j of a product of 2 to 16 columns is the product of column j alone, bit for bit, for rows of 256 to
-    /// 4,096 values. (A BF16 row of 65 to 512 values is a warp a row in ggml-cuda's one-column product, which a window's
-    /// broadcast product does not take: such a window computes each row as its own product.)</summary>
+    /// 4,096 values. (ggml-cuda has kernels of their own for one column of BF16 weights, which a window's broadcast product
+    /// does not take: such a window computes each row as its own product.)</summary>
     [GgmlTheory(BackendType.GgmlCuda)]
     [MemberData(nameof(Types))]
     public void ProductColumnsAreTheirOneColumnProducts(string name, int type, int blockValues, int blockBytes, int[] scaleOffsets)
@@ -154,6 +154,34 @@ public sealed class GgmlCudaRowInvariantOpsTests
             if (apart.Count > 0) failures.Add(line);
         }
         Assert.True(failures.Count == 0, string.Join("\n", failures));
+    }
+
+    /// <summary>The same for rows of 2 to 8 values and up to 16 outputs (a hyper-connection's mix of its streams), which
+    /// ggml-cuda computes with a kernel of their own where no other matrix or channel is beside them (since ggml 1.4).</summary>
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData("F32", 0, 4)]
+    [InlineData("F16", 1, 2)]
+    [InlineData("BF16", 30, 2)]
+    public void ColumnsOfVeryShortRowsAreTheirOneColumnProducts(string name, int type, int valueBytes)
+    {
+        using var lane = new NetworkGraphTests.LaneContext(NetworkGraphTests.PinnedGgmlLane);
+        using IDisposable invariant = RowInvariantGgmlCuda.On();
+        var apart = new List<string>();
+        foreach (int k in new[] { 2, 3, 4, 8 })
+            foreach (int rows in new[] { 1, 4, 16 })
+            {
+                var rng = new Random(6400 + type * 7 + k * 31 + rows);
+                byte[] w = Weights(type, 1, valueBytes, [], rng, (long)k * rows);
+                float[] x = Activations(rng, k * Widths[^1]);
+                foreach (int n in Widths)
+                {
+                    float[] wide = Product(type, w, k, x.AsSpan(0, k * n).ToArray(), n, rows);
+                    for (int j = 0; j < n; j++)
+                        if (!wide.AsSpan(j * rows, rows).SequenceEqual(Product(type, w, k, x.AsSpan(j * k, k).ToArray(), 1, rows)))
+                            apart.Add($"{name} K={k} outputs={rows}: column {j} of {n}");
+                }
+            }
+        Assert.True(apart.Count == 0, string.Join("\n", apart));
     }
 
     private const int Experts = 16, Used = 4;
