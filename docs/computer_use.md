@@ -174,6 +174,10 @@ Ubuntu 24.04 with the window managers of Openbox, GNOME (mutter) and Xfce.
 [agent_e2e.py](../eng/agent-harness/computer/agent_e2e.py) beside it gives a model of your choice a few tasks on such a
 desktop, and judges them by what the programs did and by the reply.
 
-On macOS the parts that need no permission were run on macOS 27.3. Among them were reading and operating windows of AppKit
-and SwiftUI that the test program had made itself. Using other programs there, and most of the limits above, have been
-checked in review and by unit tests only.
+On macOS, [mac_e2e.py](../eng/agent-harness/computer/mac_e2e.py) checks the same path on the desktop you are logged in to,
+with a window of its own and Apple's Calculator, TextEdit and System Settings: forms, passwords, long texts in several
+scripts, shortcuts, menus, a table, a document that is found by its name, cancelling. Start it when you do not need the Mac
+for a minute: it takes the pointer and the keyboard, and stops when you touch them. A program that you have open is left
+alone, and its check skipped. On macOS 27.3 nine of the eleven checks have passed. The other two have not run there yet:
+screenshots with clicks at their points, because the terminal was not allowed to take pictures, and the document in
+TextEdit, which was in use.
