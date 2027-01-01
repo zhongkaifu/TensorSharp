@@ -213,7 +213,7 @@ namespace TensorSharp.Server.Realtime
             working = $"""
                 The agent is still at work and says: "I am not finished. So far I have done this: {Done}. Now I am {Now}."
 
-                Pass that on to the user in one very short sentence, and add nothing to it. You will be told when it has finished.
+                Pass that on to the user in one very short sentence, in other words than the last time. Add nothing to it, neither a guess at what it does nor that it will soon be done: nobody knows how long it takes. You will be told when it has finished.
                 """,
             idle = "The agent is not working on anything.",
             stopped = "The agent has stopped. What it had written is in the chat.",
