@@ -216,10 +216,26 @@ namespace TensorSharp.AgentHost.Mcp
             if (_parent != null)
                 throw new InvalidOperationException("Add a server to the host, not to a view of it.");
             McpServerConfig config = client.Config;
-            var (_, tools, error) = await ConnectAndListAsync(client, cancellationToken).ConfigureAwait(false);
+            lock (_publishGate)
+            {
+                ObjectDisposedException.ThrowIf(_closed, this);
+                _adding.Add(client);
+            }
+            IReadOnlyList<McpToolInfo> tools;
+            string? error;
+            try
+            {
+                (_, tools, error) = await ConnectAndListAsync(client, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                lock (_publishGate)
+                    _adding.Remove(client);
+            }
             McpClient? replaced;
             lock (_publishGate)
             {
+                ObjectDisposedException.ThrowIf(_closed, this);   // (this host's end has closed the client, or is closing it)
                 _clients.TryGetValue(config.Name, out replaced);
                 _clients = new Dictionary<string, McpClient>(_clients, StringComparer.Ordinal) { [config.Name] = client };
                 var failures = new Dictionary<string, string>(_failures, StringComparer.Ordinal);
@@ -305,6 +321,10 @@ namespace TensorSharp.AgentHost.Mcp
 
         private readonly object _publishGate = new();
         private Dictionary<string, IReadOnlyList<McpToolInfo>> _listed = new(StringComparer.Ordinal);
+
+        // Under _publishGate: the servers that still start, which nobody is offered yet but which end with this host, and whether it has ended.
+        private readonly HashSet<McpClient> _adding = new();
+        private bool _closed;
 
         private void Publish(Dictionary<string, IReadOnlyList<McpToolInfo>> listed)
         {
@@ -585,19 +605,23 @@ namespace TensorSharp.AgentHost.Mcp
                 ? value.GetString()
                 : null;
 
-        /// <summary>Close every server. A view (<see cref="Only"/>) closes nothing: its servers are its parent's.</summary>
+        /// <summary>
+        /// Close every server, those that are still starting too; none can be added afterwards. A view (<see cref="Only"/>) closes
+        /// nothing: its servers are its parent's.
+        /// </summary>
         public async ValueTask DisposeAsync()
         {
             if (_parent != null)
                 return;
-            Dictionary<string, McpClient> clients;
+            McpClient[] clients;
             lock (_publishGate)
             {
-                clients = _clients;
+                _closed = true;
+                clients = _clients.Values.Concat(_adding).ToArray();
                 _clients = new Dictionary<string, McpClient>(StringComparer.Ordinal);
             }
-            foreach (McpClient client in clients.Values)
-                await CloseAsync(client).ConfigureAwait(false);
+            // All at once: each one has two seconds to leave by itself, and a host that is quitting does not have them for every server in turn.
+            await Task.WhenAll(clients.Select(CloseAsync)).ConfigureAwait(false);
         }
     }
 }

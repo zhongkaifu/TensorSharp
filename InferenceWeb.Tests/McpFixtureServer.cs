@@ -21,11 +21,13 @@ namespace InferenceWeb.Tests;
 /// It lists its tools three to a page, writes a line of non-JSON to stdout before its first answer (a real server's
 /// stray log), logs to stderr, and has a tool for each thing a client must handle: text, structured content, an error,
 /// an image, a slow call, a crash, a request of its own to the client, and a change of its tool list. Names after the verb are
-/// more tools: <c>where</c> answers with the directory the server runs in.
+/// more tools: <c>where</c> answers with the directory the server runs in. With <see cref="Stays"/> set to 1 in its environment it does not
+/// leave when its stdin closes, and with <see cref="Silent"/> it answers nothing.
 /// </summary>
 internal static class McpFixtureServer
 {
     public const string Verb = "mcp-fixture-server";
+    public const string Stays = "TS_MCP_FIXTURE_STAYS", Silent = "TS_MCP_FIXTURE_SILENT";
 
     private static readonly string[] BaseTools = { "add", "crash", "echo", "fail", "grow", "image", "ping_client", "secret", "slow" };
 
@@ -45,7 +47,7 @@ internal static class McpFixtureServer
 
         while (stdin.ReadLine() is { } line)
         {
-            if (string.IsNullOrWhiteSpace(line))
+            if (string.IsNullOrWhiteSpace(line) || Environment.GetEnvironmentVariable(Silent) == "1")
                 continue;
             JsonNode request = JsonNode.Parse(line)!;
             string? method = request["method"]?.GetValue<string>();
@@ -165,6 +167,8 @@ internal static class McpFixtureServer
                     break;
             }
         }
+        if (Environment.GetEnvironmentVariable(Stays) == "1")
+            Thread.Sleep(Timeout.Infinite);
         return 0;
     }
 

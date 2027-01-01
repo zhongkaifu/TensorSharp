@@ -36,6 +36,8 @@ namespace TensorSharp.AgentHost.Mcp
         private readonly HttpMessageHandler? _httpHandler;
         private readonly IMcpBuiltinServer? _builtin;
         private readonly SemaphoreSlim _connectGate = new(1, 1);
+        /// <summary>Cancelled when this client is closed, so that closing does not wait for a server that is still starting.</summary>
+        private readonly CancellationTokenSource _closing = new();
         private McpConnection? _connection;
         private bool _disposed;
 
@@ -114,7 +116,7 @@ namespace TensorSharp.AgentHost.Mcp
             };
             try
             {
-                using var startup = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                using var startup = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _closing.Token);
                 startup.CancelAfter(Config.StartupTimeout);
                 try
                 {
@@ -122,6 +124,8 @@ namespace TensorSharp.AgentHost.Mcp
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                 {
+                    if (_closing.IsCancellationRequested)
+                        throw new McpException("it was closed while it was starting.");
                     string tail = connection is McpStdioConnection stdio ? stdio.StderrTail() : string.Empty;
                     throw new McpException($"it did not finish starting within {McpConfig.Seconds(Config.StartupTimeout)} s"
                         + (tail.Length > 0 ? ". Its last stderr lines:\n" + tail : "."));
@@ -276,6 +280,7 @@ namespace TensorSharp.AgentHost.Mcp
 
         public async ValueTask DisposeAsync()
         {
+            await _closing.CancelAsync().ConfigureAwait(false);
             await _connectGate.WaitAsync().ConfigureAwait(false);
             try
             {

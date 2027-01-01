@@ -150,6 +150,9 @@ async function chrome(url, scripts, { chrome: given, width = 1280, height = 900,
   const browser = spawn(chromePath(given), ['--headless=new', '--mute-audio', '--remote-debugging-port=0', '--user-data-dir=' + profile, '--no-first-run', '--no-default-browser-check',
     `--window-size=${width},${height}`, '--autoplay-policy=no-user-gesture-required', '--use-fake-ui-for-media-stream', ...(process.getuid && process.getuid() === 0 ? ['--no-sandbox'] : []), ...flags, 'about:blank'],
   { stdio: ['ignore', 'ignore', 'pipe'] });
+  // It would outlive a test that fails or is stopped.
+  const end = () => { browser.kill(); rmSync(profile, { recursive: true, force: true, maxRetries: 5 }); };
+  process.on('exit', end); for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(signal, () => process.exit(1));
   const endpoint = await new Promise((resolve, reject) => {
     let said = '';
     browser.stderr.on('data', data => { said += data; const at = said.match(/ws:\/\/[^\s]+/); if (at) resolve(at[0]); });
@@ -179,7 +182,7 @@ async function chrome(url, scripts, { chrome: given, width = 1280, height = 900,
   return {
     evaluate, log,
     async screenshot(file) { writeFileSync(file, Buffer.from((await call('Page.captureScreenshot', { format: 'png' })).data, 'base64')); return file; },
-    async close() { socket.close(); browser.kill(); await new Promise(resolve => browser.once('exit', resolve)); rmSync(profile, { recursive: true, force: true, maxRetries: 5 }); },
+    async close() { process.off('exit', end); socket.close(); browser.kill(); await new Promise(resolve => browser.once('exit', resolve)); rmSync(profile, { recursive: true, force: true, maxRetries: 5 }); },
   };
 }
 

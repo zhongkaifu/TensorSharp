@@ -516,6 +516,7 @@ namespace TensorSharp.AgentHost.Skills
             };
 
             ConfinedResult result;
+            ToolCallCancellation.ThrowIfRequested();
             try
             {
                 if (!_backend.TryStart(launch, out IShellJob? job, out ConfinedResult failure))
@@ -550,7 +551,7 @@ namespace TensorSharp.AgentHost.Skills
                             "skills.script.unconfined skill={SkillId} script={Script} reason={Reason}",
                             skill.Id, normalized, degraded);
                     }
-                    result = job!.WaitForExit(_options.Timeout);
+                    result = ToolCallCancellation.WaitForExit(job!, _options.Timeout);
                 }
             }
             catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or IOException)

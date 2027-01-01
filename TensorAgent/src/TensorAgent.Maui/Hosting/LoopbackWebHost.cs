@@ -244,17 +244,25 @@ public sealed class LoopbackWebHost : IDisposable
         // longer than that to stop (MEASURED: a quit three steps into a 22-frame clip was
         // ended by the watchdog at 5.7 s and aborted in ggml-metal's destructor), and
         // neither way out of that is safe: releasing the model under the running graph is a
-        // crash, and exit() runs the destructor on buffers still registered. So the work
-        // gets most of the budget to stop, and if it has not, the process leaves without
-        // the C++ static destructors - the kernel reclaims its memory and its GPU work.
-        if (running is not null && !running._host.StopWorkWithin(TimeSpan.FromSeconds(3)))
+        // crash, and exit() runs the destructor on buffers still registered. So all of the
+        // shutdown has a little less than that time, and if it is not done by then, whatever
+        // holds it up, the process leaves without the C++ static destructors - the kernel
+        // reclaims its memory and its GPU work.
+        if (running is null)
         {
-            Console.WriteLine("TensorAgent: still generating when the app was quit; leaving without releasing the model");
+            AgentAppHost.ReleaseTheEngine();
+            return;
+        }
+        running.DisposePlatformParts();
+        bool done = running._host.ShutDownWithin(TimeSpan.FromSeconds(4.5), AgentAppHost.ReleaseTheEngine);
+        // What the agent runs, in a turn or in the background, does not end with the app by itself.
+        TensorSharp.AgentHost.CodeExec.SpawnedProcess.EndAll();
+        if (!done)
+        {
+            Console.WriteLine("TensorAgent: still working when the app was quit; leaving without releasing the model");
             Console.Out.Flush();
             LeaveNow(0);
         }
-        running?.Dispose();
-        AgentAppHost.ReleaseTheEngine();
     }
 
     /// <summary>End the process without running exit()'s handlers (POSIX <c>_exit</c>).</summary>
@@ -264,6 +272,12 @@ public sealed class LoopbackWebHost : IDisposable
     public void Dispose()
     {
         Interlocked.CompareExchange(ref _running, null, this);
+        DisposePlatformParts();
+        _host.Dispose();
+    }
+
+    private void DisposePlatformParts()
+    {
 #if IOS
         _loopbackLifecycle.Dispose();
         _shareInbox.Dispose();
@@ -272,7 +286,6 @@ public sealed class LoopbackWebHost : IDisposable
 #else
         _desktopActivity.Dispose();
 #endif
-        _host.Dispose();
     }
 
     /// <summary>

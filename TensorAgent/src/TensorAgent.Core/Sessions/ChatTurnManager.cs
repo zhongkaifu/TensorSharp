@@ -437,7 +437,7 @@ public sealed class ChatTurnManager : IDisposable
         // explicitly waits for this recording to complete before using that history.
         //
         // A turn that was cancelled because a NEW one replaced it can take a long time
-        // to unwind -- a shell command is a synchronous wait of up to the tool timeout --
+        // to unwind -- a step of a clip, or a tool that does not hear that it was stopped --
         // and by then the replacement has finished and saved its answer. Recorder.Complete
         // removes the last assistant message before appending, so the stale turn would
         // delete the answer the user is looking at and put its own fragment under the

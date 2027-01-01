@@ -81,9 +81,20 @@ namespace TensorSharp.AgentHost.CodeExec
     /// distinction between "the process ended" and "everything that inherited its stdout
     /// ended" is the difference between a tool call returning and a tool call hanging.
     /// </para>
+    /// <para>
+    /// A child leads a process group of its own, so neither the end of this process nor a
+    /// Ctrl+C in its terminal reaches it. <see cref="EndAll"/> does, when the process exits.
+    /// A program that shall stay leaves the group (<c>setsid</c>).
+    /// </para>
     /// </summary>
     public sealed class SpawnedProcess : IDisposable
     {
+        // What has been started and has not been seen to end. It guards s_ending too.
+        private static readonly HashSet<SpawnedProcess> s_running = new();
+        private static bool s_ending;
+
+        static SpawnedProcess() => AppDomain.CurrentDomain.ProcessExit += static (_, _) => EndAll();
+
         private readonly Process? _managed;
 
         private readonly int _pid;
@@ -142,9 +153,48 @@ namespace TensorSharp.AgentHost.CodeExec
                 return false;
             }
 
-            return PosixSpawn.IsSupported
-                ? TryStartSpawned(request, out process, out error)
-                : TryStartManaged(request, out process, out error);
+            if (!(PosixSpawn.IsSupported
+                    ? TryStartSpawned(request, out process, out error)
+                    : TryStartManaged(request, out process, out error)))
+            {
+                return false;
+            }
+            lock (s_running)
+            {
+                if (!s_ending)
+                {
+                    if (!process!.HasExited)
+                        s_running.Add(process);
+                    return true;
+                }
+            }
+            process!.Dispose();
+            process = null;
+            error = $"'{request.FileName}' was not started: this host is ending";
+            return false;
+        }
+
+        /// <summary>
+        /// Kill everything this process has started and that still runs, and start nothing more.
+        /// It happens by itself where <see cref="AppDomain.ProcessExit"/> is raised. An app that
+        /// the system ends without it (AppKit's <c>exit()</c> on Mac Catalyst) calls it last.
+        /// </summary>
+        public static void EndAll()
+        {
+            SpawnedProcess[] running;
+            lock (s_running)
+            {
+                s_ending = true;
+                running = [.. s_running];
+            }
+            foreach (SpawnedProcess process in running)
+                process.Kill();
+        }
+
+        private void HasEnded()
+        {
+            lock (s_running)
+                s_running.Remove(this);
         }
 
         // ---- the path that does not fork --------------------------------------
@@ -276,6 +326,7 @@ namespace TensorSharp.AgentHost.CodeExec
                 // A waitpid that failed leaves no status to read; -1 says "we cannot tell"
                 // rather than inventing a success.
                 _exited.TrySetResult(rc == _pid ? PosixSpawn.ExitCodeOf(status) : -1);
+                HasEnded();
             })
             {
                 IsBackground = true,
@@ -496,7 +547,9 @@ namespace TensorSharp.AgentHost.CodeExec
                 return;
             }
 
-            if (_pid <= 0)
+            // Once it is reaped its group is gone (the reaper has seen to that) and its id may
+            // be a stranger's: a job of an hour ago is disposed when its conversation ends.
+            if (_pid <= 0 || _exited.Task.IsCompleted)
                 return;
 
             try
@@ -525,6 +578,7 @@ namespace TensorSharp.AgentHost.CodeExec
 
             if (_managed != null)
             {
+                HasEnded();
                 try { _managed.Dispose(); } catch (Exception) { }
                 return;
             }

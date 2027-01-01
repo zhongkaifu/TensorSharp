@@ -461,7 +461,7 @@ public sealed class AgentAppHost : IDisposable
         Server.MapWebUi(Chat, Options.UploadDirectory, SkillsService, Recorder, chatFrames: GatedChatFrames, turns: Turns,
             prepareImage: PrepareImageTurn, prepareVideo: PrepareVideoTurn);
         LiveConversations = new RealtimeWebSocket(ModelService, Options, _loggerFactory.CreateLogger("TensorAgent.Calls"),
-            _ => ModelService.IsLoaded ? null : Loc.T("host.call.noModel"));
+            _ => ModelService.IsLoaded ? null : Loc.T("host.call.noModel"), _leaving.Token);
         Server.MapCalls(this);
         // Without this the model's "here is your PDF" link 404s: the runner emits
         // /api/code/artifacts/... and nothing served it. See MapCodeArtifacts.
@@ -1204,6 +1204,10 @@ public sealed class AgentAppHost : IDisposable
         CancellationTokenSource source;
         lock (_warmupLock)
         {
+            // The end of a turn or a call starts one, and an app that quits ends both. Asked under
+            // the lock: whoever leaves says so first and then stops, under it, what has begun.
+            if (_leaving.IsCancellationRequested)
+                return false;
             StopWarmingThePrefixCacheWhileHoldingTheLock();
             _warmup = source = new CancellationTokenSource();
             // A fresh model means a cache with nothing in it -- whatever was true a
@@ -2116,9 +2120,9 @@ public sealed class AgentAppHost : IDisposable
                     TraceBackground($"the warm-up met a dead backend; waiting {wait.TotalSeconds:0}s for the GPU to settle before rebuilding again");
                     await Task.Delay(wait).ConfigureAwait(false);
                 }
-                if (!Compute.IsOpen || Turns.IsBusy || !EngineNeedsReload)
+                if (!Compute.IsOpen || Turns.IsBusy || !EngineNeedsReload || _leaving.IsCancellationRequested)
                 {
-                    TraceBackground("the warm-up met a dead backend; the app is away, a turn is running, or it has been rebuilt already, so this leaves it");
+                    TraceBackground("the warm-up met a dead backend; the app is away or quits, a turn is running, or it has been rebuilt already, so this leaves it");
                     return;
                 }
                 TraceBackground("the warm-up met a dead backend: rebuilding the engine now, while nothing is running");
@@ -3514,9 +3518,16 @@ public sealed class AgentAppHost : IDisposable
     /// <summary>How long it waits instead when what is still running is a picture or a clip.</summary>
     public static TimeSpan MediaDrainTimeout { get; set; } = TimeSpan.FromMinutes(5);
 
+    /// <summary>Cancelled once this host is on its way out: its calls end, and nothing that could wait begins on the engine any more.</summary>
+    private readonly CancellationTokenSource _leaving = new();
+
+    /// <summary>The end of a call's microphone and loudspeaker too. They go first: the system no longer plays for an app that quits, and a player that is
+    /// told to go on then waits for it.</summary>
+    internal CancellationToken Leaving => _leaving.Token;
+
     /// <summary>
-    /// Stop every turn and the warm-up, and wait no longer than <paramref name="budget"/> for
-    /// the engine to leave the model. Returns whether it did, in which case
+    /// End every turn, every call and the warm-up, and wait no longer than <paramref name="budget"/>
+    /// for the engine to leave the model. Returns whether it did, in which case
     /// <see cref="Dispose"/> can release the model at once.
     ///
     /// <para>For a host that is given a deadline to quit in. A clip stops at its next
@@ -3524,19 +3535,75 @@ public sealed class AgentAppHost : IDisposable
     /// deadline; a caller told false must not release the model under the graph still
     /// running.</para>
     /// </summary>
-    public bool StopWorkWithin(TimeSpan budget)
+    private bool StopWorkWithin(TimeSpan budget)
     {
         var waited = Stopwatch.StartNew();
+        _leaving.Cancel();
         Compute.Open();
         Turns.StopAll();
         Task warmUp = StopWarmingThePrefixCacheAndWaitAsync();
         while (waited.Elapsed < budget)
         {
-            if (warmUp.IsCompleted && !EngineHasWorkInFlight())
+            // (A turn writes down what it has said so far as it ends.)
+            if (warmUp.IsCompleted && !Turns.IsBusy && !EngineHasWorkInFlight())
                 return true;
             Thread.Sleep(25);
         }
         return false;
+    }
+
+    /// <summary>
+    /// Everything a quitting app gives back, within <paramref name="budget"/>: the work is stopped,
+    /// this host is disposed, and then <paramref name="releaseTheEngine"/> runs (the app passes
+    /// <see cref="ReleaseTheEngine"/>). Returns whether all of it was done. A caller told false has
+    /// to leave the process without <c>exit()</c>'s handlers, because something still runs on the
+    /// model or holds its buffers.
+    ///
+    /// <para>It runs on a thread of its own. The caller is the app's main thread, and whatever in
+    /// here awaits and wants to go on in that thread's context would wait for ever while the main
+    /// thread waits for it: one such <c>await</c> ended every quit of the Mac app in the system's
+    /// watchdog, five seconds later and with a crash report.</para>
+    /// </summary>
+    public bool ShutDownWithin(TimeSpan budget, Action? releaseTheEngine = null)
+    {
+        bool done = false;
+        var shutdown = new Thread(() =>
+        {
+            try
+            {
+                // Asked to leave first: one that does not go by itself is ended after two
+                // seconds, and that time passes while the engine finishes its step.
+                _ = CloseToolServersAsync();
+                // Two thirds for the work, because what comes after needs a second of its own.
+                if (!StopWorkWithin(budget * 2 / 3))
+                    return;
+                Dispose();
+                releaseTheEngine?.Invoke();
+                done = true;
+            }
+            catch (Exception ex)
+            {
+                HostLog.LogWarning(ex, "shutting down did not finish");
+            }
+        })
+        { IsBackground = true, Name = "TensorAgent shutdown" };
+        shutdown.Start();
+        return shutdown.Join(budget) && done;
+    }
+
+    private readonly object _toolServersLock = new();
+    private Task? _toolServersClosing;
+
+    /// <summary>End the tool servers, once; everybody who asks waits for the same end. They are
+    /// child processes (and sessions on remote ones), and end with the app.</summary>
+    private Task CloseToolServersAsync()
+    {
+        lock (_toolServersLock)
+            return _toolServersClosing ??= Task.Run(async () =>
+            {
+                try { await Mcp.DisposeAsync().ConfigureAwait(false); }
+                catch (Exception) { /* teardown is best effort */ }
+            });
     }
 
     /// <summary>Point the engine at <paramref name="model"/>'s companion files (and clear every
@@ -3769,6 +3836,7 @@ public sealed class AgentAppHost : IDisposable
     /// </summary>
     public void Dispose()
     {
+        _leaving.Cancel();
         Shares.Acknowledging -= OnShareAcknowledged;
         StopMemoryTrace();
         // Leaving on purpose, even in the middle of a load, is not a load the process
@@ -3793,10 +3861,12 @@ public sealed class AgentAppHost : IDisposable
         // that wait is the only thing between a generation on the engine's threads and
         // the weights being unmapped underneath it.
         Turns.StopAll();
+        // (A turn writes down what it has said so far as it ends.)
+        for (var waited = Stopwatch.StartNew(); Turns.IsBusy && waited.Elapsed < TimeSpan.FromSeconds(3);)
+            Thread.Sleep(25);
+        Task toolServers = CloseToolServersAsync();
         Close(Server);
-        // Its servers are child processes (and sessions on remote ones); they end with the app.
-        try { Mcp.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
-        catch (Exception) { /* teardown is best effort */ }
+        toolServers.GetAwaiter().GetResult();
         Studio.DisposeAsync().AsTask().GetAwaiter().GetResult();
         // Before the engine wait, because a download holds a socket and a file handle
         // and has nothing to do with the model: making a five-second transfer teardown

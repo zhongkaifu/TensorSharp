@@ -17,7 +17,9 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 
+using TensorSharp.AgentHost.CodeExec;
 using TensorSharp.Runtime;
+
 namespace TensorSharp.AgentHost.Skills
 {
     /// <summary>
@@ -623,6 +625,10 @@ namespace TensorSharp.AgentHost.Skills
         /// it executes, so a host can stream what is happening. Null taps nothing, and
         /// tools that produce no live output never call it.
         /// </param>
+        /// <param name="cancellationToken">
+        /// Stops the call and what it runs: a command or a script is killed, and this throws
+        /// <see cref="OperationCanceledException"/>. A command in the background goes on.
+        /// </param>
         public static SkillToolResult Execute(
             ToolCall? call, SkillToolContext context, Action<string>? onToolOutput = null,
             CancellationToken cancellationToken = default)
@@ -632,6 +638,7 @@ namespace TensorSharp.AgentHost.Skills
             if (call == null)
                 return SkillToolResult.Failure("No tool call was supplied.");
 
+            using ToolCallCancellation.Scope scope = ToolCallCancellation.Enter(cancellationToken);
             try
             {
                 // Attachment availability is a property of the whole built-in tool
@@ -672,7 +679,7 @@ namespace TensorSharp.AgentHost.Skills
                 };
             }
             catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException
-                && !(ex is OperationCanceledException && cancellationToken.IsCancellationRequested))
+                && !(ex is OperationCanceledException && ToolCallCancellation.IsRequested))
             {
                 // The model is mid-task; an unexpected failure here should cost it one
                 // tool call, not the whole answer.
