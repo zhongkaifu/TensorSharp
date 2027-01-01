@@ -336,9 +336,11 @@ Prefer `ggml_cuda` to `cuda` and `ggml_metal` to `mlx`: they are faster at every
 
 On `ggml_vulkan`, set `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1`, a switch of ggml's own. The ear and the talker get ready
 once the server has opened its port, and a question asked in that time waits for them. On the A40 this took 27 s, nearly
-all of it for copying the ear's weights to the card. With the switch it took 2.6 s, and the replies after it came as
-fast. The very first start takes longer, 19 s with the switch: the driver compiles its shaders then and keeps them for
-the next start.
+all of it for copying the ear's weights to the card. With the switch it took 2.6 s, and one reply at a time came as fast
+as without it. Two at a time need it too: over 150 s they made 44 to 45 tokens a second with it, and without it 35 with
+ggml 1.3.0 and 26 with 1.4.0, fast for a while and then slow. The very first start takes longer, because the driver
+compiles its shaders then and keeps them for the next start. With ggml 1.4.0 the port opened after 49 s and the voice was
+ready 22 s later; the second start took 20 s and 3 s. An NVIDIA card needs none of this on `ggml_cuda`.
 
 ## How it runs
 
