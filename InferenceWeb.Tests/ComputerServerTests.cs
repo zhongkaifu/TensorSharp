@@ -435,6 +435,30 @@ public sealed class ComputerServerTests : IDisposable
         Assert.Contains("only open documents", await Refused("open_app", new { name = "Editor", file = "run.desktop" }));
     }
 
+    /// <summary>"Open my notes": nobody says ".txt", and the agent's shell, which could look, has another home folder.</summary>
+    [Fact]
+    public async Task AFileIsFoundByItsNameAsPeopleSayIt()
+    {
+        string home = Path.Combine(_root, "home"), desk = Path.Combine(home, "Desktop");
+        Directory.CreateDirectory(desk);
+        string notes = Path.Combine(home, "notes.txt"), list = Path.Combine(desk, "Shopping-List.md"), minutes = Path.Combine(desk, "会议记录.docx");
+        foreach (string file in new[] { notes, list, minutes, Path.Combine(home, ".shopping-list"), Path.Combine(home, "notes 2.txt"), Path.Combine(home, "run.desktop") })
+            File.WriteAllText(file, "");
+        int opened = 0;
+        _desktop.React = done => _desktop.Apps[0] = _desktop.Apps[0] with { Windows = [_desktop.Editor with { Title = $"{++opened} - Editor" }] };
+        foreach ((string given, string found) in new[] { ("notes", notes), ("~/notes", notes), (Path.Combine(home, "notes"), notes), ("shopping list", list), ("会议记录", minutes) })
+        {
+            _desktop.Done.Clear();
+            Assert.StartsWith("Opened Editor.\n", await Ok("open_app", new { name = "Editor", file = given }), StringComparison.Ordinal);
+            Assert.Equal("open /bin/editor " + found, _desktop.Done.Single());
+        }
+        Assert.Contains("There is no file 'note' in the user's home folder", await Refused("open_app", new { name = "Editor", file = "note" }));
+        Assert.Equal($"There is no file '{Path.Combine(_root, "gone", "notes")}'.", await Refused("open_app", new { name = "Editor", file = Path.Combine(_root, "gone", "notes") }));
+        Assert.Contains("only open documents", await Refused("open_app", new { name = "Editor", file = "run" }));
+        File.WriteAllText(Path.Combine(desk, "Notes.md"), "");
+        Assert.Contains($"There are several: {notes}, {Path.Combine(desk, "Notes.md")}.", await Refused("open_app", new { name = "Editor", file = "notes" }));
+    }
+
     [Fact]
     public async Task ACallWithoutAProgramIsAboutTheOneUsedLast()
     {
