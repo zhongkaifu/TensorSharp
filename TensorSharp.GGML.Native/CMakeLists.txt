@@ -282,11 +282,11 @@ endif()
 # release unless TENSORSHARP_GGML_GIT_REF pins one, so the build records what it
 # compiled (a configure message and tsg_ggml_revision.h, which GgmlOps reports at
 # run time through TSGgml_GgmlRevision) and refuses sources older than the release
-# TensorSharp's native code is written for: ggml >= 1.2 builds a product of an
-# NVFP4 or F8_E4M3 matrix through ggml_mul_mat_ext (ggml_ops_scaled_products.h)
-# and names the attention sinks ggml_flash_attn_ext_set_sinks, and 1.3.0 is the
+# TensorSharp's native code is written for: since 1.4.0 ggml-cuda's dot products
+# take the number of values a thread reads as a template argument
+# (tsg_cuda_vec_dot.cuh), which older sources do not know, and 1.4.0 is the
 # release that code was validated on.
-set(TSG_GGML_MIN_VERSION 1.3.0)
+set(TSG_GGML_MIN_VERSION 1.4.0)
 set(TSG_GGML_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../ExternalProjects/ggml")
 file(STRINGS "${TSG_GGML_SOURCE_DIR}/CMakeLists.txt" _tsg_ggml_version_lines
     REGEX "^set\\(GGML_VERSION_(MAJOR|MINOR|PATCH) [0-9]+\\)")

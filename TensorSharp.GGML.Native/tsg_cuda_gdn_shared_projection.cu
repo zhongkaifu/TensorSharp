@@ -6,9 +6,9 @@
 #include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/quantize.cuh"
-#include "ggml-cuda/vecdotq.cuh"
 #include "ggml_ops_dsv4_fused.h"
 #include "tsg_cuda_device.cuh"
+#include "tsg_cuda_vec_dot.cuh"
 
 #include <cstring>
 
@@ -21,11 +21,13 @@ namespace tsg_gdn_shared_projection
 
     namespace
     {
+        using Q5 = tsg_cuda_vec_dot::dot<GGML_TYPE_Q5_K>;
+        using Q8 = tsg_cuda_vec_dot::dot<GGML_TYPE_Q8_0>;
         constexpr int projection_warps = 4;
         constexpr int q5_blocks_per_row = hidden / QK_K;
-        constexpr int q5_dot_lanes = QI5_K / VDR_Q5_K_Q8_1_MMVQ;
+        constexpr int q5_dot_lanes = QI5_K / Q5::vdr;
         constexpr int q8_blocks_per_row = hidden / QK8_0;
-        constexpr int q8_dot_lanes = QI8_0 / VDR_Q8_0_Q8_1_MMVQ;
+        constexpr int q8_dot_lanes = QI8_0 / Q8::vdr;
         static_assert(q5_blocks_per_row == 8 && q5_dot_lanes == 16 && q8_blocks_per_row == 64 && q8_dot_lanes == 4);
         static_assert(qkv_channels % projection_warps == 0 && beta_channels % projection_warps == 0);
 
@@ -38,19 +40,19 @@ namespace tsg_gdn_shared_projection
             // Each lane computes the four partials combined by the stock MMVQ CTA. Keep its summation order.
             if (row < qkv_channels)
             {
-                const int iq = lane % q5_dot_lanes * VDR_Q5_K_Q8_1_MMVQ;
+                const int iq = lane % q5_dot_lanes * Q5::vdr;
                 const int first = lane / q5_dot_lanes;
                 const auto* weight_row = qkv + row * q5_blocks_per_row;
 #pragma unroll
                 for (int i = 0; i < projection_warps; ++i)
                 {
                     const int block = first + 2 * i;
-                    partial[i] = 0.0f + vec_dot_q5_K_q8_1(weight_row, quantized + block * (QK_K / QK8_1), block, iq);
+                    partial[i] = 0.0f + Q5::f(weight_row, quantized + block * (QK_K / QK8_1), block, iq);
                 }
             }
             else
             {
-                const int iq = lane % q8_dot_lanes * VDR_Q8_0_Q8_1_MMVQ;
+                const int iq = lane % q8_dot_lanes * Q8::vdr;
                 const int first = lane / q8_dot_lanes;
                 const auto* weight_row = beta + (row - qkv_channels) * q8_blocks_per_row;
 #pragma unroll
@@ -58,8 +60,8 @@ namespace tsg_gdn_shared_projection
                 {
                     const int block = first + i * WARP_SIZE / q8_dot_lanes;
                     const int second = block + q8_blocks_per_row / 2;
-                    partial[i] = 0.0f + vec_dot_q8_0_q8_1(weight_row, quantized + block, block, iq);
-                    partial[i] += vec_dot_q8_0_q8_1(weight_row, quantized + second, second, iq);
+                    partial[i] = 0.0f + Q8::f(weight_row, quantized + block, block, iq);
+                    partial[i] += Q8::f(weight_row, quantized + second, second, iq);
                 }
             }
             const float sum = warp_reduce_sum<WARP_SIZE>(((partial[0] + partial[1]) + partial[2]) + partial[3]);

@@ -108,7 +108,7 @@
   <p><strong>Direct CUDA 上的 GLM-5.3-Flash。</strong><code>--backend cuda</code> 在 CUDA 图执行器上运行共享运行时的计算图，支持 <code>--layer-split N</code>、<code>--tp N</code>、两者的混合、主机专家，以及 NextN 与 n-gram 推测解码。它在 S6c 阶段之前使用的直连 CUDA GLM 引擎已于 2026-12-17 删除。<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/glm_zh-cn.md">模型卡 →</a></p>
 
   <h2 id="native-build">构建原生库</h2>
-  <p>原生桥接库要求使用未经修改的上游 <a href="https://github.com/ggml-org/ggml">ggml</a> <strong>1.3.0 或更高版本</strong>。获取脚本默认选择最新发布版。需要复现构建时，可在构建前设置 <code>TENSORSHARP_GGML_GIT_REF=v1.3.0</code>。如果本地仍在复用较旧版本，请取消设置 <code>TENSORSHARP_GGML_NO_UPDATE</code> 以允许更新。</p>
+  <p>原生桥接库要求使用未经修改的上游 <a href="https://github.com/ggml-org/ggml">ggml</a> <strong>1.4.0 或更高版本</strong>。获取脚本默认选择最新发布版。需要复现构建时，可在构建前设置 <code>TENSORSHARP_GGML_GIT_REF=v1.4.0</code>。如果本地仍在复用较旧版本，请取消设置 <code>TENSORSHARP_GGML_NO_UPDATE</code> 以允许更新。</p>
   <p>请先<a href="getting-started_zh-cn.html#install-dotnet">按平台安装并验证 .NET 11 SDK</a>。原生 GGML 库会在首次 <code>dotnet build</code> 时自动构建。要手动构建或启用 CUDA：</p>
   <pre data-lang="bash"><code>cd TensorSharp.GGML.Native
 

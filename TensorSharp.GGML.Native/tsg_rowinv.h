@@ -10,7 +10,7 @@
 #include <cstdint>
 
 // A quantized matrix's product with 2 to 64 columns (a speculative verify window, a batched decode step) whose every column
-// is the bits ggml-cuda's one-column mat-vec (mul_mat_vec_q, ncols_dst 1) gives that column alone, in one pass over the
+// is the bits ggml-cuda's one-column mat-vec (ggml_cuda_mmvq_kernel, J 1) gives that column alone, in one pass over the
 // matrix (row_invariant in ggml_ops_graph_builder.cpp). ggml-cuda's own kernels round a column by the columns beside it:
 // its mat-vec takes another warp layout from five columns, few-row MMQ from three to six over rows of 2,048 values or
 // more, MMQ from nine. The columns' activations are quantized to q8_1 as ggml-cuda quantizes them (quantize_row_q8_1_cuda).

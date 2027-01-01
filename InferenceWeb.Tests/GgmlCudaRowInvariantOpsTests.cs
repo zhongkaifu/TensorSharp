@@ -92,7 +92,7 @@ public sealed class GgmlCudaRowInvariantOpsTests
         return x;
     }
 
-    private static float[] Product(int type, byte[] w, int k, float[] x, int n)
+    private static float[] Product(int type, byte[] w, int k, float[] x, int n, int rows = M)
     {
         IntPtr wp = Marshal.AllocHGlobal(w.Length), xp = Marshal.AllocHGlobal(x.Length * sizeof(float));
         try
@@ -101,9 +101,9 @@ public sealed class GgmlCudaRowInvariantOpsTests
             Marshal.Copy(x, 0, xp, x.Length);
             var b = new GraphProgramBuilder(record: true);
             b.MarkRowSteps();   // a decode step's or verify window's program (GraphProgram.RowSteps)
-            int wl = b.Leaf(GraphLeafRole.Weight, type, stackalloc long[] { k, M }, wp, w.Length);
+            int wl = b.Leaf(GraphLeafRole.Weight, type, stackalloc long[] { k, rows }, wp, w.Length);
             int xl = b.Leaf(GraphLeafRole.Weight, GraphFormat.F32, stackalloc long[] { k, n }, xp, (long)x.Length * sizeof(float));
-            b.Output(b.Op(GraphOp.MulMat, wl, xl), (long)M * n);
+            b.Output(b.Op(GraphOp.MulMat, wl, xl), (long)rows * n);
             using IGraphPlan plan = GgmlGraphExecutor.For(GgmlBackendType.Cuda).Compile(b.ToProgram(replayable: false, reorder: false));
             Assert.True(plan.Run(ReadOnlySpan<int>.Empty, ReadOnlySpan<IntPtr>.Empty, ReadOnlySpan<long>.Empty), plan.LastError);
             return (float[])plan.Outputs[0].Clone();
@@ -119,8 +119,8 @@ public sealed class GgmlCudaRowInvariantOpsTests
     }
 
     /// <summary>Column j of a product of 2 to 16 columns is the product of column j alone, bit for bit, for rows of 256 to
-    /// 4,096 values. (A BF16 row of 65 to 512 values is a warp a row in ggml-cuda's one-column product, which a window's
-    /// broadcast product does not take: such a window computes each row as its own product.)</summary>
+    /// 4,096 values. (ggml-cuda has kernels of their own for one column of BF16 weights, which a window's broadcast product
+    /// does not take: such a window computes each row as its own product.)</summary>
     [GgmlTheory(BackendType.GgmlCuda)]
     [MemberData(nameof(Types))]
     public void ProductColumnsAreTheirOneColumnProducts(string name, int type, int blockValues, int blockBytes, int[] scaleOffsets)
@@ -154,6 +154,96 @@ public sealed class GgmlCudaRowInvariantOpsTests
             if (apart.Count > 0) failures.Add(line);
         }
         Assert.True(failures.Count == 0, string.Join("\n", failures));
+    }
+
+    /// <summary>The same for rows of 2 to 8 values and up to 16 outputs (a hyper-connection's mix of its streams), which
+    /// ggml-cuda computes with a kernel of their own where no other matrix or channel is beside them (since ggml 1.4).</summary>
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData("F32", 0, 4)]
+    [InlineData("F16", 1, 2)]
+    [InlineData("BF16", 30, 2)]
+    public void ColumnsOfVeryShortRowsAreTheirOneColumnProducts(string name, int type, int valueBytes)
+    {
+        using var lane = new NetworkGraphTests.LaneContext(NetworkGraphTests.PinnedGgmlLane);
+        using IDisposable invariant = RowInvariantGgmlCuda.On();
+        var apart = new List<string>();
+        foreach (int k in new[] { 2, 3, 4, 8 })
+            foreach (int rows in new[] { 1, 4, 16 })
+            {
+                var rng = new Random(6400 + type * 7 + k * 31 + rows);
+                byte[] w = Weights(type, 1, valueBytes, [], rng, (long)k * rows);
+                float[] x = Activations(rng, k * Widths[^1]);
+                foreach (int n in Widths)
+                {
+                    float[] wide = Product(type, w, k, x.AsSpan(0, k * n).ToArray(), n, rows);
+                    for (int j = 0; j < n; j++)
+                        if (!wide.AsSpan(j * rows, rows).SequenceEqual(Product(type, w, k, x.AsSpan(j * k, k).ToArray(), 1, rows)))
+                            apart.Add($"{name} K={k} outputs={rows}: column {j} of {n}");
+                }
+            }
+        Assert.True(apart.Count == 0, string.Join("\n", apart));
+    }
+
+    /// <summary>The blocks of a packed matrix (the in-projection of Qwen 3.5's delta net: a one-row step multiplies it whole, a
+    /// verify window block by block) are rows of the whole matrix's one-column product. Since ggml 1.4 ggml-cuda sums a row of a BF16
+    /// matrix over more warps the fewer rows the matrix has, so a block of 16 rows alone rounds apart from the same rows among 4,640.</summary>
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [MemberData(nameof(Types))]
+    public void BlocksOfAPackedMatrixAreRowsOfItsOneColumnProduct(string name, int type, int blockValues, int blockBytes, int[] scaleOffsets)
+    {
+        using var lane = new NetworkGraphTests.LaneContext(NetworkGraphTests.PinnedGgmlLane);
+        using IDisposable invariant = RowInvariantGgmlCuda.On();
+        const int k = 1024, rows = 4640;
+        int[] blocks = { 2560, 2048, 16, 16 };
+        var rng = new Random(4640 + type);
+        byte[] w = Weights(type, blockValues, blockBytes, scaleOffsets, rng, (long)k * rows);
+        float[] x = Activations(rng, k * 5);
+        var whole = new float[5][];
+        for (int j = 0; j < whole.Length; j++) whole[j] = Product(type, w, k, x.AsSpan(j * k, k).ToArray(), 1, rows);
+        var apart = new List<string>();
+        foreach (int n in new[] { 1, 2, 5 })
+        {
+            float[][] parts = BlockProducts(type, w, k, rows, blocks, x.AsSpan(0, k * n).ToArray(), n);
+            for (int p = 0, first = 0; p < blocks.Length; first += blocks[p++])
+                for (int j = 0; j < n; j++)
+                    if (!parts[p].AsSpan(j * blocks[p], blocks[p]).SequenceEqual(whole[j].AsSpan(first, blocks[p])))
+                        apart.Add($"{name}: rows {first} to {first + blocks[p] - 1}, column {j} of {n}");
+        }
+        Assert.True(apart.Count == 0, string.Join("\n", apart));
+    }
+
+    /// <summary>The products of consecutive blocks of a matrix's rows with the same columns, in one step's program.</summary>
+    private static float[][] BlockProducts(int type, byte[] w, int k, int rows, int[] blocks, float[] x, int n)
+    {
+        IntPtr wp = Marshal.AllocHGlobal(w.Length), xp = Marshal.AllocHGlobal(x.Length * sizeof(float));
+        try
+        {
+            Marshal.Copy(w, 0, wp, w.Length);
+            Marshal.Copy(x, 0, xp, x.Length);
+            var b = new GraphProgramBuilder(record: true);
+            b.MarkRowSteps();
+            int wl = b.Leaf(GraphLeafRole.Weight, type, stackalloc long[] { k, rows }, wp, w.Length);
+            int xl = b.Leaf(GraphLeafRole.Weight, GraphFormat.F32, stackalloc long[] { k, n }, xp, (long)x.Length * sizeof(float));
+            long rowBytes = w.Length / rows, first = 0;
+            foreach (int count in blocks)
+            {
+                // A block as StandardDecoderModel's MatMulRows views it.
+                int block = b.Op(GraphOp.View, [wl], [2, k, count, 1, 1, rowBytes, 0, 0, first * rowBytes]);
+                b.Output(b.Op(GraphOp.MulMat, block, xl), (long)count * n);
+                first += count;
+            }
+            using IGraphPlan plan = GgmlGraphExecutor.For(GgmlBackendType.Cuda).Compile(b.ToProgram(replayable: false, reorder: false));
+            Assert.True(plan.Run(ReadOnlySpan<int>.Empty, ReadOnlySpan<IntPtr>.Empty, ReadOnlySpan<long>.Empty), plan.LastError);
+            return blocks.Select((_, i) => (float[])plan.Outputs[i].Clone()).ToArray();
+        }
+        finally
+        {
+            foreach (IntPtr p in new[] { wp, xp })
+            {
+                GgmlBasicOps.InvalidateHostBuffer(p);
+                Marshal.FreeHGlobal(p);
+            }
+        }
     }
 
     private const int Experts = 16, Used = 4;
@@ -237,9 +327,10 @@ public sealed class GgmlCudaRowInvariantOpsTests
     }
 
     /// <summary>Experts of a row count ggml-cuda's one-token mat-vec does not tile (LFM3's depthformer head: 2,017 codes a
-    /// codebook table, one table a row, 64-value rows) keep the values the step computes with the switch off. Merged into one
-    /// token, the mat-vec's last block of each expert wrote rows past it into the next route's result (its row bound is the
-    /// token's stride), and the head's codebooks came back wrong (max |error| 2.5 against 0.06).</summary>
+    /// codebook table, one table a row, 64-value rows) keep the values the step computes with the switch off. Before ggml 1.4.0
+    /// the mat-vec's last block of each expert wrote rows past it into the next route's result (its row bound was the token's
+    /// stride), and the head's codebooks came back wrong (max |error| 2.5 against 0.06) where a step's tokens are merged into
+    /// one.</summary>
     [GgmlTheory(BackendType.GgmlCuda)]
     [InlineData("Q8_0", 8, 32, 34, 64)]
     [InlineData("Q4_0", 2, 32, 18, 64)]

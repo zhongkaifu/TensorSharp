@@ -108,7 +108,7 @@
   <p><strong>GLM-5.3-Flash on direct CUDA.</strong> <code>--backend cuda</code> runs the shared runtime's graphs on the CUDA graph executor, with <code>--layer-split N</code>, <code>--tp N</code>, their hybrid, host experts, and NextN and n-gram speculation. The direct-CUDA GLM engine it ran on until stage S6c was deleted on 2026-12-17. <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/glm.md">Model card →</a></p>
 
   <h2 id="native-build">Building the native libraries</h2>
-  <p>The native bridge requires unmodified upstream <a href="https://github.com/ggml-org/ggml">ggml</a> version <strong>1.3.0 or later</strong>. By default the fetch scripts select the latest release. To reproduce a build, set <code>TENSORSHARP_GGML_GIT_REF=v1.3.0</code> before building. If an older checkout is being reused, unset <code>TENSORSHARP_GGML_NO_UPDATE</code> to allow an update.</p>
+  <p>The native bridge requires unmodified upstream <a href="https://github.com/ggml-org/ggml">ggml</a> version <strong>1.4.0 or later</strong>. By default the fetch scripts select the latest release. To reproduce a build, set <code>TENSORSHARP_GGML_GIT_REF=v1.4.0</code> before building. If an older checkout is being reused, unset <code>TENSORSHARP_GGML_NO_UPDATE</code> to allow an update.</p>
   <p>First install and verify the <a href="getting-started.html#install-dotnet">.NET 11 SDK for your platform</a>. The native GGML library is built automatically on the first <code>dotnet build</code>. To build it manually or with CUDA:</p>
   <pre data-lang="bash"><code>cd TensorSharp.GGML.Native
 

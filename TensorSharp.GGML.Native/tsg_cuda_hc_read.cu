@@ -15,9 +15,9 @@
 #include "ggml-cuda.h"
 #include "tsg_cuda_ggml_common.cuh"
 #include "tsg_cuda_device.cuh"
+#include "tsg_cuda_vec_dot.cuh"
 #include "ggml-cuda/quantize.cuh"
 #include "ggml-cuda/unary.cuh"
-#include "ggml-cuda/vecdotq.cuh"
 #include "ggml_ops_dsv4_fused.h"
 #include "ggml-impl.h"
 
@@ -38,7 +38,8 @@ namespace
     constexpr int up_chunk = 64;
     constexpr int vec = sizeof(int4) / sizeof(Bf16);
 
-    constexpr int thin_q6_group = QI6_K / VDR_Q6_K_Q8_1_MMVQ;
+    using ThinQ6 = tsg_cuda_vec_dot::dot<GGML_TYPE_Q6_K>;
+    constexpr int thin_q6_group = QI6_K / ThinQ6::vdr;
     constexpr int thin_q6_warps = 4;
     constexpr int thin_q6_rows_per_block = thin_q6_warps * warp / thin_q6_group;
     constexpr int thin_q6_padded_rank = GGML_PAD(rank, MATRIX_ROW_PADDING);
@@ -65,10 +66,10 @@ namespace
         const int lane = threadIdx.x % thin_q6_group;
         const int group = threadIdx.y * (warp / thin_q6_group) + threadIdx.x / thin_q6_group;
         const int row = blockIdx.x * thin_q6_rows_per_block + group;
-        const int packed_index = lane * VDR_Q6_K_Q8_1_MMVQ;
+        const int packed_index = lane * ThinQ6::vdr;
         // Stock small-K MMVQ reads one K block in the lower half of warp zero. Its
         // other contributions are +0 before the same XOR tree within those 16 lanes.
-        float part = __fadd_rn(0.0f, vec_dot_q6_K_q8_1(weights, activation, row, packed_index));
+        float part = __fadd_rn(0.0f, ThinQ6::f(weights, activation, row, packed_index));
         part = warp_reduce_sum<thin_q6_group>(part);
         if (lane == row % thin_q6_warps) output[row] = part;
     }
@@ -81,13 +82,13 @@ namespace
         const int lane = threadIdx.x % thin_q6_group;
         const int group = threadIdx.y * (warp / thin_q6_group) + threadIdx.x / thin_q6_group;
         const int row = blockIdx.x * thin_q6_rows_per_block + group;
-        const int packed_index = lane * VDR_Q6_K_Q8_1_MMVQ;
+        const int packed_index = lane * ThinQ6::vdr;
         // Each activation retains the stock MMVQ tree and its own independent output.
         // C2/C4 stock MMVQ stores from lanes 0 and 1 for its two channels per block.
 #pragma unroll
         for (int t = 0; t < tokens; ++t)
         {
-            float part = __fadd_rn(0.0f, vec_dot_q6_K_q8_1(weights, activations + t * blocks_per_activation, row, packed_index));
+            float part = __fadd_rn(0.0f, ThinQ6::f(weights, activations + t * blocks_per_activation, row, packed_index));
             part = warp_reduce_sum<thin_q6_group>(part);
             if (lane == row % stock_rows_per_block) output[t * width + row] = part;
         }

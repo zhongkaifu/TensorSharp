@@ -509,6 +509,8 @@ namespace
         std::unordered_map<const ggml_tensor*, ggml_tensor*> float_rows;
         // The best so many of an index's scores as TSG_GRAPH_PROMPT_PICKS nodes, by the scores: one for every layer that shares them.
         std::map<std::pair<const ggml_tensor*, std::int64_t>, ggml_tensor*> prompt_picks;
+        // Row-invariant steps: the whole product of a packed BF16 matrix, by the matrix and the rows, which its blocks share (weight_product).
+        std::map<std::pair<const ggml_tensor*, const ggml_tensor*>, ggml_tensor*> packed_products;
         std::deque<tsg::Int4Pair> int4_pairs;
         int dit_regions = 0;                                     // regions served as DiT offload nodes
         // The rotated INT8 form of --diffusion-products int8 (tsg_int8_rot.h, int8rot_product): the weights' rotated rows
@@ -721,11 +723,13 @@ namespace
     /// a step of 2 to kRowInvariantRows rows - a speculative verify window, a batched decode step of several sequences -
     /// computes every row as the one-row decode step at that row's position computes it, bit for bit, so greedy speculative
     /// decoding and batched greedy decoding answer as plain greedy decoding does. ggml-cuda picks its kernels by a step's rows
-    /// and each rounds its own way (A40, ggml v1.3.0, GgmlCudaRowInvariantOpsTests):
+    /// and each rounds its own way (A40, ggml v1.4.0, GgmlCudaRowInvariantOpsTests):
     /// - a quantized product's columns: the one-column mat-vec (four warps), the same bits up to four columns, two warps from
     ///   five (apart where a row takes several loop trips), few-row MMQ from 3 to 6 columns over rows of 2,048 values or more,
     ///   MMQ from nine;
-    /// - a float product's: the one-column mat-vec, then other mat-vec layouts, tensor-core MMF (TF32 for F32) or cuBLAS;
+    /// - a float product's: the one-column mat-vec (BF16 rows of 256 values or more: a kernel of their own, gemv16), then other
+    ///   mat-vec layouts, kernels for few values or few outputs (mm-small-k.cu, mm-small-m.cu), tensor-core MMF (TF32 for F32)
+    ///   or cuBLAS;
     /// - a token's experts: the one-token mat-vec (four warps a route) alone, a warp a token beside other tokens, MMQ past eight;
     /// - an attention's query rows: its tiles and key splits follow the rows (ncols1, stream-k), apart from 3 to 5 rows on;
     /// - a norm's fusion with its weight and the residual add or rotation, taken by graph topology (build()), and the routed
@@ -734,7 +738,8 @@ namespace
     /// fusion past its weight and the experts' weighted sum; nothing else it runs costs more (A40, synthetic
     /// Qwen3.5 of 16 Q4_K layers: 1.58 against 1.60 ms a step). A step of several rows computes each row with the one-row
     /// step's arithmetic: a quantized matrix's rows in ggml's own product up to its one-layout width (mat_vec_columns), past
-    /// it in one pass with the one-column mat-vec's arithmetic (tsg_rowinv.h); a float matrix's rows on the broadcast axis;
+    /// it in one pass with the one-column mat-vec's arithmetic (tsg_rowinv.h); a float matrix's rows on the broadcast axis, or
+    /// one by one where ggml-cuda gives one column a kernel of its own (weight_product);
     /// each token's experts as one-token routes in one product (experts_product); each attention row as ggml's one-row flash
     /// attention over the keys its one-row step reads (tsg_rowinv.h: ggml-cuda splits a row's keys by the keys it is given,
     /// so a row over the window's wider keys had rounded apart, on an RTX 4090 from 512 keys, on an A40 from about 4K). That
@@ -759,17 +764,13 @@ namespace
     // step need not compute as one-row steps (a plain and a speculating request prefill the same chunks).
     constexpr std::int64_t kPromptChunkRows = 1;
 
-    /// A multiple of every rows-per-block ggml-cuda's one-token mat-vec takes (4 on NVIDIA, 8 on RDNA4): experts_product merges
-    /// a step's tokens into one token only for experts of a multiple of these rows.
-    constexpr std::int64_t kExpertRowsPerBlock = 8;
-
     /// Rows of a step the row-invariant products compute as one-row steps (one row is already its own step).
     bool decode_size(std::int64_t rows) { return rows >= 2 && rows <= kRowInvariantRows; }
 
     ggml_tensor* weight_product_as_ggml(TsgGraph* g, ggml_tensor* w, ggml_tensor* x, bool own);
 
-    /// The most decode rows of quantized matrix <paramref name="w"/> ggml-cuda computes with mul_mat_vec_q's one-column warp
-    /// layout: four (calc_nwarps at bb877c0: four warps for one to four columns, two for five to eight), fewer for the types
+    /// The most decode rows of quantized matrix <paramref name="w"/> ggml-cuda's mat-vec lays out as it does one column: four
+    /// (mmvq-config-*.cuh at v1.4.0: 128 threads for one to four columns, 64 for five to eight), fewer for the types
     /// it gives to its few-row MMQ from three or four columns over rows of 2048 values or more (ggml_cuda_mmq_few_min_ncols
     /// on Ampere and newer: Q3_K and Q5_K from 3, Q4_K, Q6_K and IQ4_NL from 4; Q8_0 and IQ3_S from 5, IQ4_XS from 6),
     /// whose tensor-core tiles round a row unlike the mat-vec. Qwen3.8 Flash Next's row beside three other sequences parted
@@ -790,7 +791,7 @@ namespace
     /// Whether a + b is the first ADD of a token's routed experts' weighted sum: both operands views of one MUL (the experts'
     /// results by their route weights) that reads an expert product (MUL_MAT_ID), directly, through views, or through another
     /// such MUL (a per-expert scale). ggml-cuda sums that chain - the MUL, the routes' views and their ADDs - in one kernel
-    /// (moe_weighted_reduction at v1.3.0) whose multiply-adds round unlike the chain's products and sums, and takes it only
+    /// (moe_weighted_reduction at v1.4.0) whose multiply-adds round unlike the chain's products and sums, and takes it only
     /// where the allocator kept the chain's memory apart (ggml_cuda_check_fusion_memory_ranges): a synthetic Qwen3.5 MoE's
     /// one-row steps fused 3 of its 4 layers, its 2-row verify windows none and its 5-row windows all 4 (RTX 4090), and the
     /// windows' rows parted from the decode rows. (An output in the chain also stops the fusion, but keeps its memory: the
@@ -1002,6 +1003,24 @@ namespace
         }
         if (prec == 0)
             if (ggml_tensor* r = wide_swiglu_product(g, w, x)) return r;
+        // Row-invariant steps: a block of a larger BF16 matrix comes out of the whole matrix's product. Since ggml 1.4 the warps that sum a row
+        // of a BF16 matrix against one column depend on how many rows the matrix has (gemv16 in mm-small-m.cu: the fewer, the more warps), so
+        // the same row may round apart in a block and in the whole. A one-row step multiplies by a packed matrix where a window takes its
+        // blocks (the in-projection of Qwen 3.5's delta net): every step then multiplies by the whole, once for the blocks that read the same rows.
+        if (prec == 0 && w->type == GGML_TYPE_BF16 && w->view_src != nullptr && row_invariant(g) && x->ne[1] <= kRowInvariantRows && x->ne[2] == 1
+            && x->ne[3] == 1 && w->ne[2] == 1 && w->ne[3] == 1)
+        {
+            ggml_tensor* whole = w->view_src;
+            const Leaf* leaf = leaf_of(g, whole);
+            if (leaf != nullptr && leaf->role == LEAF_WEIGHT && whole->ne[0] == w->ne[0] && whole->nb[1] == w->nb[1] && whole->ne[1] > w->ne[1]
+                && whole->ne[2] == 1 && whole->ne[3] == 1 && w->view_offs % w->nb[1] == 0)
+            {
+                ggml_tensor*& product = g->packed_products[{ whole, x }];
+                if (product == nullptr) product = weight_product(g, whole, x);
+                ggml_tensor* rows = ggml_view_2d(g->ctx, product, w->ne[1], x->ne[1], product->nb[1], w->view_offs / w->nb[1] * sizeof(float));
+                return x->ne[1] == 1 ? rows : ggml_cont(g->ctx, rows);
+            }
+        }
         // Row-invariant steps (row_invariant): each row of a float matrix's product a one-column product on the broadcast
         // axis, a quantized matrix's rows in one pass with ggml-cuda's one-column arithmetic (tsg_rowinv.h), else in
         // products of its one-layout width (mat_vec_columns).
@@ -1009,11 +1028,21 @@ namespace
             && (w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16) && !tsg::bonsai_any_transform())
         {
             ggml_tensor* xc = ggml_is_contiguous(x) ? x : ggml_cont(g->ctx, x);
-            // A short BF16 row's one-column product is a warp a row on ggml-cuda (launch_mul_mat_vec_f at v1.3.0: rows of 65
-            // to 512 values, one column, one channel), its reduction a warp's, where the product of several channels takes
-            // the block reduction: each row its own one-column product (the QSA indexer's projections of a 256-wide model
-            // had rounded apart and parted a near tie of its selection).
-            if (w->type == GGML_TYPE_BF16 && x->type == GGML_TYPE_F32 && w->ne[0] > 64 && w->ne[0] <= 512)
+            // Up to 16 outputs of rows of up to 8 values (a hyper-connection's mix of its streams): since ggml 1.4 a thread of its
+            // own sums each column, one value after the other (mm-small-k.cu), whatever the columns beside it: the rows as they
+            // are. On the broadcast axis they would take the mat-vec, which sums pairs, and the one-row step the other kernel.
+            if (x->type == GGML_TYPE_F32 && w->ne[0] <= 8 && w->ne[1] <= 16 && w->nb[0] == ggml_type_size(w->type))
+            {
+                ggml_tensor* r = tsg_mul_mat(g->ctx, w, xc);
+                if (prec != 0) ggml_prec_set_acc(r, static_cast<ggml_prec>(prec));
+                return r;
+            }
+            // BF16 weights have kernels of their own for one column on ggml-cuda: a warp a row for rows of 65 to 512 values
+            // (launch_mul_mat_vec_f), its reduction a warp's, and since ggml 1.4 from 256 values one that loads 16 bytes of
+            // weights a lane (gemv16, mm-small-m.cu). The product of several channels takes the mat-vec with its block reduction:
+            // each row its own one-column product (the QSA indexer's projections of a 256-wide model had rounded apart and parted
+            // a near tie of its selection).
+            if (w->type == GGML_TYPE_BF16 && x->type == GGML_TYPE_F32 && w->ne[0] > 64)
             {
                 ggml_tensor* out = nullptr;
                 for (std::int64_t c = 0; c < x->ne[1]; ++c)
@@ -1156,13 +1185,8 @@ namespace
         // the step, each with its own input row (a shared input repeated for its routes), ids [routes x rows, 1] and the
         // result [ne1, routes x rows, 1] read as [ne1, routes, rows]. ggml-cuda runs a token's routes as the one-token
         // mat-vec (a block of its four warps a route and row block), so every route is computed as it is when its token
-        // decodes alone, in one launch (one a row had cost a launch per row and product). Only for an expert of a multiple of
-        // kExpertRowsPerBlock rows: ggml-cuda's one-token mat-vec over several routes bounds a block's rows by the token's
-        // stride (rows x routes), not by the expert's rows, so the last block of an expert whose rows its rows-per-block
-        // (up to 4 on NVIDIA: 2 for some types, its warps at a short K) does not divide writes rows past the expert into the
-        // next route's result (ggml v1.3.0 mmvq.cu, the ncols_dst == 1 write-back). A decoder's experts have such rows; LFM3's
-        // depthformer head (2,017 codes, one table a codebook) does not, and its codebooks' logits came back wrong.
-        if (row_invariant(g) && decode_size(rows) && as->ne[1] % kExpertRowsPerBlock == 0
+        // decodes alone, in one launch (one a row had cost a launch per row and product).
+        if (row_invariant(g) && decode_size(rows)
             && (b->ne[1] == 1 || b->ne[1] == routes) && b->ne[2] == rows && b->ne[3] == 1
             && ids->ne[2] == 1 && ids->ne[3] == 1)
         {
@@ -4057,7 +4081,7 @@ namespace
                 return lightning_indexer_explicit(ctx, src(0), src(1), src(2), src(3), row_invariant(g));
             // A row-invariant step's tokens (row_invariant): ggml-cuda scores 4 heads of 128 a token at a time (its vector
             // kernel) below 8 tokens and 8 tokens at a time from 8 (its tile kernel, which shares the keys across them and
-            // rounds a token otherwise; v1.3.0 lightning-indexer.cu, LIGHTNING_INDEXER_TILE_TOKENS): such a step scores its
+            // rounds a token otherwise; v1.4.0 lightning-indexer.cu, LIGHTNING_INDEXER_TILE_TOKENS): such a step scores its
             // tokens 7 at a time, each as its one-row step does.
             ggml_tensor *q = src(0), *w = src(2), *m = src(3);
             constexpr std::int64_t kIndexerTokenRows = 7;
