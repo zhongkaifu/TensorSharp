@@ -215,7 +215,8 @@ namespace TensorSharp.AgentHost.CodeExec
                 + $"Sandbox policy: {policy.ToString().ToLowerInvariant()}; "
                 + $"configured sandbox: {_runner.Sandbox?.Name ?? "none"}. "
                 + "Each tool result reports the applied sandbox. "
-                + "HOME and USERPROFILE point to the tool workspace. Desktop browser profiles, login cookies "
+                + "HOME and USERPROFILE point to the tool workspace, so ~ is not the user's home folder and holds none of their "
+                + "files. Desktop browser profiles, login cookies "
                 + "and saved credentials are not imported automatically; verify authentication in the connected session.";
             return string.IsNullOrWhiteSpace(_executionInstructions)
                 ? environment : environment + "\n" + _executionInstructions.Trim();

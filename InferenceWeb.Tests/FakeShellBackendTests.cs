@@ -334,6 +334,47 @@ public sealed class FakeShellBackendTests : IDisposable
         Assert.DoesNotContain("could not be read back", second.Content, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// Asked for a file in the user's home folder, models look with "ls ~", which is the tool's workspace, and take
+    /// its empty answer for the user's: the result says what ~ is, and where the other one is if a command can read it.
+    /// </summary>
+    [Theory]
+    [InlineData("ls -la ~ | grep -i letter", true)]
+    [InlineData("ls ~", true)]
+    [InlineData("cd ~&& ls", true)]
+    [InlineData("find ~ -maxdepth 2 -iname '*letter*'", true)]
+    [InlineData("cat \"$HOME/notes.txt\" \"${HOME}/b\"", true)]
+    [InlineData("PATH=~/bin:$PATH run", true)]
+    [InlineData("Get-ChildItem $env:UserProfile", true)]
+    [InlineData("dir %USERPROFILE%\\Desktop", true)]
+    [InlineData("ls -la", false)]
+    [InlineData("git diff HEAD~2 && git show HEAD~", false)]
+    [InlineData("rm notes.txt~; find . -name '*~'", false)]
+    [InlineData("sed 's~a~b~' f", false)]
+    [InlineData("ls ~ann/shared", false)]
+    [InlineData("echo $HOMEBREW_PREFIX", false)]
+    public void AResult_SaysWhatTheHomeFolderIs_WhenTheCommandNamesIt(string command, bool says)
+    {
+        const string Note = "~ is this tool's workspace, not the user's home folder";
+        string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        foreach (bool readable in new[] { false, true })
+        {
+            FakeShellBackend backend = Backend(new SkillSandboxCapabilities(
+                ConfinesWrites: true, ConfinesNetwork: true, ConfinesHomeReads: !readable, BoundsProcessTree: true));
+            using var runner = Runner(backend);
+            backend.Answer = _ => FakeShellBackend.Ok(string.Empty);
+
+            string content = runner.Run(new ShellRequest(command), Workspace("home-" + readable)).Content;
+
+            if (!says)
+                Assert.DoesNotContain(Note, content, StringComparison.Ordinal);
+            else if (readable)
+                Assert.Contains($"{Note}: that is {home}.\n", content, StringComparison.Ordinal);
+            else
+                Assert.Contains(Note + ", and commands cannot read that one.", content, StringComparison.Ordinal);
+        }
+    }
+
     [Fact]
     public void AFailingAnswer_IsNotOk_AndCarriesTheOutput_AndTheGapsOfAWeakerSandbox()
     {
