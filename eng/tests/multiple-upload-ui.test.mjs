@@ -40,6 +40,10 @@ function browser(kind, reply) {
     renderAttachments: () => { paints++; },
     notice: (message, kind) => (kind === 'error' ? errors : warnings).push(message),
     alert: message => (/^Upload error:/.test(message) ? errors : warnings).push(message),
+    // The desktop page reads a picture's size for the video composer, and primes the sound of a spoken reply.
+    URL: { createObjectURL: () => 'blob:picture', revokeObjectURL() {} },
+    Image: class { decode() { return Promise.reject(new Error('no decoder here')); } },
+    primeSpeechPlayback() {},
   });
   if (kind === 'desktop') {
     vm.runInContext(section(desktop, 'let uploadQueue =', '// The file name is the client'), context);
@@ -146,6 +150,8 @@ test('desktop: every uploaded file reaches one chat turn in selection order', as
   Object.assign(page.context, {
     isGenerating: false,
     currentLoadedModel: 'test-model',
+    currentVideoCaps: null,
+    activeCall: null,
     messageInput: { value: 'Compare these files', style: {} },
     chatHistory: [],
     addUserBubble() {},
@@ -176,6 +182,8 @@ test('desktop: Send while uploading preserves the draft and waits for every sele
   Object.assign(page.context, {
     isGenerating: false,
     currentLoadedModel: 'test-model',
+    currentVideoCaps: null,
+    activeCall: null,
     messageInput: { value: 'Use every file', style: {} },
     chatHistory: [],
     addUserBubble() {},
