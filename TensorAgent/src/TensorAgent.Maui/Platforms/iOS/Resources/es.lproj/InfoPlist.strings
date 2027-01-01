@@ -2,3 +2,6 @@
 "NSMicrophoneUsageDescription" = "TensorAgent usa el micrófono para llamar al modelo que se ejecuta en el dispositivo, dictar mensajes y adjuntar audio.";
 "NSPhotoLibraryUsageDescription" = "TensorAgent lee las fotos y los vídeos que eliges adjuntar a una conversación.";
 "NSSpeechRecognitionUsageDescription" = "TensorAgent transcribe tu dictado en el cuadro de mensaje.";
+"NSDesktopFolderUsageDescription" = "TensorAgent busca aquí un archivo cuando pides al agente que lo abra por su nombre.";
+"NSDocumentsFolderUsageDescription" = "TensorAgent busca aquí un archivo cuando pides al agente que lo abra por su nombre.";
+"NSDownloadsFolderUsageDescription" = "TensorAgent busca aquí un archivo cuando pides al agente que lo abra por su nombre.";

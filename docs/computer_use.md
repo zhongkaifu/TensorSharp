@@ -46,6 +46,10 @@ screenshots works without the second permission.
 Since macOS 27.3 you can allow single programs instead of all of them. This is the best way to limit what the model may
 use. If macOS asks you about a program while the model is using it, the tool waits up to 30 seconds for your answer.
 
+When a document is looked for by its name, macOS asks you once for each of the folders Desktop, Documents and Downloads
+whether the program may look into it. The tool waits at least 15 seconds for each answer and then goes on with what it has found
+elsewhere. The model is told that there is such a question, so that it can tell you.
+
 ### Linux: what it needs
 
 - An X11 session with a window manager, which every desktop has. A server that is not started from the desktop itself (by
