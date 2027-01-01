@@ -1895,6 +1895,99 @@ public sealed class AgentAppHostTests : IDisposable
         try { await pending; } catch { /* the connection closes with the server */ }
     }
 
+    /// <summary>An app's main thread that is quitting: what is posted to it runs when it gets back to its loop, so never while it waits.</summary>
+    private sealed class QuittingMainThread : SynchronizationContext
+    {
+        public override void Post(SendOrPostCallback d, object? state) { }
+
+        public static void Run(Action quit)
+        {
+            Exception? failure = null;
+            var thread = new Thread(() =>
+            {
+                SetSynchronizationContext(new QuittingMainThread());
+                try { quit(); }
+                catch (Exception ex) { failure = ex; }
+            })
+            { IsBackground = true };
+            thread.Start();
+            Assert.True(thread.Join(TimeSpan.FromSeconds(60)), "shutting down waits for the thread that waits for it");
+            Assert.Null(failure);
+        }
+    }
+
+    [Fact]
+    public void AHostIsDisposedOnTheMainThreadOfAnApp()
+    {
+        // Quitting the Mac app disposes the host there. One await that went on in the main thread's
+        // context (closing Video Studio) ended every quit in the system's watchdog, with a crash report.
+        AgentAppHost host = Start();
+        QuittingMainThread.Run(host.Dispose);
+        _host = null;
+    }
+
+    [Fact]
+    public void AnAppThatQuitsGivesEverythingBackBeforeTheEngine()
+    {
+        AgentAppHost host = Start();
+        int port = host.Server.Port;
+        bool? served = null;
+        QuittingMainThread.Run(() => Assert.True(host.ShutDownWithin(TimeSpan.FromSeconds(45), () => served = Answers(port))));
+        _host = null;
+        Assert.False(served ?? true, "the engine was released while the host still took requests");
+
+        static bool Answers(int port)
+        {
+            using var client = new System.Net.Sockets.TcpClient();
+            try { client.Connect(System.Net.IPAddress.Loopback, port); return true; }
+            catch (System.Net.Sockets.SocketException) { return false; }
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AnAppThatQuitsLetsATurnEnd(bool withinALimit)
+    {
+        // A turn writes down what it has said so far as it ends, a moment after it was told to stop. An app that was gone by then lost the answer on the screen.
+        AgentAppHost host = Start();
+        using var runs = new ManualResetEventSlim();
+        bool ended = false;
+        async IAsyncEnumerable<object> Frames([System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken stopped)
+        {
+            runs.Set();
+            try { await Task.Delay(Timeout.Infinite, stopped); }
+            finally
+            {
+                await Task.Delay(400, CancellationToken.None);
+                Volatile.Write(ref ended, true);
+            }
+            yield break;
+        }
+        host.Turns.Start("a conversation", Frames);
+        Assert.True(runs.Wait(TimeSpan.FromSeconds(30)));
+
+        if (withinALimit) Assert.True(host.ShutDownWithin(TimeSpan.FromSeconds(45)));
+        else host.Dispose();
+        _host = null;
+        Assert.True(Volatile.Read(ref ended), "the app was gone before its turn had ended");
+    }
+
+    [Fact]
+    public void AnAppThatQuitsDoesNotWaitLongerThanItMay()
+    {
+        // One step of a clip takes longer than the system gives a quitting app. The caller is told, and leaves without releasing what is in use.
+        AgentAppHost host = Start();
+        bool working = true;
+        host.EngineHasWorkInFlight = () => Volatile.Read(ref working);
+        bool released = false;
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        QuittingMainThread.Run(() => Assert.False(host.ShutDownWithin(TimeSpan.FromSeconds(1.5), () => released = true)));
+        Assert.InRange(clock.Elapsed.TotalSeconds, 0.9, 30);
+        Assert.False(released, "the engine was released under the work still running on it");
+        Volatile.Write(ref working, false);
+    }
+
     [Fact]
     public void AnAllowListInSettingsReachesThePolicyEveryRuntimeChecks()
     {

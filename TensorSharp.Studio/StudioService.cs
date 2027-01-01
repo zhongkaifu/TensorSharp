@@ -318,6 +318,7 @@ public sealed partial class StudioService : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        await StopJobsAsync(); ownerLease.Dispose(); projectGate.Dispose(); importGate.Dispose();
+        // A host may wait for this on the very thread whose context would run what follows the await: an app's main thread, when the app is quit.
+        await StopJobsAsync().ConfigureAwait(false); ownerLease.Dispose(); projectGate.Dispose(); importGate.Dispose();
     }
 }

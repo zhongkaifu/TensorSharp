@@ -1657,7 +1657,12 @@ Fixed along the way, besides the hard links in "Downloads" below:
   engine. Catalyst gives that callback about 5 s before its watchdog calls `exit()`, and
   one step of a clip is about 7 s, so a quit mid-clip waits 3 s and then leaves with
   `_exit`, without destructors, rather than release the model under the GPU. Switching
-  models during a picture or a clip now waits for it too, for up to 5 minutes.
+  models during a picture or a clip now waits for it too, for up to 5 minutes. (Since
+  January 2027 all of the shutdown runs on a thread of its own and has 4.5 s. Before,
+  closing Video Studio waited for the main thread, which was waiting for it: every quit
+  took five seconds and left a crash report. A call is ended first, nothing is read ahead
+  any more, and tool servers are asked to leave while the model finishes its step. What the
+  agent runs, in a turn or in the background, ends with the app.)
 - **The soundtrack is inside the MP4,** as AAC (two channels, 32 kHz, 128 kbit/s), index
   first, with the 32 kHz WAV still written beside it. A first version handed AVFoundation
   a managed array that the encoder read after its wrapper was disposed, and the track

@@ -588,7 +588,7 @@ public sealed partial class StudioService
     async Task StopJobsAsync()
     {
         lock (jobSync) { if (stopping) return; stopping = true; queue.Writer.TryComplete(); shutdown.Cancel(); }
-        await worker;
+        await worker.ConfigureAwait(false);
         lock (jobSync)
         {
             foreach (var record in jobs.Values.Where(r => r.Job.State == "queued")) { Finish(record.Job, "interrupted", DateTimeOffset.UtcNow); record.Job.Error = "Host stopped before this queued job started. Retry with a new request identifier."; SaveJob(record); StudioTelemetry.TraceJobNotRun(record); }

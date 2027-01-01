@@ -269,6 +269,51 @@ public sealed class McpClientTests : IDisposable
         Assert.False(host.Execute(Call("mcp__fix__secret"), null, default).Ok);
     }
 
+    [Fact]
+    public async Task ServersThatDoNotLeaveAreEndedAllAtOnce()
+    {
+        // Each has two seconds to leave when its stdin closes. A program that quits has about five for everything, so three of them must not take six.
+        string stays = ", \"env\": { \"" + McpFixtureServer.Stays + "\": \"1\" }";
+        McpToolHost host = await McpToolHost.StartAsync(McpConfig.Parse("{ \"mcpServers\": { "
+            + string.Join(", ", new[] { "one", "two", "three" }.Select(name => FixtureServerJson(name, stays))) + " } }", "test.json"));
+        Assert.Equal(3, host.ToolCounts.Count(server => server.Value > 0));
+
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        await host.DisposeAsync();
+        Assert.InRange(clock.Elapsed.TotalSeconds, 1.9, 5.8);
+    }
+
+    [Fact]
+    public async Task ClosingDoesNotWaitForAServerThatIsStillStarting()
+    {
+        McpServerConfig silent = McpConfig.Parse("{ \"mcpServers\": { "
+            + FixtureServerJson("silent", ", \"startupTimeoutSec\": 600, \"env\": { \"" + McpFixtureServer.Silent + "\": \"1\" }") + " } }", "test.json").Servers.Single();
+        Assert.Equal(TimeSpan.FromMinutes(10), silent.StartupTimeout);
+        var client = new McpClient(silent);
+        Task starting = client.ConnectAsync(CancellationToken.None);   // returns in the handshake, which the server never answers
+        Assert.False(starting.IsCompleted);
+
+        await client.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(30));
+        McpException closed = await Assert.ThrowsAsync<McpException>(() => starting.WaitAsync(TimeSpan.FromSeconds(30)));
+        Assert.Contains("closed while it was starting", closed.Message);
+    }
+
+    [Fact]
+    public async Task AHostEndsTheServerThatIsStillStartingToo()
+    {
+        // It is not among the host's servers until it has answered, and an app that quit left such a process behind.
+        McpServerConfig silent = McpConfig.Parse("{ \"mcpServers\": { "
+            + FixtureServerJson("silent", ", \"startupTimeoutSec\": 600, \"env\": { \"" + McpFixtureServer.Silent + "\": \"1\" }") + " } }", "test.json").Servers.Single();
+        McpToolHost host = McpToolHost.CreateEmpty();
+        Task adding = host.AddAsync(silent);
+        Assert.False(adding.IsCompleted);
+
+        await host.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(30));
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => adding.WaitAsync(TimeSpan.FromSeconds(30)));
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => host.AddAsync(silent));
+        Assert.Empty(host.Servers);
+    }
+
     // ---------------------------------------------------------------- Streamable HTTP
 
     /// <summary>A Streamable HTTP MCP server in the test process.</summary>

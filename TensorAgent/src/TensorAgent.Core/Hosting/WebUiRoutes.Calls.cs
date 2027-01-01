@@ -65,7 +65,11 @@ public static partial class WebUiRoutes
             if (!request.Raw.IsWebSocketRequest || origin.Length > 0 && !string.Equals(origin, "http://" + request.Raw.Headers["Host"], StringComparison.OrdinalIgnoreCase))
                 return Task.FromResult<LoopbackResponse?>(LoopbackResponse.Status(request.Raw.IsWebSocketRequest ? 403 : 400));
             bool raw = request.Query("raw") == "1";
-            return Task.FromResult<LoopbackResponse?>(LoopbackResponse.Upgrade(null, (socket, stop) => CallSound.TalkAsync(socket, device, call: !raw, stop)));
+            return Task.FromResult<LoopbackResponse?>(LoopbackResponse.Upgrade(null, async (socket, stop) =>
+            {
+                using var over = CancellationTokenSource.CreateLinkedTokenSource(stop, host.Leaving);
+                await CallSound.TalkAsync(socket, device, call: !raw, over.Token);
+            }));
         });
         server.MapGet("/v1/realtime", async (request, ct) =>
         {

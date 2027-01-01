@@ -58,9 +58,10 @@ public sealed class VoiceCallTests : IDisposable
         public SpeechReplyDriver CreateSpeechDriver(IReadOnlyList<int> promptTokens, SpeechReplyOptions options) => throw new NotSupportedException();
     }
 
-    /// <summary>A model that hears and speaks, whose replies are written here.</summary>
-    private sealed class CalledService(bool hears = true) : ModelService(NullLogger<ModelService>.Instance, (path, _, _, _) => new ProbeModel(path))
+    /// <summary>A model that hears and speaks, whose replies are written here, or never end.</summary>
+    private sealed class CalledService(bool hears = true, bool endless = false) : ModelService(NullLogger<ModelService>.Instance, (path, _, _, _) => new ProbeModel(path))
     {
+        public volatile bool Replying;
         public override string Architecture => "qwen35";
         public override bool IsAudioEncoderLoaded => hears;
         public override ISpeechOutputModel SpeechOutputModel { get; } = new Speaker();
@@ -69,14 +70,20 @@ public sealed class VoiceCallTests : IDisposable
             SamplingConfig sampling, [EnumeratorCancellation] CancellationToken cancellationToken)
         {
             await Task.Yield();
+            if (endless)
+            {
+                Replying = true;
+                try { await Task.Delay(Timeout.Infinite, cancellationToken); }
+                finally { Replying = false; }
+            }
             yield return ChatStreamUpdate.Text("Good day.");
             yield return new ChatStreamUpdate("", true, 7, 3, 0, 0, 0, 0, "eos");
         }
     }
 
-    private AgentAppHost Start(bool hears = true)
+    private AgentAppHost Start(bool hears = true, bool endless = false)
     {
-        var service = new CalledService(hears);
+        var service = new CalledService(hears, endless);
         var host = new AgentAppHost(new AgentPaths(Path.Combine(_root, "data"), Path.Combine(_root, "cache")), modelService: service);
         string path = Path.Combine(_root, "probe.gguf");
         using (var writer = new BinaryWriter(File.Create(path)))
@@ -197,6 +204,41 @@ public sealed class VoiceCallTests : IDisposable
         Assert.False(host.IsOnACall);
         // (The device stays awake for as long.)
         Assert.Equal([true, false], calls);
+    }
+
+    /// <summary>An app that quits during a call ends it first: the reply in progress would hold the engine for as long as it is. And what calls begin with
+    /// is not read once more after this one, on a model that is being released.</summary>
+    [Fact]
+    public async Task AnAppThatQuitsEndsItsCall()
+    {
+        AgentAppHost host = Start(endless: true);
+        var service = (CalledService)host.ModelService;
+        var device = new Device();
+        host.CallDevice = device;
+        // (The sound ends with the call and not with the server, which closes once the engine has left the model.)
+        host.EngineHasWorkInFlight = () => service.Replying || !device.Closed.Task.IsCompleted;
+        int read = 0;
+        host.PrepareCalls = _ => { Interlocked.Increment(ref read); return Task.FromResult(true); };
+        using HttpClient http = Page(host);
+        JsonElement call = await Post(http, "/api/voice/call", new { });
+        using var socket = new ClientWebSocket();
+        socket.Options.SetRequestHeader("Origin", host.Server.BaseUrl);
+        await socket.ConnectAsync(new Uri(new Uri(host.Server.BaseUrl.Replace("http", "ws", StringComparison.Ordinal)), call.GetProperty("url").GetString()), default);
+        async Task Send(string message) => await socket.SendAsync(Encoding.UTF8.GetBytes(message), WebSocketMessageType.Text, true, default);
+        await Send("""{"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"Hello"}]}}""");
+        await Send("""{"type":"response.create","response":{"output_modalities":["text"]}}""");
+        using ClientWebSocket sound = await Sound(host);
+        Assert.True((await Next(sound)).GetProperty("listens").GetBoolean());
+        for (int i = 0; i < 1200 && !service.Replying; i++) await Task.Delay(25);
+        Assert.True(service.Replying);
+
+        Assert.True(await Task.Run(() => host.ShutDownWithin(TimeSpan.FromSeconds(45))), "the call's reply or its sound went on");
+        Assert.False(host.IsOnACall);
+        await Task.Delay(2500);   // (a warm-up begins two seconds after it was started)
+        Assert.Equal(0, read);
+        long warmed = host.PrefixCacheWarmupsStarted;
+        host.WarmThePrefixCache();
+        Assert.Equal(warmed, host.PrefixCacheWarmupsStarted);
     }
 
     /// <summary>A call that begins while the model still reads what calls begin with stops that, for it needs the model itself. It is made up for once the
