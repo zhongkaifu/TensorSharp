@@ -5,6 +5,7 @@
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
+using System.Globalization;
 using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -20,7 +21,7 @@ namespace TensorSharp.Models.Audio
     /// January twenty-first, twenty twenty-seven; 2027-01-21), years and decades (in 1999, the 1990s), clock times (3:05 -> three
     /// oh five), scores (3:1 -> three to one), sums of money ($5.50 -> five dollars and fifty cents), ranges (3-5 -> three to five), a leading minus (-5 -> minus
     /// five), percentages (50% -> fifty percent), degrees (18 °C -> eighteen degrees Celsius) and × ÷ = + − between numbers (times,
-    /// divided by, equals, plus, minus). A number inside a word (x86, mp3, v2) is left as it is; text without digits is returned as
+    /// divided by, equals, plus, minus; - and / where they are signs of a sum: 15 - 7 + 3, 100/4 = 25). A number inside a word (x86, mp3, v2) is left as it is; text without digits is returned as
     /// it is.
     /// </summary>
     public static class EnglishNumberReading
@@ -53,8 +54,8 @@ namespace TensorSharp.Models.Audio
         private static readonly Regex Year = new(@"(?<=" + Month + @"(?:\s[a-z-]+,?)?\s|\b(?:[Ii]n|[Ss]ince|[Uu]ntil|[Tt]ill|[Ff]rom|[Dd]uring|[Bb]efore|[Aa]fter|[Aa]round|[Cc]irca|[Yy]ear|[Ee]arly|[Ll]ate|[Mm]id)[\s-])(1[1-9]\d\d|20\d\d)(?:(\s?[-–—]\s?|\sto\s)(1[1-9]\d\d|20\d\d))?(?![\w%:/]|[.,]\d|\s(?!(?:wa|i|ha|hi|thi|it|a|doe)s\b)[a-z]+s\b)", RegexOptions.Compiled);
         private static readonly Regex Decade = new(@"(?<![\w.,])(1[1-9]|20)([1-9]0|00)s\b|(?<=['’]|\b(?:the|his|her|their|my|your|our|mid|early|late)[\s-])()([2-9]0)s\b", RegexOptions.Compiled);
         private static readonly Regex Telephone = new(
-            @"(?<![\w-])(?:\+\d{1,3}(?:[-. ]?\d{2,5}){2,5}|(?:1[-. ])?(?:\(\d{3}\)\s?|\d{3}[-. ])\d{3}[-. ]\d{4}|(?<=\b(?:[Cc]all|[Dd]ial|[Pp]hone|[Nn]umber)(?:\sis|:)?\s)\d{3}-\d{4})(?![\d-])", RegexOptions.Compiled);
-        private static readonly Regex Code = new(@"(?<=\b(?:[Nn]umber|[Cc]ode|PIN|ID|[Pp]assword|[Oo]rder|[Ee]xtension|[Zz]ip)(?:\s(?:is|was)|:)?\s)\d{4,}(?![\w%:/]|[.,]\d)(?<!000)", RegexOptions.Compiled);
+            @"(?<![\w-])(?:\+\d{1,3}(?:[-. ]?\d{2,5}){2,5}|(?:1[-. ])?(?:\(\d{3}\)\s?|\d{3}[-. ])\d{3}[-. ]\d{4}|(?<=\b(?:[Cc]all|[Dd]ial|[Pp]hone|[Nn]umber)(?:\sis|:)?\s)\d{3}-\d{4}|(?!\d\d0-\d{3}0)\d{3}-\d{4})(?![\d-])", RegexOptions.Compiled);
+        private static readonly Regex Code = new(@"(?<=\b(?:[Nn]umber|[Cc]ode|PIN|ID|[Pp]assword|[Oo]rder|[Ee]xtension|[Zz]ip)(?:\s(?:is|was)|:)?\s)\d{4,}(?![\w%:/]|[.,]\d)(?<!000)|(?<=\b(?:[Cc]all(?:ing)?|[Dd]ial(?:l?ing)?)\s)\d{3}(?![\w%:/-]|[.,]\d)(?<!\b[Cc]all(?:ing)?\s\d\d0)", RegexOptions.Compiled);
         private static readonly Regex Time = new(@"(?<![\w:.])([01]?\d|2[0-4]):([0-5]\d)(?::([0-5]\d))?(?![\d:])(?=(\s?[ap]\.?m\b)?)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         private static readonly Regex Score = new(@"(?<=\d):(?=\d)", RegexOptions.Compiled);
         private static readonly Regex Money = new(@"(?:\b(US|HK|AU?|CA?|NZ|SG?)(?=\$))?([$€£¥￥])\s?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?(?:\s?(hundred|thousand|million|billion|trillion)\b|([kKmM]|[mb]n|[bBT])\b)?", RegexOptions.Compiled);
@@ -62,13 +63,15 @@ namespace TensorSharp.Models.Audio
         private static readonly Regex Dotted = new(@"(?<![\w.,])\d{1,4}(?:\.\d{1,4}){2,}(?![\w])", RegexOptions.Compiled);
         // A unit written behind its number (10am, 5km, 16GB, 4K); a list without spaces (1,2,3).
         private static readonly Regex Attached = new(@"(?<=(?<![\w.,])\d(?:[\d,]*\d)?(?:\.\d+)?)(?=(?:[ap]\.?m|km|m|cm|mm|kg|g|mg|lbs?|oz|ml|[KMGT]B|[kMG]?Hz|k?Wh?|mAh|mph|min|hrs?|h|s|ft|in|[KkMB]|x)\b)|(?<=\d%)(?=\p{L})|(?<=\d,)(?=(?:\d{1,2}|\d{4,})(?!\d))", RegexOptions.Compiled);
-        private static readonly Regex Difference = new(@"(?<=\d)(?: - |-(?= *\d+(?:\.\d+)? *=))(?= *\d)", RegexOptions.Compiled);
-        private static readonly Regex Range = new(@"(?<=(\d+)[%°]?)(?: ?[–—] ?|-)(?!\1\b)(?=[$€£¥]?\d)", RegexOptions.Compiled);
+        // A dash between two numbers, also behind a unit's sign and before a currency's or a minus; 9 AM - 5 PM, 5km-10km.
+        private static readonly Regex Dash = new(@"(?<=\d(?: ?(?:%|°(?: ?[CF])?|[℃℉]|[AaPp]\.?[Mm]\.?))?)[ \t]*[-–—~～][ \t]*(?=[-−–]?[$€£¥￥]?\d)|(?<=\d ?([A-Za-z]{1,4}))[ \t]*[-–—~～][ \t]*(?=\d[\d.,]* ?\1\b)", RegexOptions.Compiled);
+        private static readonly Regex Owed = new(@"(?<![\w.,)%])[-−–](?=[$€£¥￥] ?\d)", RegexOptions.Compiled);
+        private static readonly Regex Division = new(@"(?<![\d/.,])(\d[\d,]*(?:\.\d+)?)( / |/)(?=(\d[\d,]*(?:\.\d+)?)(?![\d/])((?: ?[-+−×÷*] ?\d[\d,]*(?:\.\d+)?)* ?[=≈])?)", RegexOptions.Compiled);
         // A sign between two numbers (spaces allowed): 2 × 4, 3+8, 10 ÷ 2, 1 = 1, 5 − 3.
-        private static readonly Regex Sign = new(@"(?<=\d|\d\))[ \t]*([×xX÷=+−])[ \t]*(?=\(?-?\d)", RegexOptions.Compiled);
-        private static readonly Regex Degrees = new(@"(?<=\d) ?° ?([CF])?\b", RegexOptions.Compiled);
+        private static readonly Regex Sign = new(@"(?<=\d|\d\))[ \t]*([×xX÷=+−])[ \t]*(?=\(?[-−–]?[$€£¥￥]?\d)", RegexOptions.Compiled);
+        private static readonly Regex Degrees = new(@"(?<=\d) ?(?:°(?: ?([CF])\b)?|([℃℉]))(?=(\p{L})?)", RegexOptions.Compiled);
         private static readonly Regex Number = new(
-            @"(?<![\w.,])(-)?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?(st|nd|rd|th)?(%)?(?![\w])", RegexOptions.Compiled);
+            @"(?<![\w.,])([-−–])?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?(st|nd|rd|th)?(%)?(?![\w])", RegexOptions.Compiled);
 
         /// <summary>The text with its numbers and the signs between them as English words.</summary>
         public static string Read(string text)
@@ -80,8 +83,19 @@ namespace TensorSharp.Models.Audio
             t = SlashDate.Replace(t, m => Date(m.Groups[3].Value, m.Groups[1].Value, m.Groups[2].Value));
             t = Telephone.Replace(t, m => string.Join(", ", Regex.Matches(m.Value, @"\d+").Select(g => DigitByDigit(g.Value))));
             t = Code.Replace(t, m => DigitByDigit(m.Value));
-            t = Difference.Replace(t, " minus ");
-            t = Range.Replace(t, " to ");
+            t = Owed.Replace(t, "minus ");
+            string sum = t;
+            t = Dash.Replace(t, m => SpokenNumbers.IsMinus(sum, m.Index, m.Index + m.Length, out bool same) ? " minus " : same && m.Value == "-" ? "-" : " to ");
+            t = Division.Replace(t, m => m.Groups[2].Length > 1 || m.Groups[4].Success && !IsLess(m.Groups[1].Value, m.Groups[3].Value) ? m.Groups[1].Value + " divided by " : m.Value);
+            // (Before the numbers beside them are words.)
+            t = Sign.Replace(t, m => m.Groups[1].Value switch
+            {
+                "×" or "x" or "X" => " times ",
+                "÷" => " divided by ",
+                "=" => " equals ",
+                "+" => " plus ",
+                _ => " minus ",
+            });
             t = MonthDay.Replace(t, m => Ordinal(Cardinal(int.Parse(m.Groups[1].Value))));
             t = Year.Replace(t, m => YearOf(m.Groups[1].Value) + (m.Groups[3].Success ? " to " + YearOf(m.Groups[3].Value) : ""));
             t = Decade.Replace(t, m => m.Groups[2].Value switch
@@ -96,20 +110,12 @@ namespace TensorSharp.Models.Audio
             t = Dotted.Replace(t, m => string.Join(" dot ", m.Value.Split('.').Select(part => Cardinal(int.Parse(part)))));
             t = Fraction.Replace(t, PartOf);
             t = Attached.Replace(t, " ");
-            t = Sign.Replace(t, m => m.Groups[1].Value switch
+            t = Degrees.Replace(t, m => (m.Groups[1].Value + m.Groups[2].Value) switch
             {
-                "×" or "x" or "X" => " times ",
-                "÷" => " divided by ",
-                "=" => " equals ",
-                "+" => " plus ",
-                _ => " minus ",
-            });
-            t = Degrees.Replace(t, m => m.Groups[1].Value switch
-            {
-                "C" => " degrees Celsius",
-                "F" => " degrees Fahrenheit",
+                "C" or "℃" => " degrees Celsius",
+                "F" or "℉" => " degrees Fahrenheit",
                 _ => " degrees",
-            });
+            } + (m.Groups[3].Success ? " " : ""));
             t = Number.Replace(t, m =>
             {
                 string digits = m.Groups[2].Value.Replace(",", "");
@@ -143,7 +149,8 @@ namespace TensorSharp.Models.Audio
             int hour = int.Parse(m.Groups[1].Value), minute = int.Parse(m.Groups[2].Value), second = m.Groups[3].Success ? int.Parse(m.Groups[3].Value) : 0;
             string said = hour is 0 or 24 && minute == 0 ? "midnight" : Cardinal(hour) + (minute == 0 ? m.Groups[4].Success ? "" : hour > 12 ? " hundred hours" : " o'clock"
                 : minute < 10 ? " oh " + Ones[minute] : " " + Cardinal(minute));
-            return second == 0 ? said : said + " and " + Cardinal(second) + (second == 1 ? " second" : " seconds");
+            if (second > 0) said += " and " + Cardinal(second) + (second == 1 ? " second" : " seconds");
+            return m.Groups[4].Success && !char.IsWhiteSpace(m.Groups[4].Value[0]) ? said + " " : said;
         }
 
         private static string SumOfMoney(Match m)
@@ -174,12 +181,16 @@ namespace TensorSharp.Models.Audio
             return small == null ? large : units == 0 ? small : large + " and " + small;
         }
 
-        /// <summary>1/2 -> one half, 2 3/4 -> two and three quarters; 24/7 -> twenty-four seven.</summary>
+        private static bool IsLess(string one, string other)
+            => decimal.TryParse(one, NumberStyles.Number, CultureInfo.InvariantCulture, out decimal a) && decimal.TryParse(other, NumberStyles.Number, CultureInfo.InvariantCulture, out decimal b) && a < b;
+
+        /// <summary>1/2 -> one half, 2 3/4 -> two and three quarters, 120/80 -> one hundred twenty over eighty; 24/7 -> twenty-four seven, 9/11, 60/40.</summary>
         private static string PartOf(Match m)
         {
             int part = int.Parse(m.Groups[2].Value), whole = int.Parse(m.Groups[3].Value);
             string before = m.Groups[1].Success ? Cardinal(int.Parse(m.Groups[1].Value)) + (part < whole ? " and " : " ") : "";
-            if (part == 0 || part >= whole) return before + Cardinal(part) + " " + Cardinal(whole);
+            if (part == 0 || part == whole || part + whole == 100 && part > whole || (part, whole) is (24, 7) or (9, 11)) return before + Cardinal(part) + " " + Cardinal(whole);
+            if (part > whole) return before + Cardinal(part) + " over " + Cardinal(whole);
             string name = whole switch { 2 => "half", 4 => "quarter", _ => Ordinal(Cardinal(whole)) };
             return before + Cardinal(part) + " " + (part == 1 ? name : name + "s");
         }

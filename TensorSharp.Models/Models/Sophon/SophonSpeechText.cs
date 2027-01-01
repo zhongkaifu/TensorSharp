@@ -323,6 +323,18 @@ namespace TensorSharp.Models.Sophon
                     if (at < 0) break;
                     rest = rest[at..];
                 }
+                if (rest[0] == '*')
+                {
+                    int marks = rest.IndexOfAnyExcept('*') is > 0 and var n ? n : rest.Length;
+                    ReadOnlySpan<char> behind = rest[marks..];
+                    if (marks == 1 && behind.Trim(' ').IsEmpty && !final) break;
+                    // 12 * 4 and 12*4 are sums.
+                    bool spaced = said.Length > 1 && said[^1] == ' ';
+                    if (marks == 1 && said.Length > (spaced ? 1 : 0) && char.IsAsciiDigit(said[spaced ? ^2 : ^1]) && (spaced ? behind is [' ', >= '0' and <= '9', ..] : behind is [>= '0' and <= '9', ..]))
+                        Say("×", said, open);
+                    rest = behind;
+                    continue;
+                }
                 char close = rest[0] switch { '[' => ']', '<' => '>', '(' => ')', '（' => '）', '【' => '】', _ => '\0' };
                 int end = close == '\0' ? -1 : rest[..Math.Min(rest.Length, LongestTag + 1)].IndexOf(close);
                 if (end < 0)
@@ -336,11 +348,22 @@ namespace TensorSharp.Models.Sophon
                     rest = rest[1..];
                     continue;
                 }
+                if (IsAreaCode(rest[1..end]))
+                {
+                    // (415) 555-2671 is 415-555-2671.
+                    ReadOnlySpan<char> number = rest[(end + 1)..].TrimStart(' ');
+                    if (number.IsEmpty && !final) break;
+                    if (!number.IsEmpty && char.IsAsciiDigit(number[0])) Say(string.Concat(rest[1..end], "-"), said, open);
+                    rest = number.IsEmpty || !char.IsAsciiDigit(number[0]) ? rest[(end + 1)..] : number;
+                    continue;
+                }
                 if (rest[0] is '[' or '<') Tag(rest[..(end + 1)].ToString(), said, open);
                 rest = rest[(end + 1)..];
             }
             return Closed(said, open, final);
         }
+
+        private static bool IsAreaCode(ReadOnlySpan<char> aside) => !aside.ContainsAnyExceptInRange('0', '9') && (aside.Length == 3 || aside.Length == 4 && aside[0] == '0');
 
         private static readonly System.Buffers.SearchValues<char> s_marks = System.Buffers.SearchValues.Create("[<(（【*#`");
 

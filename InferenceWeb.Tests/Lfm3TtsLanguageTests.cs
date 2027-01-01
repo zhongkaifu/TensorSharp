@@ -113,6 +113,14 @@ public sealed class Lfm3TtsLanguageTests
     [InlineData("1+1=2", "一加一等于二")]
     [InlineData("a != b，x ≈ 3.5", "a 不等于 b，x 约等于 三点五")]
     [InlineData("C++语言", "C++语言")]
+    [InlineData("15 - 7 + 3 = 11，3+15-7，3-5=-2，用12 - 5", "十五减七加三 等于 十一，三加十五减七，三减五等于负二，用十二减五")]
+    [InlineData("3 - 5天，10:00 - 11:30，10%-20%，20℃-30℃，¥100-¥200", "三到五天，十点到十一点三十分，百分之十到百分之二十，二十摄氏度到三十摄氏度，一百元到二百元")]
+    [InlineData("3月-5月，10点-12点，3个月-5个月，第2号—5号", "三月到五月，十点到十二点，三个月到五个月，第二号到五号")]
+    [InlineData("气温从-5℃升到3℃，今天-5度，最低-5度，降到-10°C", "气温从负五摄氏度升到三摄氏度，今天负五度，最低负五度，降到负十摄氏度")]
+    [InlineData("方案-2，GPT-4", "方案-二，GPT-四")]
+    [InlineData("100/4=25，所以100/4是25，24/7，50/50，3/4", "一百除以四等于二十五，所以一百除以四是二十五，二十四/七，五十/五十，四分之三")]
+    [InlineData("请拨打110，打120，打100分，打110个电话，拨打12306", "请拨打一一零，打一二零，打一百分，打一百一十个电话，拨打一二三零六")]
+    [InlineData("电话021 12345678", "电话零二一，一二三四五六七八")]
     public void ChineseNumeralsAreReadAsMandarinSaysThem(string text, string read)
         => Assert.Equal(read, ChineseNumberReading.Read(text));
 
@@ -149,6 +157,19 @@ public sealed class Lfm3TtsLanguageTests
     [InlineData("The score is 3:1, not 10:9.", "The score is three to one, not ten to nine.")]
     [InlineData("5km, 16GB, 4K, 5G, 3x", "five km, sixteen GB, four K, 5G, three x")]
     [InlineData("Version 3.2.1, room 007", "Version three dot two dot one, room zero zero seven")]
+    // A dash is "minus" in a sum, else "to".
+    [InlineData("10:00 - 11:30, 3 - 5 days, 10% - 20%, 10%–20%", "ten o'clock to eleven thirty, three to five days, ten percent to twenty percent, ten percent to twenty percent")]
+    [InlineData("From 1999 - 2003, $5–$10, 21-15", "From nineteen ninety-nine to two thousand three, five dollars to ten dollars, twenty-one to fifteen")]
+    [InlineData("15-7+3=11, 15 - 7 + 3, 3+15-7, 20 - 5 - 3", "fifteen minus seven plus three equals eleven, fifteen minus seven plus three, three plus fifteen minus seven, twenty minus five minus three")]
+    [InlineData("3-5+ years, 3-5 x 10", "three to five+ years, three to five times ten")]
+    [InlineData("−5 °C, –5, 3 − 5 = −2, 3 - 5 = -2", "minus five degrees Celsius, minus five, three minus five equals minus two, three minus five equals minus two")]
+    [InlineData("100/4 = 25, 100 / 4 = 25, So 100/4 is 25.", "one hundred divided by four equals twenty-five, one hundred divided by four equals twenty-five, So one hundred over four is twenty-five.")]
+    [InlineData("1/2 + 1/4 = 3/4, 120/80, 60/40, 20/20, 9/11", "one half plus one quarter equals three quarters, one hundred twenty over eighty, sixty forty, twenty twenty, nine eleven")]
+    [InlineData("You can reach us at 555-1234. 300-2000, call 300-2000", "You can reach us at five five five, one two three four. three hundred to two thousand, call three zero zero, two zero zero zero")]
+    [InlineData("Call 911. Dial 110 now. Call 100 people.", "Call nine one one. Dial one one zero now. Call one hundred people.")]
+    [InlineData("2 × $5 = $10, $5 + $3", "two times five dollars equals ten dollars, five dollars plus three dollars")]
+    [InlineData("5:30pm, 9:00am, 5:30 pm", "five thirty pm, nine am, five thirty pm")]
+    [InlineData("20° outside, 90°. 25℃", "twenty degrees outside, ninety degrees. twenty-five degrees Celsius")]
     // Numbers inside words, and text without digits, as they are.
     [InlineData("Use mp3 or x86 in 3D.", "Use mp3 or x86 in 3D.")]
     [InlineData("No digits here.", "No digits here.")]

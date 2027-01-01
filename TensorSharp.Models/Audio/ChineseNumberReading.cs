@@ -18,7 +18,7 @@ namespace TensorSharp.Models.Audio
     /// (百分之五十), fractions (1/3 -> 三分之一), currency signs (¥ $ € £), decimals (三点一四), thousands separators, ranges
     /// (1-5 -> 一到五), "2" before a measure word (两个; 第2个 stays 第二个), plain integers (一万零五; codes, telephone numbers and runs of
     /// 10 digits or more digit by digit, unless their thousands are marked or they are round), degrees, a leading minus and the arithmetic signs (25 × 3 = 75 -> 二十五乘三等于七十五;
-    /// 1+1 -> 一加一). Text without digits or signs is returned as it is.
+    /// 1+1 -> 一加一; 15 - 7 + 3 -> 十五减七加三, 100/4 -> 一百除以四). Text without digits or signs is returned as it is.
     /// </summary>
     public static class ChineseNumberReading
     {
@@ -28,24 +28,26 @@ namespace TensorSharp.Models.Audio
         private static readonly Regex Measure = new(@"\G(?:[个只位本件条张天杯种份双台辆块人家点岁周名样句步页层门所座节套颗小公倍千万亿元毛角米厘毫升克斤吨尺寸秒口部款项轮场段篇封组队对批圈片粒勺碗盘瓶盒包袋箱顿道棵朵匹头根支把副幅架艘栋间处边侧端遍趟]|年(?!级)|次(?![方函])|分(?!之))", RegexOptions.Compiled);
 
         private static readonly Regex Date = new(@"(?<!\d)(\d{4})[ \t]*[-/.年][ \t]*(\d{1,2})[ \t]*[-/.月][ \t]*(\d{1,2})(?!\d)[ \t]*日?", RegexOptions.Compiled);
-        private static readonly Regex Year = new(@"(?<!\d)(\d{4})(?=[ \t]*(?:到[ \t]*\d{4}[ \t]*)?年)", RegexOptions.Compiled);
+        private static readonly Regex Year = new(@"(?<!\d)(\d{4})(?=[ \t]*(?:[到至][ \t]*\d{4}[ \t]*)?年)", RegexOptions.Compiled);
         private static readonly Regex Born = new(@"(?<!\d)([015-9][05])(?=后)", RegexOptions.Compiled);
-        private static readonly Regex Telephone = new(@"(?<![\d-])(?:\+\d{1,3}(?:[- ]?\d{2,5}){2,5}|\d{3,4}-\d{7,8}|\d{3}[- ]\d{3,4}[- ]\d{4})(?![\d-])", RegexOptions.Compiled);
+        private static readonly Regex Telephone = new(@"(?<![\d-])(?:\+\d{1,3}(?:[- ]?\d{2,5}){2,5}|\d{3,4}-\d{7,8}|0\d{2,3} \d{7,8}|\d{3}[- ]\d{3,4}[- ]\d{4})(?![\d-])", RegexOptions.Compiled);
         // What names a thing: 订单号是1806, 验证码：384756 (5月1号1000人 does not).
         private static readonly Regex Code = new(@"(?<=(?<!\d\s*)[号码话](?:[是为:：]|\s)*)\d{4,}(?![\d.,，]*\d)", RegexOptions.Compiled);
+        // 拨打12345, 打110 (not 打100分).
+        private static readonly Regex Dialled = new(@"(?<=(?:拨打?|热线|呼叫)(?:电话|号码)?(?:[是为:：]|\s)*)\d{3,5}(?![\d.,，]*\d|\s*[个次元块人分])|(?<=[打叫]\s*)1\d\d(?![\d.,，]*\d|\s*[个次元块人分下])", RegexOptions.Compiled);
         private static readonly Regex Time = new(@"(?<![\d.:：])([01]?\d|2[0-4])[:：]([0-5]\d)(?:[:：]([0-5]\d))?(?![\d.:：])", RegexOptions.Compiled);
         private static readonly Regex Score = new(@"(?<=\d)[ \t]*[:：][ \t]*(?=\d)", RegexOptions.Compiled);
-        private static readonly Regex Fraction = new(@"(?<![\d/.])(\d{1,4}) ?/ ?(\d{1,4})(?![\d/.])", RegexOptions.Compiled);
+        private static readonly Regex Fraction = new(@"(?<![\d/.])(\d{1,4}) ?/ ?(\d{1,4})(?![\d/]|\.\d)(?=([ \t]*[=≈])?)", RegexOptions.Compiled);
         private static readonly Regex Percent = new(@"(\d+(?:\.\d+)?)[ \t]*[%％]", RegexOptions.Compiled);
         private static readonly Regex Currency = new(@"(US|HK)?([¥￥$€£])[ \t]*(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)[ \t]*([百千万亿]*)", RegexOptions.Compiled);
         private static readonly Regex Grouped = new(@"(?<![\d.])\d{1,3}(?:,\d{3})+(?![\d,])", RegexOptions.Compiled);
-        private static readonly Regex Range = new(@"(?<=\d)[ \t]*[-~～—–][ \t]*(?=\d)", RegexOptions.Compiled);
+        // A dash between two numbers, also behind a unit (10%, 3月, 5km-10km) and before a currency's sign or a minus. Words that say where something is end in no unit: 降到-5度.
+        private static readonly Regex Dash = new(@"(?<=\d(?:[ \t]*(?:[%％]|°[CF]?|[℃℉])|[\u4E00-\u9FFF]{1,3}(?<![是为到至约于温达从在低高有了降升]))?)[ \t]*[-−~～—–][ \t]*(?=[-−–]?(?:US|HK)?[¥￥$€£]?\d)|(?<=\d ?([A-Za-z]{1,4}))[ \t]*[-−~～—–][ \t]*(?=\d[\d.,]* ?\1(?![A-Za-z]))", RegexOptions.Compiled);
         private static readonly Regex Decimal = new(@"(?<![\d.])(\d+)\.(\d+)(?![\d.])", RegexOptions.Compiled);
         private static readonly Regex Integer = new(@"\d+", RegexOptions.Compiled);
         private static readonly Regex Dots = new(@"(?<=\d)\.(?=\d)", RegexOptions.Compiled);
-        private static readonly Regex Minus = new(@"(?<=\d)[ \t]*(?:−|-(?=[ \t]*\d+(?:\.\d+)?[ \t]*=))[ \t]*(?=\d)", RegexOptions.Compiled);
         private static readonly Regex Times = new(@"(?<=\d)[ \t]*[xX][ \t]*(?=\d)", RegexOptions.Compiled);
-        private static readonly Regex Below = new(@"(?<=^|[\s，。：:（(是为到至约于温达])[-−](?=\d)", RegexOptions.Compiled);
+        private static readonly Regex Below = new(@"(?<=^|[\s，。、；：:（(=是为到至约于温达从在低高有了])[-−–](?=[¥￥$€£]?\d)|(?<=[\u4E00-\u9FFF])[-−–](?=\d+(?:\.\d+)?(?:[ \t]*[到至][ \t]*[-−–]?\d+(?:\.\d+)?)?[ \t]*(?:[°℃℉度]|摄氏|华氏))", RegexOptions.Compiled);
 
         /// <summary><paramref name="text"/> with its numerals read out in Chinese (full-width digits included).</summary>
         public static string Read(string text)
@@ -58,12 +60,13 @@ namespace TensorSharp.Models.Audio
             t = Date.Replace(t, m => DigitByDigit(m.Groups[1].Value) + "年" + Number(int.Parse(m.Groups[2].Value).ToString()) + "月" +
                 Number(int.Parse(m.Groups[3].Value).ToString()) + "日");
             t = Telephone.Replace(t, m => string.Join("，", Regex.Matches(m.Value, @"\d+").Select(g => DigitByDigit(g.Value))));
-            t = Minus.Replace(t, "减");
-            t = Range.Replace(t, "到");
+            string sum = t;
+            t = Dash.Replace(t, m => SpokenNumbers.IsMinus(sum, m.Index, m.Index + m.Length, out _) ? "减" : "到");
             t = Below.Replace(t, "负");
             t = Year.Replace(t, m => DigitByDigit(m.Groups[1].Value));
             t = Born.Replace(t, m => DigitByDigit(m.Value));
             t = Code.Replace(t, m => DigitByDigit(m.Value));
+            t = Dialled.Replace(t, m => DigitByDigit(m.Value));
             t = Time.Replace(t, m =>
             {
                 int hour = int.Parse(m.Groups[1].Value), minute = int.Parse(m.Groups[2].Value);
@@ -74,7 +77,8 @@ namespace TensorSharp.Models.Audio
             t = Score.Replace(t, "比");
             t = Percent.Replace(t, m => "百分之" + Value(m.Groups[1].Value));
             t = Fraction.Replace(t, m => int.Parse(m.Groups[1].Value) is var part && int.Parse(m.Groups[2].Value) is var whole && part > 0 && part < whole
-                ? Number(whole.ToString()) + "分之" + Number(part.ToString()) : m.Value);
+                ? Number(whole.ToString()) + "分之" + Number(part.ToString())
+                : m.Groups[3].Success || whole > 1 && part % whole == 0 && part != whole ? m.Groups[1].Value + "除以" + m.Groups[2].Value : m.Value);
             t = Currency.Replace(t, m => (m.Groups[3].Value == "2" ? "两" : Value(m.Groups[3].Value)) + m.Groups[4].Value + m.Groups[2].Value switch
             {
                 "$" => m.Groups[1].Value == "HK" ? "港元" : "美元",

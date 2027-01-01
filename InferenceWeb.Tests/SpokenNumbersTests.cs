@@ -29,6 +29,33 @@ public sealed class SpokenNumbersTests
     [InlineData("大约5GB，用GPT-4处理MP3。", "大约五GB，用GPT-四处理MP三。")]
     [InlineData("3 x 4 = 12个", "三乘四 等于 十二个")]
     [InlineData("他<strong>240</strong>元，<strong>15</strong> dollars", "他<strong>二百四十</strong>元，<strong>fifteen</strong> dollars")]
+    // A unit's letters and a name in a formula are no words of a language.
+    [InlineData("北京今天多云，25°C，东北风3级。", "北京今天多云，二十五摄氏度，东北风三级。")]
+    [InlineData("重量，5kg。", "重量，五kg。")]
+    [InlineData("所以x=5。", "所以x=五。")]
+    [InlineData("It weighs 5 kg, x = 5.", "It weighs five kg, x = five.")]
+    [InlineData("25°C and sunny.", "twenty-five degrees Celsius and sunny.")]
+    [InlineData("时速120 km/h，很快。", "时速一百二十 km/h，很快。")]
+    // What a dash and a slash are is known from what stands beside them.
+    [InlineData("15 - 7 + 3 = 11。", "十五减七加三 等于 十一。")]
+    [InlineData("It is 15 - 7 + 3 = 11.", "It is fifteen minus seven plus three equals eleven.")]
+    [InlineData("从3月-5月，气温10%-20%，今天-5度", "从三月到五月，气温百分之十到百分之二十，今天负五度")]
+    [InlineData("It costs $5–$10, or 10%–20% of 100/4 = 25.", "It costs five dollars to ten dollars, or ten percent to twenty percent of one hundred divided by four equals twenty-five.")]
+    [InlineData("From 10:00 - 11:30 and 3 - 5 days.", "From ten o'clock to eleven thirty and three to five days.")]
+    [InlineData("It was −5 °C, and 3 − 5 = −2.", "It was minus five degrees Celsius, and three minus five equals minus two.")]
+    [InlineData("That is 2 × $5 = $10, and 3 x -2 = -6.", "That is two times five dollars equals ten dollars, and three times minus two equals minus six.")]
+    [InlineData("所以15-7+3=11，3+5=8。", "所以十五减七加三等于十一，三加五等于八。")]
+    [InlineData("It is 15-7+3=11, and 3+5=8.", "It is fifteen minus seven plus three equals eleven, and three plus five equals eight.")]
+    [InlineData("It is 10% - 20% off, $5 – $10.", "It is ten percent to twenty percent off, five dollars to ten dollars.")]
+    [InlineData("Open 9:00 AM - 5:00 PM, 9am-5pm, 9:30am–5:30pm.", "Open nine AM to five PM, nine am to five pm, nine thirty am to five thirty pm.")]
+    [InlineData("It is 5km-10km, or 5 kg - 3 cats.", "It is five km to ten km, or five kg - three cats.")]
+    [InlineData("跑5km-10km，约10% - 20%，¥100 - ¥200", "跑五km到十km，约百分之十 到百分之二十，一百元到二百元")]
+    [InlineData("从2020至2025年，今天-5到3度，明天-5至-2℃，3 到 5个", "从二零二零至二零二五年，今天负五到三度，明天负五至负二摄氏度，三 到 五个")]
+    [InlineData("今晚-5℃~-2℃，明天-5 ~ -2℃。", "今晚负五摄氏度到负二摄氏度，明天负五到负二摄氏度。")]
+    [InlineData("It is -5°C~-2°C, or −5 to −2.", "It is minus five degrees Celsius to minus two degrees Celsius, or minus five to minus two.")]
+    [InlineData("It takes 2h30m and costs -$5.", "It takes two h thirty m and costs minus five dollars.")]
+    [InlineData("风速，3m/s，欠了-¥5", "风速，三m/s，欠了负五元")]
+    [InlineData("请打110，或者打021 12345678。", "请打一一零，或者打零二一，一二三四五六七八。")]
     // By itself between two marks: as what is before it, or else behind it.
     [InlineData("价格：15。", "价格：十五。")]
     [InlineData("1. 打开设置\n2. 点击", "一. 打开设置\n二. 点击")]
@@ -109,7 +136,7 @@ public sealed class SpokenNumbersTests
         string[] bits =
         {
             "1", "2", "15", "2027", "300", "0", ",", ".", ":", "-", "/", " ", " ", "，", "。", "年", "月", "日", "个", "小时", "分之", "%", "$", "¥", "°C", " x ", "×", "=", " = ", "+", "!", "!=", "第",
-            "US$", "HK", "I", " US", "$", "1,234,567,890", "１", "٣", "Es gibt ", " Äpfel", "und ", " le", " the", "号码是", "价格", "元", "万", "January ", " January", "in ", " apples", " million", " p.m.", "am", "s", "th", "km", "the ", "order ", "GPT-", "です", "<strong>", "</strong>", "\n", " to ", "(", ")", "–", "℃", "?",
+            "US$", "HK", "I", " US", "$", "–", "~", "−", " - ", "kg", "km/h", "°", "x=", "100/4", "(", ")", "天", "度", "从", "打", "call ", " C", "~-", " – ", "到", "至", "am", " PM", "km-", "m/s", "y=", "-$", "-¥", "1,234,567,890", "１", "٣", "Es gibt ", " Äpfel", "und ", " le", " the", "号码是", "价格", "元", "万", "January ", " January", "in ", " apples", " million", " p.m.", "am", "s", "th", "km", "the ", "order ", "GPT-", "です", "<strong>", "</strong>", "\n", " to ", "(", ")", "–", "℃", "?",
         };
         var rng = new Random(11);
         for (int i = 0; i < 40_000; i++)
