@@ -42,11 +42,12 @@ public sealed class ComputerServerTests : IDisposable
         try { Directory.Delete(_root, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
     }
 
-    private ComputerServer Server(IDesktop desktop) => new(desktop, _log, Path.Combine(_root, "state", "computer.lock"), TimeSpan.FromMilliseconds(1))
-    {
-        DocumentFolders = [Path.Combine(_root, "home"), Path.Combine(_root, "home", "Desktop"), "", Path.Combine(_root, "home", "Desktop")],
-        Own = _own,
-    };
+    private ComputerServer Server(IDesktop desktop, Func<string, IEnumerable<string>>? entries = null, double patience = 60) =>
+        new(desktop, _log, Path.Combine(_root, "state", "computer.lock"), TimeSpan.FromMilliseconds(1))
+        {
+            DocumentFolders = [Path.Combine(_root, "home"), Path.Combine(_root, "home", "Desktop"), "", Path.Combine(_root, "home", "Desktop")],
+            EntriesOf = entries ?? Directory.EnumerateFileSystemEntries, FolderPatience = TimeSpan.FromSeconds(patience), Own = _own,
+        };
 
     private async Task<(string Text, bool Ok)> Call(string tool, object? arguments = null, CancellationToken cancellationToken = default)
     {
@@ -424,7 +425,7 @@ public sealed class ComputerServerTests : IDisposable
         foreach ((string given, string found) in new[] { ("letter.txt", letter), ("Desktop/letter.txt", letter), ("~/papers/plan.txt", plan), ("papers/plan.txt", plan) })
         {
             _desktop.Done.Clear();
-            Assert.StartsWith("Opened Editor.\n", await Ok("open_app", new { name = "Editor", file = given }), StringComparison.Ordinal);
+            Assert.StartsWith($"Opened Editor with {found}.\n", await Ok("open_app", new { name = "Editor", file = given }), StringComparison.Ordinal);
             Assert.Equal("open /bin/editor " + found, _desktop.Done.Single());
         }
         Assert.Contains("There is no file 'plan.txt' in the user's home folder", await Refused("open_app", new { name = "Editor", file = "plan.txt" }));
@@ -449,7 +450,7 @@ public sealed class ComputerServerTests : IDisposable
         foreach ((string given, string found) in new[] { ("notes", notes), ("~/notes", notes), (Path.Combine(home, "notes"), notes), ("shopping list", list), ("会议记录", minutes) })
         {
             _desktop.Done.Clear();
-            Assert.StartsWith("Opened Editor.\n", await Ok("open_app", new { name = "Editor", file = given }), StringComparison.Ordinal);
+            Assert.StartsWith($"Opened Editor with {found}.\n", await Ok("open_app", new { name = "Editor", file = given }), StringComparison.Ordinal);
             Assert.Equal("open /bin/editor " + found, _desktop.Done.Single());
         }
         Assert.Contains("There is no file 'note' in the user's home folder", await Refused("open_app", new { name = "Editor", file = "note" }));
@@ -457,6 +458,54 @@ public sealed class ComputerServerTests : IDisposable
         Assert.Contains("only open documents", await Refused("open_app", new { name = "Editor", file = "run" }));
         File.WriteAllText(Path.Combine(desk, "Notes.md"), "");
         Assert.Contains($"There are several: {notes}, {Path.Combine(desk, "Notes.md")}.", await Refused("open_app", new { name = "Editor", file = "notes" }));
+    }
+
+    /// <summary>A Mac lets a program that looks into the user's desktop wait until the user has said whether it may, and they may be out.</summary>
+    [Fact]
+    public async Task AFolderThatTheUserIsAskedAboutHoldsNoCall()
+    {
+        string home = Path.Combine(_root, "home"), desk = Path.Combine(home, "Desktop"), notes = Path.Combine(home, "notes.txt");
+        Directory.CreateDirectory(desk);
+        File.WriteAllText(notes, "");
+        File.WriteAllText(Path.Combine(desk, "plan.txt"), "");
+        int opened = 0;
+        _desktop.React = done => _desktop.Apps[0] = _desktop.Apps[0] with { Windows = [_desktop.Editor with { Title = $"{++opened} - Editor" }] };
+        using var answered = new ManualResetEventSlim();
+        using var asked = new SemaphoreSlim(0);
+        IEnumerable<string> Entries(string folder)
+        {
+            if (folder == desk)
+            {
+                asked.Release();
+                answered.Wait();
+            }
+            return Directory.EnumerateFileSystemEntries(folder);
+        }
+        static async Task<string> Open(ComputerServer server, string file, CancellationToken cancellationToken = default) =>
+            (string)(await server.CallToolAsync("open_app", JsonSerializer.SerializeToElement(new { name = "Editor", file }), "chat", cancellationToken))["content"]![0]!["text"]!;
+        try
+        {
+            using (ComputerServer server = Server(_desktop, Entries, patience: 1))
+            {
+                Assert.StartsWith($"Opened Editor with {notes}. Not every folder has been searched. The system may be asking the user", await Open(server, "notes"), StringComparison.Ordinal);
+                Assert.Contains("'plan' has not been found yet. The system may be asking the user", await Open(server, "plan"));
+            }
+            using (ComputerServer server = Server(_desktop, Entries))
+            using (var stop = new CancellationTokenSource())
+            {
+                while (asked.Wait(0)) { }
+                Task<string> opens = Open(server, "plan", stop.Token);
+                Assert.True(await asked.WaitAsync(TimeSpan.FromSeconds(30)));
+                stop.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => opens.WaitAsync(TimeSpan.FromSeconds(30)));
+                answered.Set();
+                Assert.Contains("plan.txt", await Open(server, "plan"));
+            }
+        }
+        finally
+        {
+            answered.Set();
+        }
     }
 
     [Fact]

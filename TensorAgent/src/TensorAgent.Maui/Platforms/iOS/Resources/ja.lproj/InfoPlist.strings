@@ -2,3 +2,6 @@
 "NSMicrophoneUsageDescription" = "TensorAgent は、デバイス上のモデルとの通話、メッセージの音声入力、音声の添付のためにマイクを使用します。";
 "NSPhotoLibraryUsageDescription" = "TensorAgent は、会話に添付するために選択した写真と動画を読み取ります。";
 "NSSpeechRecognitionUsageDescription" = "TensorAgent は、音声入力を文字に起こしてメッセージ欄に入力します。";
+"NSDesktopFolderUsageDescription" = "名前でファイルを開くようエージェントに頼むと、TensorAgent はここでファイルを探します。";
+"NSDocumentsFolderUsageDescription" = "名前でファイルを開くようエージェントに頼むと、TensorAgent はここでファイルを探します。";
+"NSDownloadsFolderUsageDescription" = "名前でファイルを開くようエージェントに頼むと、TensorAgent はここでファイルを探します。";

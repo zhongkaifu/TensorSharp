@@ -66,6 +66,13 @@
 	<string>TensorAgent reads photos and videos you choose to attach to a conversation.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>TensorAgent transcribes your dictation into the message box.</string>
+	<!-- The computer server finds a document of the user's by its name. -->
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>TensorAgent looks here for a file when you ask the agent to open it by its name.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>TensorAgent looks here for a file when you ask the agent to open it by its name.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>TensorAgent looks here for a file when you ask the agent to open it by its name.</string>
 
 	<!-- No App Sandbox, deliberately. Entitlements.plist grants the JIT permission for
 	     Developer ID builds using the hardened runtime. The

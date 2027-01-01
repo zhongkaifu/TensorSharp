@@ -556,6 +556,15 @@ public sealed class ComputerMacTests
     }
 
     [MacFact]
+    public void AKeySaysOfWhatKindItIs_NotTheOneBeforeIt()
+    {
+        const ushort A = 0, ArrowLeft = 123, Delete = 117, Enter = 36;
+        const ulong BesideTheLetters = 0x800000, OfTheNumberPad = 0x200000;
+        var keys = new MacEvents();  // nothing is pressed
+        Assert.Equal([0, BesideTheLetters | OfTheNumberPad, BesideTheLetters, 0, 0], new[] { A, ArrowLeft, Delete, Enter, A }.Select(keys.KindOf));
+    }
+
+    [MacFact]
     public unsafe void ABlockIsCalledAsAFrameworkCallsIt()
     {
         IntPtr array = MacNative.CreateArray(Enumerable.Range(0, 5).Select(i => MacNative.CreateString("item " + i)).ToArray());

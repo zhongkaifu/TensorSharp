@@ -2,3 +2,6 @@
 "NSMicrophoneUsageDescription" = "TensorAgent 使用麦克风与设备上的模型通话、听写消息和附加音频。";
 "NSPhotoLibraryUsageDescription" = "TensorAgent 读取你选择附加到对话的照片和视频。";
 "NSSpeechRecognitionUsageDescription" = "TensorAgent 将你的听写内容转写到消息框中。";
+"NSDesktopFolderUsageDescription" = "当你让智能体按名称打开文件时，TensorAgent 会在这里查找。";
+"NSDocumentsFolderUsageDescription" = "当你让智能体按名称打开文件时，TensorAgent 会在这里查找。";
+"NSDownloadsFolderUsageDescription" = "当你让智能体按名称打开文件时，TensorAgent 会在这里查找。";

@@ -9,6 +9,7 @@
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the BSD-3-Clause License for more details.
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -372,7 +373,10 @@ namespace TensorSharp.AgentHost.Computer
         private string OpenApp(Call call)
         {
             string name = call.Required("name");
-            string? file = DocumentPath(call.String("file"));
+            string? given = call.String("file")?.Trim();
+            (string? file, bool searched) = Document(given, call.Cancel);
+            // Where it was found, for a user who has two of that name, and a folder that could not be looked into.
+            string document = (file == given ? "" : $" with {file}") + "." + (searched ? "" : " Not every folder has been searched. " + FoldersWait);
             IReadOnlyList<DesktopApp> before = Running(call);
             DesktopApp? running = Match(before, name, app => app.Ids.Prepend(app.Name));
             if (running != null && file == null)
@@ -396,7 +400,7 @@ namespace TensorSharp.AgentHost.Computer
                 Pause(call, 2);
                 IReadOnlyList<DesktopApp> now = Running(call);
                 DesktopApp? opened = now.FirstOrDefault(app => Same(chosen, app) && app.Windows.Any(window => known.GetValueOrDefault(window.Handle) != window.Title));
-                string done = $"Opened {chosen.Name}.";
+                string done = $"Opened {chosen.Name}{document}";
                 if (opened == null && clock.Elapsed.TotalSeconds > 5)
                 {
                     // The window may be of another name than the menu's, or the program had nothing new to show.
@@ -420,34 +424,58 @@ namespace TensorSharp.AgentHost.Computer
             Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads"),
         ];
 
-        private string? DocumentPath(string? file)
+        /// <summary>How long each of those folders may take to answer. A Mac asks the user before a program looks into some of them, and lets the program wait until they have answered.</summary>
+        internal TimeSpan FolderPatience { get; init; } = TimeSpan.FromSeconds(15);
+
+        internal Func<string, IEnumerable<string>> EntriesOf { get; init; } = Directory.EnumerateFileSystemEntries;
+
+        private const string FoldersWait = "The system may be asking the user, on the screen of this computer, whether this program may look into their folders. Tell them.";
+
+        /// <summary>The path of the document that is <paramref name="given"/>, and whether all folders it may be in were looked into.</summary>
+        private (string? Path, bool Searched) Document(string? given, CancellationToken cancellationToken)
         {
-            if (string.IsNullOrWhiteSpace(file))
-                return null;
-            string given = file.Trim();
+            if (string.IsNullOrEmpty(given))
+                return (null, true);
             bool whole = Path.IsPathRooted(given);
             string[] places = (whole ? [given] : given.StartsWith("~/", StringComparison.Ordinal) ? [Path.Combine(DocumentFolders[0], given[2..])]
                 : DocumentFolders.Where(folder => folder.Length > 0).Select(folder => Path.Combine(folder, given)))
                 .Select(Path.GetFullPath).Distinct().ToArray();
-            string[] found = places.Where(path => File.Exists(path) || Directory.Exists(path)).ToArray();
-            if (found.Length == 0)
-                found = places.SelectMany(NamedAlike).Distinct().ToArray();
-            if (found.Length == 0)
-                throw new ComputerException($"There is no file '{file}'" + (whole ? "." : " in the user's home folder, on their desktop or in their documents or downloads. Give its full path."));
+            // On a thread of its own, which such a folder may hold for longer than the call lasts.
+            var seen = new ConcurrentQueue<string>();
+            int answers = 0, before = -1;
+            Task search = Task.Factory.StartNew(() =>
+            {
+                foreach (string path in places.Where(path => File.Exists(path) || Directory.Exists(path)))
+                    seen.Enqueue(path);
+                foreach (string place in seen.IsEmpty ? places : [])
+                {
+                    foreach (string path in NamedAlike(place))
+                        seen.Enqueue(path);
+                    Interlocked.Increment(ref answers);
+                }
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            while (!search.Wait(FolderPatience, cancellationToken) && Volatile.Read(ref answers) is var now && now != before)
+                before = now;
+            bool searched = search.IsCompleted;
+            string[] found = seen.Distinct().ToArray();
             if (found.Length > 1)
                 throw new ComputerException($"There are several: {string.Join(", ", found)}. Give the full path of the one that is meant.");
-            return found[0];
+            if (found.Length == 1)
+                return (found[0], searched);
+            if (!searched)
+                throw new ComputerException($"'{given}' has not been found yet. {FoldersWait} Try again when they have answered.");
+            throw new ComputerException($"There is no file '{given}'" + (whole ? "." : " in the user's home folder, on their desktop or in their documents or downloads. Give its full path."));
         }
 
         /// <summary>What is in the folder of <paramref name="path"/> and has its name as people say one: notes.txt is "notes", and Shopping-List.md "shopping list".</summary>
-        private static IReadOnlyList<string> NamedAlike(string path)
+        private IReadOnlyList<string> NamedAlike(string path)
         {
             string key = Key(Path.GetFileName(path));
             if (key.Length == 0 || Path.GetDirectoryName(path) is not { Length: > 0 } folder)
                 return [];
             try
             {
-                return Directory.EnumerateFileSystemEntries(folder).Where(entry => Path.GetFileName(entry) is var name && name[0] != '.'
+                return EntriesOf(folder).Where(entry => Path.GetFileName(entry) is var name && name[0] != '.'
                     && (Key(name) == key || Key(Path.GetFileNameWithoutExtension(name)) == key)).Order(StringComparer.Ordinal).ToArray();
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

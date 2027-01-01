@@ -402,11 +402,11 @@ public sealed class ComputerSnapshotTests
 
     [Theory]
     [InlineData("TensorAgent", "ai.tensorsharp.tensoragent", "the program you are part of")]
-    [InlineData("SecurityAgent", "com.apple.SecurityAgent", "Only the user may use it")]
+    [InlineData("SecurityAgent", "com.apple.SecurityAgent", "Only the user may answer it")]
     [InlineData("loginwindow", "com.apple.loginwindow", "Only the user may use it")]
-    [InlineData("AuthorizationPromptService", "com.apple.tcc.AuthorizationPromptService", "Only the user may use it")]
+    [InlineData("AuthorizationPromptService", "com.apple.tcc.AuthorizationPromptService", "Only the user may answer it")]
     [InlineData("Passwords", "com.apple.Passwords", "Only the user may use it")]
-    [InlineData("PolicyKit", "polkit-gnome-authentication-agent-1", "Only the user may use it")]
+    [InlineData("PolicyKit", "polkit-gnome-authentication-agent-1", "Only the user may answer it")]
     [InlineData("pinentry", "pinentry-gtk-2", "Only the user may use it")]
     [InlineData("1Password", "com.1password.1password", "Only the user may use it")]
     [InlineData("Enpass", "enpass", "Only the user may use it")]
@@ -417,14 +417,30 @@ public sealed class ComputerSnapshotTests
     [InlineData("Strongbox", "com.markmcguill.strongbox.mac", "Only the user may use it")]
     [InlineData("Secrets", "org.gnome.World.Secrets", "Only the user may use it")]
     [InlineData("Passwords", "com.apple.Passwords.MenuBarExtra", "Only the user may use it")]
-    [InlineData("budgie-screensaver", "budgie-screensaver", "Only the user may use it")]
-    [InlineData("dde-lock", "dde-lock", "Only the user may use it")]
+    [InlineData("budgie-screensaver", "budgie-screensaver", "Only the user may answer it")]
+    [InlineData("dde-lock", "dde-lock", "Only the user may answer it")]
     public void SomeProgramsAreNotEvenLookedAt(string name, string id, string reason)
     {
         DesktopApp app = Program(name, id);
         Assert.Contains(reason, ComputerPolicy.Refusal(app, app.Windows[0], looking: true));
         Assert.Contains(reason, ComputerPolicy.Refusal(app, app.Windows[0], looking: false));
         Assert.Contains(reason, ComputerPolicy.Refusal(new InstalledApp(name, [id], "handle")));
+    }
+
+    /// <summary>Whether keys stay away from a program because of a dialog of the system's. Windows are owner:layer, from front to back: 11 is the program, 99 the dialog.</summary>
+    [Theory]
+    [InlineData("11:0 7:0", false)]
+    [InlineData("11:0 99:0 7:0", false)]  // behind the program's window: nobody has answered it yet
+    [InlineData("99:0 11:0 7:0", true)]
+    [InlineData("7:0 99:0 11:0", true)]
+    [InlineData("99:1000 11:0", true)]  // over all windows
+    [InlineData("11:3 99:0 11:0", true)]  // between the program's palette and its window
+    [InlineData("11:3 7:0 99:0", true)]  // a palette alone does not tell who has the keyboard
+    public void ADialogOfTheSystemKeepsTheKeysAway_OnlyInFrontOfTheProgram(string windows, bool away)
+    {
+        static DesktopApp Of(int pid) => new(pid == 99 ? "universalAccessAuthWarn" : "Editor", pid, [pid == 99 ? "com.apple.universalAccessAuthWarn" : "editor"], []);
+        var screen = windows.Split(' ').Select(window => window.Split(':')).Select(window => (Pid: int.Parse(window[0]), Layer: int.Parse(window[1])));
+        Assert.Equal(away ? "universalAccessAuthWarn" : null, ComputerPolicy.DialogOver(Of(11), screen, Of)?.Name);
     }
 
     [Theory]

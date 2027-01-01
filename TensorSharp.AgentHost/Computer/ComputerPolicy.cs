@@ -101,6 +101,14 @@ namespace TensorSharp.AgentHost.Computer
 
         public static bool IsLocker(DesktopApp app) => Matches(app, Lockers);
 
+        /// <summary>The system's dialog that may have the keyboard instead of <paramref name="app"/>: one in front of its windows. Behind them such a dialog gets no keys, and may
+        /// stand there for hours until the user answers it.</summary>
+        /// <param name="windows">Whose windows are on the screen, and in which layer, from front to back. What floats over all programs' windows is not in layer 0.</param>
+        /// <param name="program">The program with a process id.</param>
+        public static DesktopApp? DialogOver(DesktopApp app, IEnumerable<(int Pid, int Layer)> windows, Func<int, DesktopApp> program) =>
+            windows.TakeWhile(window => window.Pid != app.Pid || window.Layer != 0).Select(window => window.Pid).Distinct().Where(pid => pid != app.Pid)
+                .Select(program).FirstOrDefault(IsSystemDialog);
+
         public static string HostPage(string app) =>
             $"That window of {app} shows the page of the program you are part of. It is for the user only: ask them, or use another window.";
 
@@ -120,7 +128,9 @@ namespace TensorSharp.AgentHost.Computer
                 return $"{app.Name} is the program you are part of. Its windows, settings and questions are for the user only: ask them.";
             if (window != null && window.Title.StartsWith(HostPageTitle, StringComparison.Ordinal))
                 return HostPage(app.Name);
-            if (IsSystemDialog(app) || Matches(app, SecretKeepers) || app.Ids.Any(id => id.StartsWith("pinentry", StringComparison.OrdinalIgnoreCase)))
+            if (IsSystemDialog(app))
+                return $"The system asks for a password or a permission, in a window of {app.Name}. Only the user may answer it: tell them that it is there, and wait.";
+            if (Matches(app, SecretKeepers) || app.Ids.Any(id => id.StartsWith("pinentry", StringComparison.OrdinalIgnoreCase)))
                 return $"{app.Name} asks for or keeps passwords and permissions. Only the user may use it: ask them to do what it is needed for, and wait.";
             if (looking)
                 return null;

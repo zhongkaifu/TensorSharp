@@ -46,6 +46,10 @@ screenshots works without the second permission.
 Since macOS 27.3 you can allow single programs instead of all of them. This is the best way to limit what the model may
 use. If macOS asks you about a program while the model is using it, the tool waits up to 30 seconds for your answer.
 
+When a document is looked for by its name, macOS asks you once for each of the folders Desktop, Documents and Downloads
+whether the program may look into it. The tool waits at least 15 seconds for each answer and then goes on with what it has found
+elsewhere. The model is told that there is such a question, so that it can tell you.
+
 ### Linux: what it needs
 
 - An X11 session with a window manager, which every desktop has. A server that is not started from the desktop itself (by
@@ -170,6 +174,10 @@ Ubuntu 24.04 with the window managers of Openbox, GNOME (mutter) and Xfce.
 [agent_e2e.py](../eng/agent-harness/computer/agent_e2e.py) beside it gives a model of your choice a few tasks on such a
 desktop, and judges them by what the programs did and by the reply.
 
-On macOS the parts that need no permission were run on macOS 27.3. Among them were reading and operating windows of AppKit
-and SwiftUI that the test program had made itself. Using other programs there, and most of the limits above, have been
-checked in review and by unit tests only.
+On macOS, [mac_e2e.py](../eng/agent-harness/computer/mac_e2e.py) checks the same path on the desktop you are logged in to,
+with a window of its own and Apple's Calculator, TextEdit and System Settings: forms, passwords, long texts in several
+scripts, shortcuts, menus, a table, a document that is found by its name, cancelling. Start it when you do not need the Mac
+for a minute: it takes the pointer and the keyboard, and stops when you touch them. A program that you have open is left
+alone, and its check skipped. On macOS 27.3 nine of the eleven checks have passed. The other two have not run there yet:
+screenshots with clicks at their points, because the terminal was not allowed to take pictures, and the document in
+TextEdit, which was in use.
