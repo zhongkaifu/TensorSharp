@@ -991,7 +991,10 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
         // order of the experts' sums, which the fixture's gain and the binding clamp carry to 1.1e-4..3.4e-4 (M5 Pro). Fixed slots
         // for half the experts meet the host's arithmetic, which may flip a near-tied route (5.5e-2 at one row on an M5 Pro;
         // ClampedHostExperts' bound).
-        Check("tier, window covers every route (MUL_MAT_ID)", wide, device, 1e-3, from: 0);
+        // ggml_vulkan: since ggml 1.4.0 the device's experts get fused shaders (gate and up at once, down with the routes' sum), a tier's
+        // part the single products, and the two round differently: 1.5e-2 on an A40, where both are 2.2e-2..3.0e-2 from the managed
+        // executor. With GGML_VK_DISABLE_FUSION=1 they are the same bits, as they were before 1.4.0.
+        Check("tier, window covers every route (MUL_MAT_ID)", wide, device, backend == BackendType.GgmlVulkan ? 3e-2 : 1e-3, from: 0);
         Check("tier, fixed slots for half the experts", fixedOnly, device, 0.1);
         // The host's own arithmetic at the same decode steps (every layer's routes on the host): the bound's measure.
         Check("host experts, no tier", Rows((0, 0), BindingClamp, "0"), device, 0.1);

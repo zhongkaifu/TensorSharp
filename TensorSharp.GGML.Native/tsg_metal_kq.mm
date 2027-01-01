@@ -23,7 +23,7 @@ namespace
 {
     constexpr const char* kWho = "routed experts";
     constexpr std::int64_t kMaxRows = 16, kMaxPairs = 128;
-    constexpr int kSimdgroups = 2;   // a threadgroup
+    constexpr int kTileRows = 4, kSimdgroups = 2;   // the weight rows of a simdgroup (tsg_kq_q6_k), the simdgroups of a threadgroup
 
     // tsg_kq.metal's argument block and plan entry, byte for byte.
     struct Args
@@ -104,18 +104,6 @@ namespace
         return p;
     }
 
-    // The kernel of a stack's type and columns, the weight rows a simdgroup computes; null where there is none.
-    struct Kernel { const char* name; int rows; };
-    Kernel kernel_of(int type, std::int64_t K)
-    {
-        switch (type)
-        {
-        case GGML_TYPE_Q5_K: return K <= 512 ? Kernel{ "tsg_kq_q5_k_narrow", 4 } : Kernel{ "tsg_kq_q5_k", 2 };
-        case GGML_TYPE_Q6_K: return { "tsg_kq_q6_k", 4 };
-        default: return { nullptr, 0 };
-        }
-    }
-
     // TS_METAL_MOE_GROUPED_STATS=1 (a diagnostic): how many distinct experts a step's pairs pick, by rows of the step.
     // It waits for the graph's work before every experts product to read the ids, so the step is slow under it.
     bool sharing_stats()
@@ -165,14 +153,11 @@ bool metal_kq_available(ggml_backend* backend)
 
 bool metal_kq_takes_experts(int type, std::int64_t K, std::int64_t N, std::int64_t row_bytes, std::int64_t routes, std::int64_t rows)
 {
-    const std::int64_t block_bytes = type == GGML_TYPE_Q5_K ? 176 : type == GGML_TYPE_Q6_K ? 210 : 0;
-    // The kernels hold rows, columns and a row's bytes in int32, and find an expert's pairs among at most 128.
-    if (block_bytes == 0 || K < 256 || K % 256 != 0 || K >= (std::int64_t(1) << 24) || N < 1 || N >= (std::int64_t(1) << 30)
-        || row_bytes != K / 256 * block_bytes || routes < 1 || rows < 1 || rows > kMaxRows || routes * rows > kMaxPairs)
+    // The kernel holds rows, columns and a row's bytes in int32, and finds an expert's pairs among at most 128.
+    if (type != GGML_TYPE_Q6_K || K < 256 || K % 256 != 0 || K >= (std::int64_t(1) << 24) || N < 1 || N >= (std::int64_t(1) << 30)
+        || row_bytes != K / 256 * 210 || routes < 1 || rows < 1 || rows > kMaxRows || routes * rows > kMaxPairs)
         return false;
-    if (g_mode.load(std::memory_order_acquire) == 2) return true;
-    if (type == GGML_TYPE_Q5_K) return K <= 512 || rows >= 5;
-    return K <= 512 && rows >= 3;
+    return g_mode.load(std::memory_order_acquire) == 2 || (K <= 512 && rows >= 5);
 }
 
 bool metal_kq_run(ggml_backend* backend, ggml_tensor* node, bool wait)
@@ -187,8 +172,7 @@ bool metal_kq_run(ggml_backend* backend, ggml_tensor* node, bool wait)
         if (dev == nullptr || d == nullptr || d->kind != TSG_GRAPH_KQ_EXPERTS || w == nullptr || x == nullptr || ids == nullptr)
             throw std::runtime_error(std::string(kWho) + ": not a product of experts");
         const std::int64_t K = w->ne[0], N = w->ne[1], M = ids->ne[1], routes = ids->ne[0];
-        const Kernel kernel = kernel_of(w->type, K);
-        if (kernel.name == nullptr || w->ne[3] != 1 || routes * M > kMaxPairs || M > kMaxRows || x->type != GGML_TYPE_F32 || x->ne[0] != K
+        if (w->type != GGML_TYPE_Q6_K || w->ne[3] != 1 || routes * M > kMaxPairs || M > kMaxRows || x->type != GGML_TYPE_F32 || x->ne[0] != K
             || (x->ne[1] != 1 && x->ne[1] != routes) || x->ne[2] != M || x->ne[3] != 1 || x->nb[0] != sizeof(float)
             || ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(std::int32_t) || ids->ne[2] != 1 || ids->ne[3] != 1
             || node->type != GGML_TYPE_F32 || node->ne[0] != N || node->ne[1] != routes || node->ne[2] != M || !ggml_is_contiguous(node))
@@ -221,14 +205,14 @@ bool metal_kq_run(ggml_backend* backend, ggml_tensor* node, bool wait)
                 s.planned_graph = graph;
             }
             id<MTLComputeCommandEncoder> enc = encoder.next(dev, { x_range, ids_range, plan_range, range_of(w_id, ggml_nbytes(w)) }, { y_range });
-            [enc setComputePipelineState:pipeline(s, kernel.name)];
+            [enc setComputePipelineState:pipeline(s, "tsg_kq_q6_k")];
             metal::bind(enc, x_id, 0);
             metal::bind(enc, w_id, 1);
             metal::bind(enc, y_id, 2);
             [enc setBytes:&a length:sizeof(a) atIndex:3];
             [enc setBuffer:s.plan offset:0 atIndex:4];
             metal::bind(enc, ids_id, 5);
-            const std::int64_t tile = kernel.rows * kSimdgroups;
+            constexpr std::int64_t tile = kTileRows * kSimdgroups;
             [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((N + tile - 1) / tile), pairs, 1)
                 threadsPerThreadgroup:MTLSizeMake(32 * kSimdgroups, 1, 1)];
             encoder.encoded();

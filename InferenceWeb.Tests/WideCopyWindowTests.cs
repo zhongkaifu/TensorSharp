@@ -117,13 +117,14 @@ public sealed class WideCopyWindowTests(ITestOutputHelper output) : IDisposable
             at += kept;
             Assert.Equal(at, wide.SlotLengthForTests("a"));
         }
-        // A mixture's router stands at a near-tie in a row or two and picks another expert there: 1.8e-2 and 2.9e-2 on ggml_cuda, where
-        // every other row is within 1.5e-3. A row lost from a ring moves all that attend to it.
-        apart.Sort();
-        int nearTies = family == GemmaMoeFloat ? 3 : 0;
-        string measured = $"{family} on {backend}: rows of wide windows within {apart[^(nearTies + 1)]:E2} of the rows alone (at most {apart[^1]:E2}), {at} tokens";
+        // A mixture's router stands at a near-tie in four rows of this text and may pick another expert there (1.8e-2 to 2.9e-2). Which of
+        // them turn is a matter of the last bits: two on ggml_cuda, three on ggml_metal, three or four on ggml_vulkan. A row lost from a
+        // ring moves all that attend to it.
+        int[] nearTies = family == GemmaMoeFloat ? [47, 93, 106, 164] : [];
+        double others = apart.Where((_, row) => !nearTies.Contains(row)).Max();
+        string measured = $"{family} on {backend}: rows of wide windows within {others:E2} of the rows alone (at most {apart.Max():E2}), {at} tokens";
         output.WriteLine(measured);
-        Assert.True(apart[^(nearTies + 1)] <= (backend == BackendType.Cpu ? 1e-4 : 1e-2) && apart[^1] <= 5e-2, measured);
+        Assert.True(others <= (backend == BackendType.Cpu ? 1e-4 : 1e-2) && apart.Max() <= 5e-2, measured);
         Assert.Throws<ArgumentException>(() => RequireServed(windows, at, 65));
     }
 

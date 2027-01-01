@@ -1,11 +1,10 @@
 // Copyright (c) Zhongkai Fu. All rights reserved.
 // Licensed under the BSD-3-Clause license in the repository root.
 //
-// A step's routed experts on ggml_metal: ggml_mul_mat_id over a stack of Q5_K or Q6_K experts (read as the model file holds
-// them: nothing is repacked or copied) for the 1 to 16 rows of a decode step, a verify window or a batched step. ggml-metal
-// computes every (row, route) pair with a mat-vec kernel, which leaves half of its lanes idle over a Q5_K row of at most 512
-// columns and reads an expert again for every row that picks it; these kernels use all lanes and read an expert once for two
-// pairs. The values are ggml-metal's bit for bit (tsm/kernels/tsg_kq.metal says how).
+// A step's routed experts on ggml_metal: ggml_mul_mat_id over a stack of Q6_K experts (read as the model file holds them:
+// nothing is repacked or copied) for the rows of a verify window or a batched step, at most 16. ggml-metal computes every
+// (row, route) pair with a mat-vec kernel, which reads an expert again for every row that picks it; this kernel reads an expert
+// once for two pairs. The values are ggml-metal's bit for bit (tsm/kernels/tsg_kq.metal says how).
 //
 // ggml is not changed: a product is a node of TensorSharp's own (TSG_GRAPH_KQ_EXPERTS), encoded between the stretches of
 // ggml's nodes (tsg::NodeOffload), in the graph's shared command buffers (tsg_metal_stream.h).
@@ -29,9 +28,8 @@ bool metal_kq_available(ggml_backend* backend);
 
 // Whether the route takes a product of routed experts (ggml_mul_mat_id): a stack of experts [K, N] of this ggml type with
 // `row_bytes` between an expert's rows, `routes` of them a row, `rows` rows: a rule fixed at build time over the product's
-// shape alone. Measured on an M5 Pro (eng/metal-kquant-bench): Q5_K rows of at most 512 columns from one row on (2.0-2.4x
-// ggml-metal's kernel), wider ones from five (1.1-1.2x), Q6_K rows of at most 512 columns from three (1.2-1.6x); Q4_K and
-// Q8_0 gain nothing.
+// shape alone. Measured on an M5 Pro against ggml 1.4.0 (eng/metal-kquant-bench): Q6_K rows of at most 512 columns from five
+// rows on (1.1-1.3x ggml-metal's kernel); Q4_K, Q5_K and Q8_0 gain nothing.
 bool metal_kq_takes_experts(int type, std::int64_t K, std::int64_t N, std::int64_t row_bytes, std::int64_t routes, std::int64_t rows);
 
 // Encodes a TSG_GRAPH_KQ_EXPERTS node (src[0] the experts [K, N, E], src[1] F32 inputs [K, 1 or routes, M], src[2] I32 ids

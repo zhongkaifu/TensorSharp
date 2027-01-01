@@ -13,7 +13,7 @@ through a __restrict__ pointer may be moved above the wait and then reads memory
 (ggml-org/llama.cpp#24030, #33384). This tool reads the machine code (cuobjdump -sass): the wait is ACQBULK, and for every kernel
 that has one it follows the control flow from the entry and reports each global load, store or atomic that is reachable without
 passing a wait. A kernel that reads weights ahead of its wait on purpose is reported too: read its source, then name it with
---allow. ggml v1.3.0 has one, mul_mat_q_few: it loads its first weight tiles (LDGSTS), which no kernel writes, before the wait, and
+--allow. ggml v1.3.0 and v1.4.0 have one, mul_mat_q_few: it loads its first weight tiles (LDGSTS), which no kernel writes, before the wait, and
 waits first where the matrix is computed. Both branches test the same argument, which this check does not follow, so its later loads
 are reported as well.
 

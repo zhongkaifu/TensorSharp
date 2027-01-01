@@ -790,8 +790,9 @@ public class HostLoadRefusalProcessTests : IDisposable
 
     /// <summary>USAGE.md "Exit codes": code 2 and exactly one line, the last one on stderr, the refusal. A ggml_cuda host's
     /// backend prints ggml's own device list on stderr when it initializes, before any model loads (upstream's
-    /// <c>ggml_cuda_init: found N CUDA devices ...</c> and one <c>  Device N: ...</c> line a GPU, at GGML_LOG_LEVEL_INFO through
-    /// the native library's log callback); those lines, and only those, may come before it.</summary>
+    /// <c>ggml_cuda_init: found N CUDA devices ...</c>, since ggml 1.4.0 <c>ggml_cuda_init: driver X, runtime Y</c>, and one
+    /// <c>  Device N: ...</c> line a GPU, at GGML_LOG_LEVEL_INFO through the native library's log callback); those lines, and
+    /// only those, may come before it.</summary>
     private static void AssertRefused(HostRun run, string reasonFragment)
     {
         string[] all = run.Stderr
@@ -812,6 +813,7 @@ public class HostLoadRefusalProcessTests : IDisposable
     /// <summary>A line of the device list upstream ggml-cuda logs when its backend initializes (ggml-cuda.cu, ggml_cuda_init).</summary>
     private static bool IsGgmlCudaDeviceListLine(string line)
         => line.StartsWith("ggml_cuda_init: found ", StringComparison.Ordinal)
+           || line.StartsWith("ggml_cuda_init: driver ", StringComparison.Ordinal)
            || System.Text.RegularExpressions.Regex.IsMatch(line, @"^  Device \d+: ");
 
     private string WriteJunkModel()

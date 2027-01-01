@@ -2728,9 +2728,9 @@ namespace
 #endif
     }
 
-    // The routed experts of a step of few rows on ggml_metal (ggml_mul_mat_id: experts [K, N, E] of a bound Q5_K or Q6_K stack,
-    // F32 inputs [K, 1 or routes, rows], ids [routes, rows], 1 to 16 rows: a decode step, a verify window, a batched step, a
-    // short prompt tail) as TensorSharp's kernel, whose values are ggml-metal's bit for bit (tsg_metal_kq.h). Not in a
+    // The routed experts of a step of few rows on ggml_metal (ggml_mul_mat_id: experts [K, N, E] of a bound Q6_K stack, F32
+    // inputs [K, 1 or routes, rows], ids [routes, rows], 5 to 16 rows: a verify window, a batched step, a short prompt tail) as
+    // TensorSharp's kernel, whose values are ggml-metal's bit for bit (tsg_metal_kq.h). Not in a
     // diffusion program's graphs, whose offload runs no nodes of TensorSharp's own. Null: the backend's own product.
     ggml_tensor* kq_experts(TsgGraph* g, ggml_tensor* as, ggml_tensor* b, ggml_tensor* ids)
     {

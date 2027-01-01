@@ -12,15 +12,15 @@ artifacts/metal-prompt-bench time q4_0 q4_0 2816 704 128 512,2048,4096        # 
 artifacts/metal-prompt-bench check q5_K q6_K 2048 512 256 100,2048            # how far the results are from ggml-metal's
 ```
 
-M5 Pro (20 GPU cores), ggml v1.3.0, 8 routes a row, GPU ms a layer (ggml-metal -> TensorSharp):
+M5 Pro (20 GPU cores), ggml v1.4.0, 8 routes a row, GPU ms a layer (ggml-metal -> TensorSharp):
 
 | Rows | Q4_K gate and up, Q6_K down, 256 experts 2048 -> 512 | Q5_K, Q5_K, the same shape | Q4_0, Q4_0, 128 experts 2816 -> 704 |
 |---:|---:|---:|---:|
-| 32 | 1.48 -> 0.99 (1.50x) | 1.75 -> 1.08 (1.61x) | 1.61 -> 1.25 (1.30x) |
-| 128 | 2.65 -> 1.74 (1.52x) | 3.07 -> 1.92 (1.60x) | 2.28 -> 1.70 (1.34x) |
-| 512 | 3.88 -> 2.26 (1.72x) | 4.32 -> 2.46 (1.76x) | 3.74 -> 2.55 (1.47x) |
-| 2,048 | 9.69 -> 4.89 (1.98x) | 10.79 -> 5.04 (2.14x) | 11.93 -> 7.67 (1.55x) |
-| 4,096 | 17.83 -> 8.85 (2.01x) | 19.92 -> 8.81 (2.26x) | 23.22 -> 14.75 (1.57x) |
+| 32 | 1.50 -> 1.01 (1.48x) | 1.77 -> 1.10 (1.60x) | 1.64 -> 1.28 (1.29x) |
+| 128 | 2.69 -> 1.79 (1.51x) | 3.11 -> 1.97 (1.58x) | 2.33 -> 1.76 (1.33x) |
+| 512 | 3.92 -> 2.34 (1.67x) | 4.38 -> 2.56 (1.71x) | 3.77 -> 2.62 (1.44x) |
+| 2,048 | 9.76 -> 5.02 (1.94x) | 10.90 -> 5.20 (2.10x) | 12.09 -> 7.84 (1.54x) |
+| 4,096 | 18.01 -> 9.01 (2.00x) | 20.16 -> 9.01 (2.24x) | 23.96 -> 15.04 (1.59x) |
 
 `check` finds results 0.02% of their size from ggml-metal's for Q8_0, Q4_0, Q5_K and Q6_K: the routes' down products stay halves
 until their weighted sum, 32 columns under a power of two, where ggml-metal's are floats. As floats they were the largest rows of a

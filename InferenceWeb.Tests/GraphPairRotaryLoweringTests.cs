@@ -26,7 +26,8 @@ namespace InferenceWeb.Tests;
 /// The other backends run the ops as fast as those rows and keep them. Each case runs the rotation three ways and
 /// requires the same bits: the region as the backend runs it, the same ops
 /// outside a region (ggml's kernels over the rows of one value, the graph main built), and an oracle in single precision
-/// that rounds each of the four products and the two sums on its own. Signed zeros, products below F32's normal range and
+/// that rounds each of the four products and the two sums on its own (ggml_vulkan: within a few roundings of it, since
+/// ggml 1.4.0 runs a product and the sum that reads it in one shader). Signed zeros, products below F32's normal range and
 /// every replay with new values and new tables are included; the plan's census says which form ran, so a backend that fell
 /// back to the ops fails here too.
 /// </summary>
@@ -166,6 +167,22 @@ public sealed class GraphPairRotaryLoweringTests(ITestOutputHelper output)
         Assert.True(differ == 0, $"{what}: {differ} of {want.Length} values differ (first at {first}: want {(first >= 0 ? want[first] : 0):R}, got {(first >= 0 ? got[first] : 0):R})");
     }
 
+    /// <summary>The oracle's bits. On ggml_vulkan the rounding of one product and its sum may be one (ggml's fused shaders, off with
+    /// GGML_VK_DISABLE_FUSION=1): a few units in the last place of the largest operand, for each rotation of the chain.</summary>
+    private static void AssertOracle(GgmlBackendType backend, string what, float[] want, float[] got, float[] x, int rotations = 1)
+    {
+        if (backend != GgmlBackendType.Vulkan)
+        {
+            AssertSameBits(what, want, got);
+            return;
+        }
+        Assert.Equal(want.Length, got.Length);
+        float largest = 0, apart = 0;
+        foreach (float v in x) largest = Math.Max(largest, Math.Abs(v));
+        for (int i = 0; i < want.Length; i++) apart = Math.Max(apart, Math.Abs(want[i] - got[i]));
+        Assert.True(apart <= 4 * rotations * MathF.ScaleB(largest, -23), $"{what}: {apart} apart, with operands up to {largest}");
+    }
+
     /// <summary>One program: <paramref name="rotations"/> rotations in a chain (each reads the one before), as a region or as
     /// plain ops, run with (x, tables) and again with (x2, tables2). Returns both runs' results.</summary>
     private static List<float[]> Runs(GgmlBackendType backend, bool region, bool wide, int d, int heads, int rows, int rotations, float[] x,
@@ -220,7 +237,7 @@ public sealed class GraphPairRotaryLoweringTests(ITestOutputHelper output)
             if (tiny && backend != GgmlBackendType.Cpu) continue;
             float[] want = xs[run];
             for (int i = 0; i < rotations; i++) want = Oracle(want, cs[run], ss[run], d, heads, rows);
-            AssertSameBits($"{backend} run {run}: the lowered region against the oracle", want, low[run]);
+            AssertOracle(backend, $"{backend} run {run}: the lowered region against the oracle", want, low[run], xs[run], rotations);
         }
     }
 
@@ -278,7 +295,7 @@ public sealed class GraphPairRotaryLoweringTests(ITestOutputHelper output)
         Assert.Equal(LoweredRegions(backend, wide: false), GgmlGraphExecutor.LoweredRegions(plan));
         Assert.Equal(LoweredKernels(backend, wide: false), ((IGraphPlanCensus)plan).Census?.Kernels ?? -1);
         float[] want = Oracle(x[(d * heads)..], cos[half..], sin[half..], d, heads, rows - 1);
-        AssertSameBits($"{backend}: views of the rows from the second on", want, plan.Outputs[0]);
+        AssertOracle(backend, $"{backend}: views of the rows from the second on", want, plan.Outputs[0], x);
     }
 
     [GgmlFact(BackendType.GgmlCpu)]

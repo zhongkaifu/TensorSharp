@@ -278,7 +278,11 @@ public sealed class Qwen35RuntimeTests : IDisposable
         }
         // ggml_cuda: the paused graphs' last row (a second request's decode) sits 1.4e-2 from the unpaused one's with
         // the tier and with the host alike (BF16, RTX PRO 6000); ggml_metal 5.6e-3.
-        Assert.True(tiered.Select((r, i) => RelL2(r, device[i])).All(r => r <= (variant == "moe" ? 2e-2 : 3e-2)),
+        // Quantized experts on ggml_cuda: an unpaused graph gets ggml's fused kernels (gate, up and their activation at once), a tier's
+        // part the single products. Since ggml 1.4.0 the two round differently: 3.3e-2 on an A40, where host experts sit 4.6e-1 away.
+        // With GGML_CUDA_DISABLE_FUSION=1 both runs are the same bits, and neither is nearer to the managed executor's.
+        double apart = variant == "moe" ? 2e-2 : backend == BackendType.GgmlCuda ? 5e-2 : 3e-2;
+        Assert.True(tiered.Select((r, i) => RelL2(r, device[i])).All(r => r <= apart),
             $"{variant} on {backend}: a tier holding every expert, relL2 from the accelerator's experts: " +
             string.Join(", ", tiered.Select((r, i) => RelL2(r, device[i]).ToString("E2"))));
         string Rows(List<float[]> a, List<float[]> b) => string.Join(", ", a.Select((r, i) => RelL2(r, b[i]).ToString("E2")));

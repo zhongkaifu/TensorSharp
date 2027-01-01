@@ -17,9 +17,9 @@ using Half = System.Half;
 namespace InferenceWeb.Tests;
 
 /// <summary>
-/// ggml_metal's routed experts of a step of few rows on TensorSharp's kernels (tsg_metal_kq.h, TSG_GRAPH_KQ_EXPERTS): Q5_K and
-/// Q6_K experts, whose (row, route) pairs keep the bits ggml-metal's own mat-vec kernel gives each of them, however many rows
-/// the step has and whichever pairs share an expert.
+/// ggml_metal's routed experts of a step of few rows on TensorSharp's kernel (tsg_metal_kq.h, TSG_GRAPH_KQ_EXPERTS): Q6_K
+/// experts, whose (row, route) pairs keep the bits ggml-metal's own mat-vec kernel gives each of them, however many rows the
+/// step has and whichever pairs share an expert.
 /// </summary>
 [Collection(MetalBlockQuantExpertsTests.Serial)]
 public sealed class MetalBlockQuantExpertsTests
@@ -140,12 +140,9 @@ public sealed class MetalBlockQuantExpertsTests
     }
 
     [GgmlTheory(BackendType.GgmlMetal)]
-    [InlineData("Q5_K", 256)]
-    [InlineData("Q5_K", 512)]
-    [InlineData("Q5_K", 1536)]
-    [InlineData("Q5_K", 2048)]
     [InlineData("Q6_K", 256)]
     [InlineData("Q6_K", 512)]
+    [InlineData("Q6_K", 1536)]
     [InlineData("Q6_K", 2048)]
     public void EveryPairKeepsGgmlMetalsBits(string name, int columns)
     {
@@ -170,12 +167,12 @@ public sealed class MetalBlockQuantExpertsTests
         }
     }
 
-    /// <summary>What the kernels take when they are on (the shapes they were measured faster on), and that nothing is taken when
-    /// they are off.</summary>
+    /// <summary>What the kernel takes when it is on (the shapes it was measured faster on), and that nothing is taken when it is
+    /// off.</summary>
     [GgmlTheory(BackendType.GgmlMetal)]
-    [InlineData("Q5_K", 512, 1)]
-    [InlineData("Q5_K", 2048, 5)]
-    [InlineData("Q6_K", 512, 3)]
+    [InlineData("Q5_K", 512, 0)]
+    [InlineData("Q5_K", 2048, 0)]
+    [InlineData("Q6_K", 512, 5)]
     [InlineData("Q6_K", 2048, 0)]
     [InlineData("Q4_K", 512, 0)]
     [InlineData("Q8_0", 512, 0)]

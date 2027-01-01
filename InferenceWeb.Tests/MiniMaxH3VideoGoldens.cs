@@ -21,8 +21,9 @@ namespace InferenceWeb.Tests;
 /// TSGgml_MiniMaxH3DitForward on the GGML backends, MiniMaxH3DirectDiT on the direct cpu and cuda backends) on the synthetic
 /// fixtures (<see cref="MiniMaxH3VideoFixture"/>), one file per lane (backend, runtime identifier and device:
 /// Fixtures/MiniMaxH3/LegacyGoldens/*.json), in <see cref="MiniMaxH3ImageGoldens"/>' format: each output's SHA-256, size,
-/// largest magnitude, L2 norm and a strided sample, and whether the runtime's denoiser gave the legacy bytes on that lane when
-/// they were frozen. The cases cover every segment kind the trunk modulates: text with vision spans, keyframes at both ends,
+/// largest magnitude, L2 norm and a strided sample, and whether the runtime's denoiser gives the legacy bytes on that lane (it
+/// did when they were frozen; a file's note says which cases a later ggml computes with other kernels: those are held to the
+/// bound between lanes). The cases cover every segment kind the trunk modulates: text with vision spans, keyframes at both ends,
 /// Ref2VA picture and sound references (the conditioning chunk list), audio and video, two sigmas, and the unmerged LoRA.
 /// </summary>
 internal static class MiniMaxH3VideoGoldens

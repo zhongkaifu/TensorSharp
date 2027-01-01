@@ -9,7 +9,7 @@
 // not changed: the graph builder puts the node in place of ggml's (try_lower_prompt_experts), and a run encodes it between the
 // stretches of ggml's nodes (tsg::NodeOffload), on the encoder that TensorSharp's own nodes share (tsg_metal_encoder.h).
 //
-// Measured against ggml-metal's kernels (ggml v1.3.0) on an M5 Pro: eng/metal-prompt-bench/README.md.
+// Measured against ggml-metal's kernels (ggml v1.4.0) on an M5 Pro: eng/metal-prompt-bench/README.md.
 #pragma once
 
 #include <cstdint>
