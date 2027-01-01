@@ -1007,8 +1007,8 @@ namespace
         // of a BF16 matrix against one column depend on how many rows the matrix has (gemv16 in mm-small-m.cu: the fewer, the more warps), so
         // the same row may round apart in a block and in the whole. A one-row step multiplies by a packed matrix where a window takes its
         // blocks (the in-projection of Qwen 3.5's delta net): every step then multiplies by the whole, once for the blocks that read the same rows.
-        if (w->type == GGML_TYPE_BF16 && w->view_src != nullptr && row_invariant(g) && x->ne[1] <= kRowInvariantRows && x->ne[2] == 1 && x->ne[3] == 1
-            && w->ne[2] == 1 && w->ne[3] == 1)
+        if (prec == 0 && w->type == GGML_TYPE_BF16 && w->view_src != nullptr && row_invariant(g) && x->ne[1] <= kRowInvariantRows && x->ne[2] == 1
+            && x->ne[3] == 1 && w->ne[2] == 1 && w->ne[3] == 1)
         {
             ggml_tensor* whole = w->view_src;
             const Leaf* leaf = leaf_of(g, whole);
