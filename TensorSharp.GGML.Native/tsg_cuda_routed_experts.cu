@@ -512,8 +512,10 @@ namespace
         if constexpr (QUADS == 1) *reinterpret_cast<std::uint32_t*>(to) = words[0];
         else if constexpr (QUADS == 2) *reinterpret_cast<uint2*>(to) = make_uint2(words[0], words[1]);
         else
+        {
 #pragma unroll
             for (int i = 0; i < QUADS / 4; ++i) reinterpret_cast<uint4*>(to)[i] = make_uint4(words[4 * i], words[4 * i + 1], words[4 * i + 2], words[4 * i + 3]);
+        }
         if (part == 0) *reinterpret_cast<float*>(cell + cell_scales<kTokens> + at * 4) = peak / 127.0f;
     }
 

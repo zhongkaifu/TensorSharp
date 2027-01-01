@@ -10,9 +10,9 @@ name: CUDA native build
 # It takes the release's toolkit, compilers and build scripts, and the oldest and
 # the newest GPU generation of the release's list: the two that the sources tell
 # apart. Everything is compiled, linked and, on Linux, loaded; then the release's
-# check of the Blackwell machine code runs. No GPU is involved and no kernel runs:
-# whether the kernels compute the right thing is for the GPU lanes (DEVELOPMENT.md,
-# "Test lanes").
+# check of the Blackwell machine code runs, and on Linux one that Windows gets the
+# same code. No GPU is involved and no kernel runs: whether the kernels compute the
+# right thing is for the GPU lanes (DEVELOPMENT.md, "Test lanes").
 
 on:
   schedule:
@@ -29,6 +29,7 @@ on:
       - "eng/fetch-cudnn.*"
       - "eng/install-cuda-redist.py"
       - "eng/validation/cuda-pdl-scan.py"
+      - "eng/validation/cuda-windows-templates.py"
       - ".github/workflows/cuda-native-build.yml"
       - ".github/workflows/release-binaries.yml"
   workflow_dispatch:
@@ -51,13 +52,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
+        include:  # timeouts: about twice what a run takes
           - rid: linux-x64
             os: ubuntu-latest
-            timeout: 90
+            timeout: 75
           - rid: win-x64
             os: windows-latest
-            timeout: 150
+            timeout: 110
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.timeout }}
     env:
@@ -116,6 +117,8 @@ jobs:
       - name: Build the native library (ggml-cuda and TensorSharp's kernels)
         id: native
         shell: bash
+        env:
+          CMAKE_EXPORT_COMPILE_COMMANDS: "ON"  # read by the check of the Windows code below
         run: |
           set -euo pipefail
           if [ "$RUNNER_OS" = Windows ]; then
@@ -129,6 +132,12 @@ jobs:
           fi
           ls -l "$lib"
           echo "library=$lib" >> "$GITHUB_OUTPUT"
+
+      - name: Name every other source that does not compile (Windows)
+        # ninja stops soon after the first one.
+        if: ${{ runner.os == 'Windows' && failure() && steps.native.outcome == 'failure' }}
+        shell: bash
+        run: cmake --build TensorSharp.GGML.Native/build-windows --target GgmlOps -- -k 0
 
       - name: Load the library (Linux)
         # A function that no object defines stops the link on Windows; on Linux only
@@ -154,6 +163,13 @@ jobs:
         env:
           LIBRARY: ${{ steps.native.outputs.library }}
         run: python eng/validation/cuda-pdl-scan.py "$LIBRARY" --arch sm_120 --allow mul_mat_q_few
+
+      - name: Check that Windows gets the same CUDA code (Linux)
+        # There nvcc reads templates in another way, and can lose a statement without a
+        # word. No GPU lane runs on Windows, so this stands in for one: see the script.
+        if: ${{ runner.os == 'Linux' && !cancelled() && steps.toolkit.outcome == 'success' }}
+        shell: bash
+        run: python eng/validation/cuda-windows-templates.py TensorSharp.GGML.Native/build
 
       - name: Build the C# CUDA backend's kernels
         # Not ggml's business, so they are built also when the library was not.
