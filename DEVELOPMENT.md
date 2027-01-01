@@ -898,6 +898,8 @@ Tests that spread a ggml_cuda model over several devices (a tensor-parallel grou
 
 PR CI (`.github/workflows/pr-unit-tests.yml`) runs the first lane on GitHub-hosted x64 (`ubuntu-latest`) and ARM64 (`ubuntu-24.04-arm`) runners, on pull requests and pushes to `main`. It forces the GPU native builds off (`TENSORSHARP_GGML_NATIVE_ENABLE_CUDA=OFF`, `TENSORSHARP_GGML_NATIVE_ENABLE_VULKAN=OFF`, `TENSORSHARP_CUDNN=OFF`), pins `TS_TEST_GGML_BACKEND=cpu`, and first runs the GPU-free GB10 container-contract check `eng/tests/gb10-container.py`. It downloads no models and needs no GPU. The x64 job pins the AVX2 path on every run, whichever runner CPU GitHub assigns (see "Rounding by row count" below).
 
+The CUDA code has a workflow of its own, `.github/workflows/cuda-native-build.yml`. It runs once a day, and on pull requests that change the native CUDA code or the scripts that fetch what it builds with. On Linux and Windows it builds the native library and the C# backend's kernels from ggml's newest release, with the CUDA toolkit and the build scripts of the release workflow, for the oldest and the newest GPU generation of the release packages. Then it loads the library (Linux) and runs the release's check of the Blackwell machine code. It uses no GPU, so it says nothing about results: those are for the GPU lanes above. To try another ggml, start it by hand with a tag, branch or commit as `ggml_ref`.
+
 #### MLX expert-stack retirement
 
 The [MLX lifetime validation guide](eng/validation/mlx-expert-stack-lifecycle.md)

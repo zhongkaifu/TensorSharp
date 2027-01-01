@@ -731,6 +731,8 @@ dotnet test InferenceWeb.Tests/InferenceWeb.Tests.csproj --filter "Category=Benc
 
 PR CI（`.github/workflows/pr-unit-tests.yml`）在 GitHub 托管的 x64（`ubuntu-latest`）与 ARM64（`ubuntu-24.04-arm`）runner 上运行第一个分组，触发于 pull request 以及推送到 `main`。它强制关闭 GPU 原生构建（`TENSORSHARP_GGML_NATIVE_ENABLE_CUDA=OFF`、`TENSORSHARP_GGML_NATIVE_ENABLE_VULKAN=OFF`、`TENSORSHARP_CUDNN=OFF`），固定 `TS_TEST_GGML_BACKEND=cpu`，并先运行不需要 GPU 的 GB10 容器契约检查 `eng/tests/gb10-container.py`。它不下载模型，也不需要 GPU。无论 GitHub 分配哪种 runner CPU，x64 作业每次都固定走 AVX2 路径（见下文“按行数舍入”）。
 
+CUDA 代码由单独的工作流 `.github/workflows/cuda-native-build.yml` 编译：每天一次，以及当 pull request 修改原生 CUDA 代码或获取其构建依赖的脚本时。它在 Linux 和 Windows 上用 ggml 的最新发布版，以及发布流程所用的 CUDA 工具包和构建脚本，构建原生库和 C# 后端的内核，只针对发布包中最老和最新的两代 GPU。随后加载该库（Linux），并运行发布流程对 Blackwell 机器码的检查。它不使用 GPU，因此不能说明计算结果是否正确，那由上面的 GPU 分组负责。要试用其他版本的 ggml，可手动启动它，把标签、分支或提交填入 `ggml_ref`。
+
 #### 按行数舍入（Rounding by row count）
 
 有些测试把同一个计算按不同行数的步骤运行并比较结果：分块输入的提示词对比整段提示词、续接的提示词对比全新预填充、与其他 lane 一起运行的 lane 对比单独运行的同一 lane。这些行经过的是不同的 kernel。没有任何 CPU 执行器能保证一行的结果与同一步中其他行的数量无关：
