@@ -346,11 +346,15 @@ def check_mcp_case(case, content, calls):
 
 
 def switch_mcp(server, server_id, on):
-    """Turn a catalog server on or off the way the Web UI does (POST /api/mcp/{id})."""
+    """Turn a catalog server on or off the way the Web UI does (POST /api/mcp/{id}), with the code the server printed."""
+    with open(server.log_path, encoding="utf-8", errors="replace") as f:
+        printed = re.search(r"(?:X-TensorSharp-Mcp: |#mcp=)([0-9a-f]+)", f.read())
+    if not printed:
+        raise RuntimeError(f"the server printed no code for changing MCP servers; see {server.log_path}")
     request = urllib.request.Request(
         server.base + "/api/mcp/" + urllib.parse.quote(server_id),
         data=json.dumps({"enabled": on}).encode(), method="POST",
-        headers={"Content-Type": "application/json", "X-TensorSharp-Mcp": "1"})
+        headers={"Content-Type": "application/json", "X-TensorSharp-Mcp": printed[1]})
     with urllib.request.urlopen(request, timeout=900) as response:
         return json.loads(response.read())["server"]
 

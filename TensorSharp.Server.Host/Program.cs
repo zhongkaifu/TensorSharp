@@ -801,8 +801,11 @@ if (hostingOptions.SkillsEnabled)
 if (codeExecOptions.Enabled)
     app.MapCodeArtifactEndpoints();
 app.MapWebUiEndpoints();
+// What a change of the MCP servers must bring. It is printed once, in the terminal: never logged, and in no file or
+// variable, all of which the agent could read.
+string mcpChangeCode = McpEndpoints.NewChangeCode();
 if (!hostingOptions.EmbeddingsEnabled)
-    app.MapMcpEndpoints();
+    app.MapMcpEndpoints(mcpChangeCode);
 app.MapVideoStudio();
 // Instantiate the shared owner before chat requests can bind Studio tools.
 _ = app.Services.GetRequiredService<TensorSharp.Studio.StudioService>();
@@ -1026,6 +1029,9 @@ app.Lifetime.ApplicationStarted.Register(() =>
     foreach (string address in app.Urls)
         TensorSharp.AgentHost.Computer.HostPlaces.Own.AddPage(address);
     StartupTimeline.Mark("listening");
+    if (!hostingOptions.EmbeddingsEnabled
+        && McpEndpoints.DescribeAccess(app.Urls, mcpChangeCode, hostingOptions.WebUiEnabled) is { } mcpAccess)
+        Console.Out.WriteLine(mcpAccess);
     if (StartupTimeline.Enabled)
         startupLogger.LogInformation(LogEventIds.HostConfiguration,
             "Startup timeline (start and wall time in ms since the process started; cpu = cores the process kept busy; jit = ms the phase's thread spent compiling methods):\n{Timeline}\n  jit profile: {JitProfile}",

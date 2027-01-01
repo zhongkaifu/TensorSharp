@@ -124,7 +124,7 @@
   <p>当前共享包共 <strong>17</strong> 个，新增 <code>find-skills</code>、<code>grill-me</code>、<code>grill-with-docs</code>、<code>tdd</code> 与 <code>handoff</code>。静态兼容性检查判定 15 个适合进程内移动宿主；<code>playwright</code> 与 <code>web-artifacts-builder</code> 不进入移动目录。静态判定与成功安装都不是模型任务质量证明：Gemma 4 E4B Q8 的受控 macOS Metal 工作流为 3/4 完整任务通过，一个 HTML 按钮语义失败；没有原生 GUI、Windows 或真实 iOS 的全工作流结论。<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/agent_skills.md">协议、审计来源与验证限制 →</a></p>
 
   <h2 id="mcp">连接 MCP 服务器</h2>
-  <p>用 <code>TensorSharp.Cli --list-mcp</code> 查看目录，用 <code>--mcp fetch,time</code> 按 ID 选择服务器，或用 <code>--mcp-config</code> 加载 JSON 文件。可在 CLI 的 <code>/mcp</code>、Web UI 或 TensorAgent 中管理自定义条目。</p>
+  <p>用 <code>TensorSharp.Cli --list-mcp</code> 查看目录，用 <code>--mcp fetch,time</code> 按 ID 选择服务器，或用 <code>--mcp-config</code> 加载 JSON 文件。可在 CLI 的 <code>/mcp</code>、Web UI 或 TensorAgent 中管理自定义条目。要在 Web UI 中更改服务器，请在同一台机器的浏览器中打开服务端每次启动时在终端打印的链接；智能体自己的浏览器没有这个链接。</p>
   <p>Web UI 聊天会使用已启用的服务器。Chat Completions、Responses、Messages 和 Ollama 聊天客户端需在 <code>mcp_servers</code> 中列出所需服务器。启动器要求、权限与示例见 <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/mcp.md">MCP 指南（英文）</a>。</p>
   <h3 id="computer-use">操作电脑上的程序</h3>
   <p>目录中有一个服务器属于 TensorSharp 自身。使用 <code>--mcp computer</code>，或在 TensorAgent Mac 应用中打开 <strong>☰ → MCP 服务器 → Computer</strong>，模型就能把 Mac 或 X11 桌面上的窗口读成文字、点击、输入、按键和截图。它默认关闭，在 Mac 上还需要你给予权限。它不碰密码与权限对话框、密码管理器、终端和 TensorSharp 自己的窗口。模型以你的权限操作，并且在沙箱之外：开启之前请先读<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/computer_use_zh-cn.md">操作电脑</a>。</p>

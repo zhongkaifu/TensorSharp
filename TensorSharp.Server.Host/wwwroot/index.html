@@ -1620,6 +1620,14 @@ let selectedSkills = [];
 // by index from the modal's handlers, never by a name spliced into an attribute.
 let mcpRoster = [];
 let mcpCanManage = false;
+let mcpNeedsCode = false;
+let mcpLoaded = false;         // the list was answered once, so what may not be changed is known
+let mcpAccessNotice = false;   // the dialog's notice is the one about that
+// What the server wants to see with a change of its MCP servers, from the link it prints in its terminal
+// (http://127.0.0.1:5000/#mcp=...). The agent's own browser does not have it. Kept in this browser until the server restarts.
+const mcpCodeKey = 'tensorsharp.mcp.code';
+let mcpCode = '';
+try { mcpCode = window.localStorage.getItem(mcpCodeKey) || ''; } catch (_) { /* Storage can be disabled. */ }
 let mcpWorkspace = '';
 // Servers that are on but this chat should not use; a server turned on later is used by default.
 const mcpExcluded = new Set();
@@ -2429,13 +2437,30 @@ function updateSkillsControl() {
 
 // ---- MCP servers ----------------------------------------------------------
 
+// The code of the link this page was opened with, taken out of the address bar.
+function takeMcpCode() {
+  const link = /^#mcp=([0-9a-f]+)$/.exec(window.location.hash);
+  if (!link) return;
+  mcpCode = link[1];
+  window.history.replaceState(null, '', window.location.pathname + window.location.search);
+  openMcpModal();
+}
+window.addEventListener('hashchange', takeMcpCode);
+takeMcpCode();
+
 async function loadMcp() {
   try {
-    const res = await fetch('/api/mcp');
+    const res = await fetch('/api/mcp', { headers: { 'X-TensorSharp-Mcp': mcpCode } });
     if (!res.ok) { mcpRoster = []; updateMcpControl(); return; }
     const data = await res.json();
     mcpRoster = Array.isArray(data.servers) ? data.servers : [];
+    mcpLoaded = true;
     mcpCanManage = data.canManage === true;
+    mcpNeedsCode = data.needsCode === true;
+    if (mcpCanManage) {
+      try { window.localStorage.setItem(mcpCodeKey, mcpCode); } catch (_) { /* Storage can be disabled. */ }
+      if (mcpAccessNotice) { mcpAccessNotice = false; setMcpNotice(''); }
+    }
     mcpWorkspace = typeof data.workspace === 'string' ? data.workspace : '';
     mcpRemoved = Array.isArray(data.removed) ? data.removed : [];
     mcpStorePath = typeof data.storePath === 'string' ? data.storePath : '';
@@ -2493,8 +2518,11 @@ function setMcpNotice(text) {
 function renderMcpList() {
   const list = document.getElementById('mcp-list');
   list.innerHTML = '';
-  if (!mcpCanManage) {
-    setMcpNotice('Only a browser on the server\'s own machine can turn servers on or off or change them. Start the server with --mcp <id> to turn one on.');
+  if (!mcpCanManage && mcpLoaded) {
+    mcpAccessNotice = true;
+    setMcpNotice(mcpNeedsCode
+      ? 'To turn servers on or off or change them, open the link that the server printed in its terminal when it last started.'
+      : 'Only a browser on the server\'s own machine can turn servers on or off or change them. Start the server with --mcp <id> to turn one on.');
   }
   const canEdit = mcpCanManage && mcpRoster.some(row => row.editable);
   document.getElementById('mcp-add').style.display = canEdit ? '' : 'none';
@@ -2559,7 +2587,7 @@ function renderMcpList() {
     } else {
       const needs = (row.requires || []).filter(need => need.optional);
       state.textContent = 'Off' + (needs.length ? ' (optional: ' + needs.map(need => need.envVar ? need.label + ' in ' + need.envVar : need.label).join(', ') + ')' : '')
-        + (mcpCanManage ? '' : ' - start the server with --mcp ' + row.id);
+        + (mcpCanManage || mcpNeedsCode ? '' : ' - start the server with --mcp ' + row.id);
     }
     body.appendChild(state);
     if (row.notice) {
@@ -2635,7 +2663,7 @@ function renderMcpList() {
 async function mcpRequest(method, url, body) {
   const res = await fetch(url, {
     method,
-    headers: { 'Content-Type': 'application/json', 'X-TensorSharp-Mcp': '1' },
+    headers: { 'Content-Type': 'application/json', 'X-TensorSharp-Mcp': mcpCode },
     body: body === undefined ? undefined : (typeof body === 'string' ? body : JSON.stringify(body)),
   });
   let data = null;
@@ -2911,17 +2939,10 @@ async function switchMcp(idx) {
   setMcpNotice('');
   renderMcpList();
   try {
-    const res = await fetch('/api/mcp/' + encodeURIComponent(row.id), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-TensorSharp-Mcp': '1' },
-      body: JSON.stringify({ enabled: on }),
-    });
-    let data = null;
-    try { data = await res.json(); } catch (e) { data = null; }
-    if (!res.ok) setMcpNotice((data && data.error) || ('HTTP ' + res.status));
-    else if (on) mcpExcluded.delete(row.id);
+    await mcpRequest('POST', '/api/mcp/' + encodeURIComponent(row.id), { enabled: on });
+    if (on) mcpExcluded.delete(row.id);
   } catch (e) {
-    setMcpNotice('Could not reach the server: ' + (e && e.message ? e.message : e));
+    setMcpNotice('Could not turn it ' + (on ? 'on' : 'off') + ': ' + (e && e.message ? e.message : e));
   } finally {
     mcpBusy.delete(row.id);
     await loadMcp();
