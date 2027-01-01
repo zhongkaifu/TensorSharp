@@ -69,7 +69,7 @@
   "catalog.lfm3.notes": "Liquid 的短卷积与注意力混合模型，支持思考模式和工具调用，仅支持文本。 目录元数据已核实，尚未验证 TensorAgent 中的推理运行。",
   "catalog.lfm3Omni.notes": "Liquid 的全模态模型：输入图像、视频和音频，输出文本，没有思考模式。必需的投影器还包含语音生成器：打开“朗读回复”即可边生成边收听回复，并可反复回放和保存音频。 目录元数据已核实，尚未验证 TensorAgent 中的推理运行。",
   "catalog.sophonRealtime.notes": "Sophon-Realtime：用中文或英文和它说话，它也会用语音回答，有两种音色。录下问题并打开“朗读回复”，即可边生成边收听回复。它不读图片，没有思考模式，也没有为调用工具训练过。已在 Mac 上用 TensorSharp 验证，尚未验证 TensorAgent 中的推理运行。",
-  "catalog.sophonRealtimeV2.notes": "Sophon-Realtime v2 边想边说：用中文或英文和它说话，它会立刻开口，同时在后台把问题想清楚。录下问题并打开“朗读回复”，即可边生成边收听回复。点声音列表旁的“＋”，可以用 3 到 12 秒录音制作声音：只能使用你自己的声音，或者本人已经同意的声音。它能读图片、调用工具，打字聊天时可以开启思考模式。聊天、工具和语音回复已在 48 GB 的 Mac 上用本应用的引擎测试；图片、从录音制作的声音，以及应用内的录音与播放尚未测试。",
+  "catalog.sophonRealtimeV2.notes": "Sophon-Realtime v2 边想边说：用中文或英文和它说话，它会立刻开口，同时在后台把问题想清楚。录下问题并打开“朗读回复”，即可边生成边收听回复。点输入框上方的“＋ 我的声音”，可以用 3 到 12 秒录音制作声音，供朗读回复和通话使用：只能使用你自己的声音，或者本人已经同意的声音。它能读图片、调用工具，打字聊天时可以开启思考模式。在 48 GB 的 Mac 上，聊天、工具和语音回复已用本应用的引擎测试，通话已在应用里测试；图片和从录音制作的声音只在 TensorSharp 的服务端测试过。",
   "catalog.extended.deepseek41.notes": "七个 UD-Q2_K_XL 分片，包含 Q5_K Engram。可选的 BF16 mmproj 用于图像理解，可选的 Q8_0 DSpark 草稿模型用于推测解码。TensorAgent 的完整权重推理尚待验证。",
   "catalog.extended.glm.notes": "仅支持文本，必须下载全部分片。内置 NextN，无需另行下载草稿。GLM 5.3 的 NextN 需单设备或分层运行；应用默认使用 n-gram 推测解码。 目录元数据已核实，尚未验证 TensorAgent 中的推理运行。",
   "catalog.extended.glmFlash.notes": "必须下载全部分片。GLM-OCR 视觉投影器可选下载。 目录元数据已核实，尚未验证 TensorAgent 中的推理运行。",

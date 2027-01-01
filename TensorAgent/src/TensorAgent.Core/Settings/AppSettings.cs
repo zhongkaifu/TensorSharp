@@ -144,6 +144,9 @@ public sealed class AppSettings
     /// </summary>
     [JsonPropertyName("speechLanguage")] public string SpeechLanguage { get; set; } = string.Empty;
 
+    /// <summary>The voice of spoken replies and of calls, or empty: the model's own. It is kept while a model without it is loaded.</summary>
+    [JsonPropertyName("speechVoice")] public string SpeechVoice { get; set; } = string.Empty;
+
     [JsonPropertyName("keepAwakeWhileGenerating")] public bool KeepAwakeWhileGenerating { get; set; } = true;
 
     /// <summary>Allow model downloads over cellular.</summary>

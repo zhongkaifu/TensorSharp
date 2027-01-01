@@ -225,7 +225,7 @@
     const sources = el('div', 'ts-voice-row'); sources.append(record, choose, file, played);
     const actions = el('div', 'ts-voice-row ts-voice-actions'); actions.append(button(tr('voice.close', 'Close'), close), make);
     panel.append(title, list,
-      el('p', 'ts-voice-hint', tr('voice.how', 'Replies can be spoken with a voice from a recording: {least} to {most} seconds of one person speaking clearly, in a quiet room.',
+      el('p', 'ts-voice-hint', tr('voice.how', 'Replies and calls can have the voice of a recording: {least} to {most} seconds of one person speaking clearly, in a quiet room.',
         { least: cloning.leastSeconds, most: cloning.mostSeconds })),
       el('p', 'ts-voice-hint', tr('voice.example', 'You could read this: “After lunch the sun came out, so we walked along the river, bought two coffees and talked about where to go next summer.”')),
       sources, named, agreed, status, actions);

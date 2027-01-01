@@ -1,5 +1,6 @@
 {
   "voice.title": "從錄音製作聲音",
+  "voice.mine": "＋ 我的聲音",
   "voice.name": "名稱",
   "voice.consent": "這是我自己的聲音，或者說話的人已允許我使用。",
   "voice.record": "● 錄音",
@@ -12,7 +13,7 @@
   "voice.deleteForGood": "確定永久刪除？",
   "voice.deleteNamed": "刪除聲音「{name}」",
   "voice.close": "關閉",
-  "voice.how": "回覆可以用錄音裡的聲音朗讀：請準備 {least} 到 {most} 秒錄音，只有一個人說話，咬字清楚，環境安靜。",
+  "voice.how": "朗讀回覆和通話都可以使用錄音裡的聲音：請準備 {least} 到 {most} 秒錄音，只有一個人說話，咬字清楚，環境安靜。",
   "voice.example": "可以讀這一段：「午飯後太陽出來了，我們沿著河邊散步，買了兩杯咖啡，聊了聊明年夏天去哪裡玩。」",
   "voice.noMicrophone": "瀏覽器只允許 localhost 或 HTTPS 頁面使用麥克風。",
   "voice.noRecording": "此應用程式在這裡無法錄音。請改為選擇一段錄音。",

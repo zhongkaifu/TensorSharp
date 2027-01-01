@@ -67,6 +67,73 @@ public sealed partial class WebUiPageTests
         Assert.Equal(shown, result.GetProperty("shown").GetBoolean());
     }
 
+    /// <summary>
+    /// A call speaks in the picked voice as well, so the voices, and the button that makes one, are there without Speak replies, until the phone is
+    /// picked up. Voices that only spoken replies have wait for it.
+    /// </summary>
+    [WebJavaScriptTheory]
+    [InlineData("calls: { available: true, agent: true, reason: null },", "{ leastSeconds: 3, mostSeconds: 12, voices: ['ada'] }", "[[true,true],[true,true],[false,false]]")]
+    [InlineData("", "null", "[[false,false],[true,false],[true,false]]")]
+    public void TheVoicesAreFoundWithoutSpokenReplies(string calls, string cloning, string shown)
+    {
+        JsonElement result = Run(CalledModel + $$"""
+
+            R['/api/models'] = { loaded: 'm.gguf', architecture: 'qwen35', {{calls}} speechOutput: { available: true, voices: ['anna', 'ada'], reason: null, cloning: {{cloning}} } };
+            """, """
+            function seen() { return ['speech-voice', 'speech-voices'].map(function (id) { return __page.byId[id].style.display !== 'none'; }); }
+            function speakReplies(on) { __page.byId['speech-toggle'].checked = on; __page.byId['speech-toggle'].dispatch('change'); }
+            var without = seen();
+            speakReplies(true);
+            var withThem = seen();
+            pickUp();
+            return { shown: [without, withThem, seen()] };
+            """);
+        Assert.Equal(shown, result.GetProperty("shown").GetRawText());
+    }
+
+    /// <summary>The voice stays picked after the next launch, and while a model that does not have it is loaded.</summary>
+    [WebJavaScriptFact]
+    public void ThePickedVoiceIsKept()
+    {
+        JsonElement result = Run(CalledModel + """
+
+            R['/api/models'].speechOutput = { available: true, voices: ['anna', 'ada', 'my voice'], reason: null, cloning: null };
+            R['/api/agent/settings'] = { maxTokens: 4096, speechVoice: 'my voice' };
+            """, """
+            function voice() { return phone.page.choices().voice || null; }
+            function load(voices) {
+              R['/api/models'].speechOutput = { available: true, voices: voices, reason: null, cloning: null };
+              window.TensorAgent.refreshModel();
+              return settle(10);
+            }
+            var seen = { shown: __page.byId['speech-voice'].value };
+            pickUp();
+            seen.called = voice();
+            phone.hangUp();
+            return load(['female', 'male']).then(function () {
+              seen.other = [__page.byId['speech-voice'].value, voice()];
+              return load(['anna', 'ada', 'my voice']);
+            }).then(function () {
+              seen.back = [__page.byId['speech-voice'].value, voice()];
+              __page.byId['speech-voice'].value = 'ada';
+              __page.byId['speech-voice'].dispatch('change');
+              seen.picked = voice();
+              return settle(5);
+            }).then(function () {
+              var saved = __page.requests('/api/agent/settings').filter(function (r) { return r.method === 'POST'; }).pop().body;
+              seen.saved = [saved.speechVoice, saved.maxTokens];
+              return seen;
+            });
+            """);
+        Assert.False(result.TryGetProperty("error", out JsonElement failure), failure.ToString());
+        Assert.Equal("my voice", result.GetProperty("shown").GetString());
+        Assert.Equal("my voice", result.GetProperty("called").GetString());
+        Assert.Equal("""["female","female"]""", result.GetProperty("other").GetRawText());
+        Assert.Equal("""["my voice","my voice"]""", result.GetProperty("back").GetRawText());
+        Assert.Equal("ada", result.GetProperty("picked").GetString());
+        Assert.Equal("""["ada",4096]""", result.GetProperty("saved").GetRawText());
+    }
+
     [WebJavaScriptFact]
     public void WhatTheVoiceAsksForIsATurnOfTheChat()
     {

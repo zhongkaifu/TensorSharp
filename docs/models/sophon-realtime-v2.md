@@ -193,8 +193,8 @@ While the text is being written the voice can stand still for 0.1 to 0.2 s.
 The model speaks as `chelsie`, or in a voice made from 3 to 12 seconds of a recording in which one person speaks clearly,
 in a quiet room. **Use only your own voice, or one whose owner agreed.**
 
-In the Web UI and in TensorAgent, turn on **Speak replies** and press **＋** beside the list of voices. The dialog records
-you or takes a file. Over HTTP:
+In the Web UI and in TensorAgent, press **＋ My voice** beside **Speak replies**. The dialog records you or takes a file, and
+replies and calls then use the voice. Over HTTP:
 
 ```bash
 curl http://localhost:5000/v1/audio/voices -F name=Anna -F consent=true -F audio_sample=@anna.wav

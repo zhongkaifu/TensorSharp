@@ -1,5 +1,6 @@
 {
   "voice.title": "Voces a partir de grabaciones",
+  "voice.mine": "＋ Mi voz",
   "voice.name": "Nombre",
   "voice.consent": "Es mi propia voz, o la persona que habla me ha permitido usarla.",
   "voice.record": "● Grabar",
@@ -12,7 +13,7 @@
   "voice.deleteForGood": "¿Eliminar para siempre?",
   "voice.deleteNamed": "Eliminar la voz «{name}»",
   "voice.close": "Cerrar",
-  "voice.how": "Las respuestas pueden leerse con la voz de una grabación: de {least} a {most} segundos de una sola persona que hable con claridad, en un lugar silencioso.",
+  "voice.how": "Las respuestas y las llamadas pueden tener la voz de una grabación: de {least} a {most} segundos de una sola persona que hable con claridad, en un lugar silencioso.",
   "voice.example": "Puedes leer esto: «Después de comer salió el sol, así que paseamos junto al río, compramos dos cafés y hablamos de adónde ir el próximo verano».",
   "voice.noMicrophone": "El navegador solo permite usar el micrófono a las páginas de localhost o con HTTPS.",
   "voice.noRecording": "Esta app no puede grabar aquí. Elige una grabación.",

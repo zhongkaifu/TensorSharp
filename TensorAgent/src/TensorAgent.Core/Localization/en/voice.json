@@ -1,5 +1,6 @@
 {
   "voice.title": "Voices from recordings",
+  "voice.mine": "＋ My voice",
   "voice.name": "Name",
   "voice.consent": "This is my own voice, or its speaker has allowed me to use it.",
   "voice.record": "● Record",
@@ -12,7 +13,7 @@
   "voice.deleteForGood": "Delete for good?",
   "voice.deleteNamed": "Delete the voice “{name}”",
   "voice.close": "Close",
-  "voice.how": "Replies can be spoken with a voice from a recording: {least} to {most} seconds of one person speaking clearly, in a quiet room.",
+  "voice.how": "Replies and calls can have the voice of a recording: {least} to {most} seconds of one person speaking clearly, in a quiet room.",
   "voice.example": "You could read this: “After lunch the sun came out, so we walked along the river, bought two coffees and talked about where to go next summer.”",
   "voice.noMicrophone": "The browser lets a page use the microphone only at localhost or over HTTPS.",
   "voice.noRecording": "This app cannot record here. Choose a recording instead.",

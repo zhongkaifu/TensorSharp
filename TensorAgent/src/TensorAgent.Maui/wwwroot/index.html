@@ -182,9 +182,9 @@ body { display: flex; flex-direction: column; }
 #callbar:not(:empty) { margin-bottom: 8px; }
 .on-call #abc, .on-call #hold { display: none; }
 .turn-note { max-width: 100%; margin-top: 4px; padding: 0 2px; font-size: 12px; line-height: 1.5; color: var(--muted); font-style: italic; }
-#speechbar { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+#speechbar { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin-bottom: 8px; }
 #speechbar .switch { min-height: 44px; font-size: 13px; }
-#speech-voices { min-width: 44px; min-height: 36px; font-size: 16px; }
+#speech-voices { min-height: 36px; white-space: nowrap; }
 #speech-voice { min-height: 36px; padding: 4px 8px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text); font-size: 13px; }
 
 .turn-stats {
@@ -845,7 +845,7 @@ button.mini.quiet { background: transparent; color: var(--muted); }
     <label class="switch"><input type="checkbox" id="speech-toggle" role="switch" aria-checked="false"><span class="track"></span><span data-i18n="markup.composer.speakReplies">Speak replies</span></label>
     <select id="speech-voice" style="display:none" data-i18n-aria-label="markup.composer.voice" aria-label="Voice"></select>
     <!-- Only for a model that can take a voice from a recording (Sophon-Realtime). -->
-    <button class="mini" id="speech-voices" type="button" style="display:none" data-i18n-aria-label="voice.title" data-i18n-title="voice.title" title="Voices from recordings" aria-label="Voices from recordings">＋</button>
+    <button class="mini" id="speech-voices" type="button" style="display:none" data-i18n="voice.mine" data-i18n-title="voice.title" title="Voices from recordings">＋ My voice</button>
   </div>
   <div id="skillchips"></div>
   <div id="knowledgechips"></div>
