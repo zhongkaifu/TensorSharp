@@ -28,7 +28,7 @@ node eng/voice/call.mjs --url http://127.0.0.1:5000 --script calls.json --output
 
 | Step | What it does |
 |---|---|
-| `say` | The user says a clip (any audio file that the browser reads); the next step begins when it has ended |
+| `say` | The user says a clip (any audio file that the browser reads); the next step begins when it has ended. With `answer`, a regular expression, what the voice says before the user's next clip has to match it: `".{300}"` asks for a story instead of its announcement |
 | `wait` | `speaking`: the voice speaks; `quiet`: it has nothing more to say; `agent`: the agent works; `done`: neither speaks nor works. `seconds` is the longest |
 | `pause` | So many seconds pass: a `say` after it can fall into the voice's words |
 | `attach` | The user attaches a file, which goes with what they `type` in the same step or a later one |
@@ -39,7 +39,7 @@ node eng/voice/call.mjs --url http://127.0.0.1:5000 --script calls.json --output
 A line for each call says how long after each of the user's clips the voice was heard, and for how long a player would have stood still
 because speech came later than it was played, in all and at once. A voice that says nothing for more than 15 seconds in the middle of an
 answer fails the call (`--silence SECONDS`): one that thinks for long says so. So does one that takes more than twice as long as its words
-usually do: a voice that draws them out. `NAME.json` has everything with its time: what went over the call's connection, what the
+usually do: a voice that draws them out. Nothing else is judged of what the voice says but the `answer` that a step asks for: read the rest. `NAME.json` has everything with its time: what went over the call's connection, what the
 bar showed, what the agent was asked and answered and which tools it used, the chat's messages, and errors of the page. With `--sound`
 `NAME.wav` is the call as the user hears it, themselves on the left and the voice on the right.
 

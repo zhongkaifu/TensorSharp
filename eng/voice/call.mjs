@@ -204,13 +204,18 @@ async function hold({ name, steps }, time) {
   for (const answer of spoken) if (answer.longest > +silence) problems.push(`the voice said nothing for ${answer.longest.toFixed(1)} s in the middle of an answer`);
   for (const answer of spoken) if (answer.seconds > 2 * answer.usual + 3) problems.push(`the voice took ${answer.seconds} s for words that take ${answer.usual} s`);
   await page.close();
+  // How long after the user's last word the voice was heard, and what it said before their next.
+  const answers = events.filter(e => e[1] === 'user ends').map(([at, , clip]) => {
+    const [next] = events.find(e => e[0] > at && e[1] === 'user speaks') ?? [Infinity], after = events.filter(e => e[0] > at && e[0] < next);
+    const first = after.find(e => e[1] === 'state' && e[2] === 'speaking');
+    return { clip, seconds: first ? +(first[0] - at).toFixed(2) : null, words: after.filter(e => e[1] === '< response.output_audio_transcript.done').map(e => e[2]).join('\n') };
+  });
+  steps.filter(step => step.say).forEach(({ say, answer }, i) => {
+    const words = answers[i]?.words ?? '';
+    if (answer && !new RegExp(answer, 'su').test(words)) problems.push(`the answer to ${say} does not match ${answer}: ${words.slice(0, 200)}`);
+  });
   const noise = page.log.filter(line => !/^(log|info|debug):/.test(line));
   writeFileSync(path.join(output, id + '.json'), JSON.stringify({ events, messages, noise, problems }, null, 1));
-  // How long after the user's last word the voice was heard.
-  const answers = events.filter(e => e[1] === 'user ends').map(([at, , clip]) => {
-    const next = events.find(e => e[0] > at && e[1] === 'user speaks'), first = events.find(e => e[0] > at && e[1] === 'state' && e[2] === 'speaking');
-    return { clip, seconds: first && (!next || first[0] < next[0]) ? +(first[0] - at).toFixed(2) : null };
-  });
   console.log(`${problems.length ? 'FAIL' : 'ok'} ${id}: ${answers.map(a => `${a.clip.replace('.wav', '')} ${a.seconds ?? '-'} s`).join(', ')}; stood still ${still.filter(s => s > 0.05).length} of ${still.length} times, ${still.reduce((a, b) => a + b, 0).toFixed(1)} s of ${spoken.reduce((a, s) => a + s.seconds, 0).toFixed(0)}, at most ${longest.toFixed(1)} s at once${problems.length ? '\n  ' + problems.join('\n  ') : ''}${noise.length ? '\n  page: ' + noise.slice(0, 5).join('\n  page: ') : ''}`);
   return { id, answers, still, longest, problems, noise, messages };
 }

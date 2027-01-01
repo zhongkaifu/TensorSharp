@@ -108,6 +108,8 @@ public sealed class VoiceCallTests : IDisposable
         // The model's own prompt for spoken conversations stays in front; the clock is the user's, not the server's.
         Assert.StartsWith("You are on the phone.\n\nThis is a call", instructions, StringComparison.Ordinal);
         Assert.Contains("\n- run commands and programs on this computer", instructions, StringComparison.Ordinal);
+        // What it can tell by itself comes before how to work with the agent: with that alone it said "I'll tell you a story." and was done.
+        Assert.InRange(instructions.IndexOf("Never only announce it.", StringComparison.Ordinal), 0, instructions.IndexOf("tell them in one very short sentence", StringComparison.Ordinal));
         Assert.Equal(new DateTimeOffset(2026, 12, 30, 17, 5, 0, TimeSpan.FromHours(9)), session.GetProperty("user_time").GetDateTimeOffset());
         const string now = "2026-12-30T17:05:00+09:00", began = "The call began on Wednesday, 30 December 2026, at 17:05, the user's time. Later in it "
             + "the time is given in brackets after what the user says.";
