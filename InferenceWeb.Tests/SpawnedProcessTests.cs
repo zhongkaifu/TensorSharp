@@ -311,10 +311,19 @@ public class SpawnedProcessTests
             Assert.Equal(0, host.ExitCode);
         }
 
+        // (In a container whose first process does not collect the dead, one that was killed stays listed as a zombie.)
+        static bool Runs(int id)
+        {
+            if (PosixSpawn.getpgid(id) < 0)
+                return false;
+            try { return !OperatingSystem.IsLinux() || !File.ReadAllText($"/proc/{id}/stat").Contains(") Z ", StringComparison.Ordinal); }
+            catch (IOException) { return false; }
+        }
+
         Assert.Equal(2, ids.Count);
         foreach (int id in ids.Select(int.Parse))
         {
-            for (var waited = Stopwatch.StartNew(); PosixSpawn.getpgid(id) >= 0; Thread.Sleep(20))
+            for (var waited = Stopwatch.StartNew(); Runs(id); Thread.Sleep(20))
                 Assert.True(waited.Elapsed < TimeSpan.FromSeconds(10), $"{id} outlived the host that started it");
         }
     }
