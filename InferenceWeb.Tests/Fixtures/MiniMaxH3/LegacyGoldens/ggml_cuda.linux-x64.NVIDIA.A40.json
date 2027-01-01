@@ -1,9 +1,10 @@
 {
   "lane": "ggml_cuda|linux-x64|NVIDIA A40",
+  "note": "runtimeBitExact is false for six cases since ggml 1.4.0: ggml-cuda multiplies a float matrix of at most 256 rows by up to 16 columns with a kernel of its own (mm-small-m.cu), here the text refiner's fc2 (BF16 weights, or its LoRA factor) by the nine text rows, and adds in another order than the kernel these bytes came from. Measured there: within 1.2e-3 of these steps, and as far from the direct cuda lane's F32 steps as these are.",
   "cases": {
     "t2v-bf16-s1": {
       "fixtureSha256": "a3f97472e7a010d5becb75b7b0e9c4ec7713b61f0ab6870d24793d8a1b3ad781",
-      "runtimeBitExact": true,
+      "runtimeBitExact": false,
       "outputs": [
         {
           "sha256": "b3368bc329df9b4f91f20df677000b80d1de770f5360ea75be5164edc7d4907e",
@@ -283,7 +284,7 @@
     },
     "t2v-bf16-s060": {
       "fixtureSha256": "a3f97472e7a010d5becb75b7b0e9c4ec7713b61f0ab6870d24793d8a1b3ad781",
-      "runtimeBitExact": true,
+      "runtimeBitExact": false,
       "outputs": [
         {
           "sha256": "d8d8c99fa4cda9292c7b57d47d3e5321d7295ed81292784554d2079c0ef4fe41",
@@ -563,7 +564,7 @@
     },
     "keyframes-bf16-s075": {
       "fixtureSha256": "a3f97472e7a010d5becb75b7b0e9c4ec7713b61f0ab6870d24793d8a1b3ad781",
-      "runtimeBitExact": true,
+      "runtimeBitExact": false,
       "outputs": [
         {
           "sha256": "594eb9096cf7a506e03b979ab1f2f7e7afe5c8ae8526b2ef1ba47a3beebad974",
@@ -843,7 +844,7 @@
     },
     "ref2va-bf16-s075": {
       "fixtureSha256": "a3f97472e7a010d5becb75b7b0e9c4ec7713b61f0ab6870d24793d8a1b3ad781",
-      "runtimeBitExact": true,
+      "runtimeBitExact": false,
       "outputs": [
         {
           "sha256": "8831d50c8ba4f3ed924c45c269bd8c261eeb7c94c2a1d073c14c0cbaccd3e47e",
@@ -1683,7 +1684,7 @@
     },
     "lora-keyframes-bf16-s075": {
       "fixtureSha256": "a3f97472e7a010d5becb75b7b0e9c4ec7713b61f0ab6870d24793d8a1b3ad781+e67994911354e95b813ee5c97e5fa7ce49fe683da76e53aa95b8256115967211",
-      "runtimeBitExact": true,
+      "runtimeBitExact": false,
       "outputs": [
         {
           "sha256": "e5daa2054ca2a5b2defaf578c6b670283be37423c8084855b75fd66b038eac9c",
@@ -1963,7 +1964,7 @@
     },
     "lora-t2v-q4_k-s1": {
       "fixtureSha256": "4b34588d303113fee31b173c118c0c25b2721e7853fe304e65c7499f621c4d89+e67994911354e95b813ee5c97e5fa7ce49fe683da76e53aa95b8256115967211",
-      "runtimeBitExact": true,
+      "runtimeBitExact": false,
       "outputs": [
         {
           "sha256": "c0d8394fb36fc4778e43e595e4d8322e87f1c08d95ed63c6cb00bb2279f42514",
