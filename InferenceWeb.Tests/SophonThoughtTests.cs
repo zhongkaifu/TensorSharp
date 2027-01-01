@@ -102,6 +102,44 @@ public sealed class SophonThoughtTests
     public void AClauseEndsAtAMark(string text, string clause)
         => Assert.Equal(clause ?? "", text[..Math.Max(0, Policy.ClauseEnd(text))]);
 
+    /// <summary>Whether a whole reply only announces something its model is asked with the reply's words; unless it asks something back, says that it thinks, or is too long for that.</summary>
+    [Theory]
+    [InlineData("好，那我给你讲一个关于月亮和星星的睡前故事。", true)]
+    [InlineData("I'll craft a longer bedtime story for you right now.\n\nLet me start with the keeper's quiet routine.", true)]
+    [InlineData("The Titanic sank in 1912.", true)]
+    [InlineData("三国故事可太多了，你想听哪一段？", false)]
+    [InlineData("Which file do you mean? ", false)]
+    [InlineData("我来算一下。", false)]
+    [InlineData("I'll work that out for you.", false)]
+    [InlineData(" \n", false)]
+    [InlineData("", false)]
+    public void AReplyIsAskedAboutWhereItEnds(string words, bool asks)
+    {
+        SpokenJudgement judgement = Policy.OnlyAnnounces(words);
+        Assert.Equal(asks, judgement != null);
+        if (asks) Assert.Contains($"\"{words}\"", judgement.Question);
+        Assert.Null(Policy.OnlyAnnounces(words + string.Concat(Enumerable.Repeat(" And then it went on.", 12))));
+    }
+
+    /// <summary>A number or a day of the week in an answer. Null: the text's end may begin one.</summary>
+    [Theory]
+    [InlineData("It's 5", true)]
+    [InlineData("Tom is twelve", true)]
+    [InlineData("A dozen", true)]
+    [InlineData("Today is Thursday", true)]
+    [InlineData("还剩十四块", true)]
+    [InlineData("一共三千多", null)]
+    [InlineData("一共三千多元", true)]
+    [InlineData("差不多了", false)]
+    [InlineData("今天是星期四", true)]
+    [InlineData("今天是星期", null)]
+    [InlineData("一共十四", null)]
+    [InlineData("You told me one thing", false)]
+    [InlineData("从前有一个小女孩", false)]
+    [InlineData("The Eiffel Tower is about", false)]
+    [InlineData("", false)]
+    public void ANumberIsRecognized(string text, bool? states) => Assert.Equal(states, Policy.StatesNumber(text));
+
     [Theory]
     [InlineData(" check that for you. It is", " check that for you.")]
     [InlineData("想一想，大概是", "想一想，")]

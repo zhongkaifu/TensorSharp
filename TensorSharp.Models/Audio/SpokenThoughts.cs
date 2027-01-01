@@ -21,19 +21,22 @@ namespace TensorSharp.Models.Audio
         SpokenThoughtPolicy SpokenThought { get; }
     }
 
-    /// <summary>How a model is asked whether there is anything to think about in the user's turn: its reasoning begins with <paramref name="Question"/>, and its next
-    /// token answers.</summary>
-    /// <param name="WorkedOut">What it answers where the user wants something worked out ...</param>
-    /// <param name="Told">... and where they only want to be told something: then nothing that the reply states waits for a thought.</param>
-    /// <param name="Least">The least probability of the former, of both together, that is worth a thought.</param>
-    public sealed record SpokenJudgement(string Question, string WorkedOut, string Told, double Least);
+    /// <summary>A question that a model answers itself about the conversation: its reasoning begins with <paramref name="Question"/>, and its next token answers.</summary>
+    /// <param name="Yes">What it answers where it is so ...</param>
+    /// <param name="No">... and where it is not.</param>
+    /// <param name="Least">The least probability of the former, of both together, with which it is taken to be.</param>
+    public sealed record SpokenJudgement(string Question, string Yes, string No, double Least);
 
     /// <summary>The words, the budgets and the clock of a model's spoken thoughts (<see cref="ISpokenThoughtModel"/>).</summary>
     public sealed record SpokenThoughtPolicy
     {
-        /// <summary>How the model is asked whether a turn has to be thought about, or null: every one is, or in a conversation with functions every one whose reply gives cause
-        /// to.</summary>
+        /// <summary>How the model is asked whether what the user wants has to be worked out, or only told: then nothing that the reply states waits for a thought. Null: every
+        /// turn is thought about, or in a conversation with functions every one whose reply gives cause to.</summary>
         public SpokenJudgement Judgement { get; init; }
+
+        /// <summary>How the model is asked about the words of a whole reply that could have called functions and has not: whether they only announce what it was to tell, explain
+        /// or do ("I'll tell you a story about a fox."). Such a reply goes on from there. Null for words that are no such thing, and in a policy that has none to ask.</summary>
+        public Func<string, SpokenJudgement> OnlyAnnounces { get; init; }
 
         // ---- what the thinking request reads
 
@@ -151,6 +154,13 @@ namespace TensorSharp.Models.Audio
         /// <summary>Whether a text puts numbers together ("327 times 48"), whose result it states next: a reply is thought about before it does, however short the
         /// question was. Null: its end may begin such a thing.</summary>
         public Func<string, bool?> WorksOut { get; init; }
+
+        /// <summary>Whether a text states a number or a day of the week. An answer that does so in its first sentence may have worked it out without a word of that, however short the
+        /// question was: its model is asked (<see cref="Judgement"/>) before the number is said. Null: its end may begin one.</summary>
+        public Func<string, bool?> StatesNumber { get; init; }
+
+        /// <summary>So sure the model has to be (<see cref="SpokenJudgement.Least"/>) for such a number to wait for a thought: most of them are right.</summary>
+        public double LeastForNumber { get; init; }
 
         // ---- the clock, in seconds of speech that is still to be played
 

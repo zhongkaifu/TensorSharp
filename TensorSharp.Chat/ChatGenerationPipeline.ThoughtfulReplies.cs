@@ -110,25 +110,48 @@ namespace TensorSharp.Server
             }
         }
 
-        /// <summary>Finds out for a reply that may call functions whether what its user wants has to be worked out (<see cref="SpokenThoughtPolicy.Judgement"/>).
-        /// Null: its model cannot be asked.</summary>
-        private Func<CancellationToken, Task<bool>> JudgeOf(ModelBase model, ChatSession session, RealtimeReplyRequest request, SpokenThoughtPolicy policy)
+        /// <summary>Finds out for a reply that may call functions how sure its model is that what its user wants has to be worked out (<see cref="SpokenThoughtPolicy.Judgement"/>).
+        /// Null: it cannot be asked.</summary>
+        private Func<CancellationToken, Task<double>> JudgeOf(ModelBase model, ChatSession session, RealtimeReplyRequest request, SpokenThoughtPolicy policy)
             => policy.Judgement == null ? null : async cancellationToken =>
             {
                 try
                 {
+                    var watch = Stopwatch.StartNew();
                     await MayEncodeAsync(model, cancellationToken).ConfigureAwait(false);
                     await using var writer = new ThoughtWriter(this, model, session, request, policy, cancellationToken);
-                    bool must = await writer.MustBeWorkedOutAsync(cancellationToken).ConfigureAwait(false);
-                    _logger.LogInformation("speech.reply goes on without having asked to think: workedOut={WorkedOut:F2} preparedMs={PreparedMs:F0}", writer.WorkedOut ?? -1, writer.PreparedMs);
-                    return must;
+                    double workedOut = await writer.AskAsync(policy.Judgement, cancellationToken).ConfigureAwait(false);
+                    _logger.LogInformation("speech.reply has not asked to think: workedOut={WorkedOut:F2} totalMs={TotalMs:F0}", workedOut, watch.Elapsed.TotalMilliseconds);
+                    return workedOut;
                 }
                 catch (Exception ex)
                 {
                     if (!cancellationToken.IsCancellationRequested) _logger.LogWarning(ex, "speech.reply: whether it has to be thought about could not be found out: it is");
-                    return true;
+                    return 1;
                 }
             };
+
+        /// <summary>Whether the words of a whole reply only announce what it was to give, as its model sees it (<see cref="SpokenThoughtPolicy.OnlyAnnounces"/>).</summary>
+        private async Task<bool> OnlyAnnouncesAsync(ModelBase model, ChatSession session, RealtimeReplyRequest request, SpokenThoughtPolicy policy, string words,
+            CancellationToken cancellationToken)
+        {
+            if (policy.OnlyAnnounces?.Invoke(words) is not { } judgement) return false;
+            try
+            {
+                var watch = Stopwatch.StartNew();
+                await MayEncodeAsync(model, cancellationToken).ConfigureAwait(false);
+                await using var writer = new ThoughtWriter(this, model, session, request, policy, cancellationToken);
+                double announces = await writer.AskAsync(judgement, cancellationToken).ConfigureAwait(false);
+                _logger.LogInformation("speech.reply ends after {Seconds:F1} s and {Ends}: announces={Announces:F2} totalMs={TotalMs:F0}", policy.SecondsOf(words),
+                    announces >= judgement.Least ? "has only announced something, so it goes on" : "is whole", announces, watch.Elapsed.TotalMilliseconds);
+                return announces >= judgement.Least;
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                _logger.LogWarning(ex, "speech.reply: whether it is whole could not be found out: it ends");
+                return false;
+            }
+        }
 
         /// <summary>The same reply as text: nobody waits for its first sound, so it is thought through first, where there is anything to think about.</summary>
         /// <param name="said">What a reply that may call functions has said before it was thought about, after what the request says.</param>
@@ -464,14 +487,18 @@ namespace TensorSharp.Server
             public async Task<bool> MustBeWorkedOutAsync(CancellationToken cancellationToken)
             {
                 if (_policy.Judgement is not { } judgement) return true;
-                var answer = new Judgement(Encode(judgement.WorkedOut)[0], Encode(judgement.Told)[0]);
-                using (var request = new Request(this, "judges", _speaks, Encode(_policy.Opening + judgement.Question), mostTokens: 1, settled: 0, SamplingConfig.Greedy, answer, cancellationToken))
-                {
-                    _preparing.Release();
-                    await request.EndedAsync().WaitAsync(cancellationToken).ConfigureAwait(false);
-                }
-                WorkedOut = answer.WorkedOut;
-                return answer.WorkedOut >= judgement.Least;
+                WorkedOut = await AskAsync(judgement, cancellationToken).ConfigureAwait(false);
+                return WorkedOut >= judgement.Least;
+            }
+
+            /// <summary>How sure the model is that something is so.</summary>
+            public async Task<double> AskAsync(SpokenJudgement judgement, CancellationToken cancellationToken)
+            {
+                var answer = new Judgement(Encode(judgement.Yes)[0], Encode(judgement.No)[0]);
+                using var request = new Request(this, "judges", _speaks, Encode(_policy.Opening + judgement.Question), mostTokens: 1, settled: 0, SamplingConfig.Greedy, answer, cancellationToken);
+                _preparing.Release();
+                await request.EndedAsync().WaitAsync(cancellationToken).ConfigureAwait(false);
+                return answer.Yes;
             }
 
             private async Task ThinkAsync(SpokenThinking thinking, CancellationToken cancellationToken)
@@ -684,10 +711,10 @@ namespace TensorSharp.Server
             }
 
             /// <summary>Reads from what a prompt ends with which of two tokens comes next, and writes nothing.</summary>
-            private sealed class Judgement(int workedOut, int told) : ISequenceStepDriver
+            private sealed class Judgement(int yes, int no) : ISequenceStepDriver
             {
                 /// <summary>The probability of the one, of both together.</summary>
-                public double WorkedOut { get; private set; } = 1;
+                public double Yes { get; private set; } = 1;
 
                 public bool NextNeedsLogits => true;
 
@@ -697,38 +724,37 @@ namespace TensorSharp.Server
 
                 public DriverSlot Next(float[] logits, float[] hidden, Func<int> drawToken)
                 {
-                    WorkedOut = 1 / (1 + Math.Exp((double)logits[told] - logits[workedOut]));
+                    Yes = 1 / (1 + Math.Exp((double)logits[no] - logits[yes]));
                     return DriverSlot.Stop();
                 }
 
                 public void Dispose() { }
             }
+        }
 
-            /// <summary>Keeps a reply from ending with its first token, or with a call instead of words.</summary>
-            private sealed class NotOverYet : ISequenceStepDriver
+        /// <summary>Keeps a reply from ending before it has said something.</summary>
+        /// <param name="call">What opens a function call, where that is no more welcome than the end, or -1.</param>
+        internal sealed class NotOverYet(ITokenizer tokenizer, int call = -1) : ISequenceStepDriver
+        {
+            private bool _begun;
+
+            public bool NextNeedsLogits => true;
+
+            public bool NextNeedsHidden => false;
+
+            public DriverSlot Next(float[] logits, float[] hidden, Func<int> drawToken)
             {
-                private readonly ITokenizer _tokenizer;
-                private readonly int _call;
-                private bool _begun;
-
-                public NotOverYet(ITokenizer tokenizer, int call) => (_tokenizer, _call) = (tokenizer, call);
-
-                public bool NextNeedsLogits => true;
-
-                public bool NextNeedsHidden => false;
-
-                public DriverSlot Next(float[] logits, float[] hidden, Func<int> drawToken)
-                {
-                    if (!_begun)
-                        foreach (int end in _tokenizer.EosTokenIds.Append(_call))
-                            if ((uint)end < (uint)logits.Length) logits[end] = float.NegativeInfinity;
-                    _begun = true;
-                    int token = drawToken();
-                    return _tokenizer.IsEos(token) ? DriverSlot.Stop() : DriverSlot.Text(token);
-                }
-
-                public void Dispose() { }
+                if (!_begun)
+                    foreach (int end in tokenizer.EosTokenIds.Append(call))
+                        if ((uint)end < (uint)logits.Length) logits[end] = float.NegativeInfinity;
+                int token = drawToken();
+                if (tokenizer.IsEos(token)) return DriverSlot.Stop();
+                // (A line of its own is nothing yet.)
+                _begun |= !string.IsNullOrWhiteSpace(tokenizer.Decode([token]));
+                return DriverSlot.Text(token);
             }
+
+            public void Dispose() { }
         }
     }
 }

@@ -318,6 +318,9 @@ namespace TensorSharp.Server
         /// from its beginning.</summary>
         public string ReplyPrefix { get; set; }
 
+        /// <summary>It does not end before something has come after them: a word, or a call.</summary>
+        public bool MustGoOn { get; set; }
+
         /// <summary>A request of a live conversation: a reply is begun before it is sure that the user has said it all, and stops where they
         /// speak over it. That one is dropped is no trouble to log as such.</summary>
         public bool IsLive { get; set; }
@@ -955,7 +958,7 @@ namespace TensorSharp.Server
                 adapter: turnContext.Adapter,
                 relatedPrefixTokens: relatedPrefixTokens)
             {
-                StepDriver = speechDriver,
+                StepDriver = speechDriver ?? (ISequenceStepDriver)(turnContext.MustGoOn ? new NotOverYet(model.Tokenizer) : null),
                 // Without reasoning the reply is rendered back verbatim, so the next turn
                 // resumes from this request's end state rather than its prompt tail.
                 PromptTailCheckpointOptional = !budgetThinking,

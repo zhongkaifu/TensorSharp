@@ -37,7 +37,8 @@ namespace TensorSharp.Models.Sophon
             // told, six of these were at 0.60 and more, among them what day it is, and two of those at 0.46 and less.)
             Judgement = new("What the user wants is either (A) worked out from what is given: a sum, the time or days between two moments, a count, a comparison, a puzzle, "
                 + "a question of logic; or (B) told, explained, recommended, done or talked about, from what I know: a fact, the time now, the weather, a story. It is (",
-                WorkedOut: "A", Told: "B", Least: 0.67),
+                Yes: "A", No: "B", Least: 0.67),
+            OnlyAnnounces = OnlyAnnounces,
             // (Not the project's, whose thought only hears the turn: of 130 spoken puzzles 121 were right without the words and 127 with them, after
             // two thirds of the thinking; of 60 short sums 57 and 60.)
             Heard = words => $"(What the user said, written down: {words})",
@@ -86,6 +87,8 @@ namespace TensorSharp.Models.Sophon
             LongTurnSeconds = 6,
             Announces = text => Announcement().Match(text).Length,
             WorksOut = WorksOut,
+            StatesNumber = StatesNumber,
+            LeastForNumber = 0.85,
             LeadSeconds = 1.2,
             QuietSeconds = 0.8,
             // The project's server concludes after 3 s, and its engine for slower machines after 30 s. In 80 replies to 40 spoken puzzles on an A40, the 56
@@ -98,6 +101,18 @@ namespace TensorSharp.Models.Sophon
             EndsPassage = text => SentenceEnd().IsMatch(text) && IsClause(text),
             SecondsOf = text => text.Sum(c => IsWide(c) ? 0.22 : 0.065),
         };
+
+        /// <summary>The longest announcement that ended a reply took 12 s. What asks something back leaves the turn to the user, and what only says that it is working something out is
+        /// thought about.</summary>
+        private const double LongestAnnouncement = 15;
+
+        private static SpokenJudgement OnlyAnnounces(string text)
+        {
+            string words = text.Trim();
+            if (words.Length == 0 || words[^1] is '?' or '？' || Policy.SecondsOf(words) > LongestAnnouncement || Policy.SaysItThinks(words) == words.Length) return null;
+            return new($"My whole reply was: \"{words}\" Was that (A) just an announcement, with the story, the explanation, the advice or the work itself still to come; or (B) the reply "
+                + "itself? It was (", Yes: "A", No: "B", Least: 0.7);
+        }
 
         private static readonly string[] s_fillersEn = { " Let me", " Hold on, let me" }, s_fillersZh = { " 让我", " 等一下，我" };
 
@@ -213,6 +228,17 @@ namespace TensorSharp.Models.Sophon
             }
             return false;
         }
+
+        /// <summary>("One" and "一个" are articles more often than numbers.)</summary>
+        [GeneratedRegex(@"\d|\b(two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|(thir|four|fif|six|seven|eigh|nine)teen|(twen|thir|for|fif|six|seven|eigh|nine)ty|half|dozen|hundred|"
+            + @"thousand|million)\b|[二三四五六七八九十百千两]+[多几]?[个只天岁年月日号点小时分钟秒元块人次样件本张条位周倍半]|\b(mon|tues|wednes|thurs|fri|satur|sun)day\b|(星期|礼拜|周)[一二三四五六日天]",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+        private static partial Regex Figure();
+
+        [GeneratedRegex(@"([二三四五六七八九十百千两][多几]?|星期|礼拜|周)$")]
+        private static partial Regex MayBeFigure();
+
+        public static bool? StatesNumber(string text) => Figure().IsMatch(text) ? true : MayBeFigure().IsMatch(text) ? null : false;
 
         /// <summary>The words at the end of a text with which <see cref="Answer"/>, <see cref="Verdict"/> or <see cref="Number"/> may begin.</summary>
         [GeneratedRegex(@"(\b(answer|is|are|was|were|do|does|not|a|on|deductively|logically)\W+|答案?|不成?|是成?|星期?|礼拜?|周|[一二三四五六七八九十两])+$",

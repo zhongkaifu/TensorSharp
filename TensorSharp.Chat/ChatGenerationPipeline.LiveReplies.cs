@@ -56,12 +56,16 @@ namespace TensorSharp.Server
             List<ToolFunction> functions = calls ? FunctionsOf(request.Tools, policy) : request.Tools;
             bool mayThink = calls && functions.Count > request.Tools.Count;
             IAsyncEnumerable<ChatStreamUpdate> Words(ReplySpeaker speaker, Action pause, string said, CancellationToken ct)
+                => !calls || said != null || policy?.OnlyAnnounces == null || request.History is not [.., { Role: "user" }] ? Written(speaker, pause, said, ct)
+                    : InFullAsync(Written(speaker, pause, null, ct), words => OnlyAnnouncesAsync(model, session, request, policy, request.Said + words, ct),
+                        words => Written(speaker, pause, words, ct, mustGoOn: true), pause, ct);
+            IAsyncEnumerable<ChatStreamUpdate> Written(ReplySpeaker speaker, Action pause, string said, CancellationToken ct, bool mustGoOn = false)
             {
                 RealtimeReplyRequest asked = said == null ? request : request with { Said = request.Said + said };
                 IAsyncEnumerable<ChatStreamUpdate> reply = ChatStreamWithMetricsAsync(session, request.History, maxTokens, ct, sampling, functions,
                     enableThinking: false, new ChatTurnContext
                     {
-                        ReplyPrefix = asked.Said, IsLive = true, UrgentTokens = speaker == null ? FirstWordsTokens : 0,
+                        ReplyPrefix = asked.Said, MustGoOn = mustGoOn, IsLive = true, UrgentTokens = speaker == null ? FirstWordsTokens : 0,
                         IsWaitedFor = speaker == null ? null : () => speaker.RunsShort,
                     });
                 string architecture = model.Config.Architecture;
@@ -145,6 +149,36 @@ namespace TensorSharp.Server
             await foreach (ChatStreamUpdate update in another(language, cancellationToken).ConfigureAwait(false)) yield return update;
         }
 
+        /// <summary>A reply that may call functions, and gives what it announces: where it ends without a call and its words were no more than that it is going to tell, explain or
+        /// do something, it goes on from there, once. (A model that is told to say a sentence ahead of a call does so ahead of a story too, and some of these end there.)</summary>
+        /// <param name="onlyAnnounces">Whether its words are no more than that.</param>
+        /// <param name="goOn">What follows them.</param>
+        /// <param name="pause">Has what speaks the reply say its words to their end: nobody knows yet whether more will follow.</param>
+        internal static async IAsyncEnumerable<ChatStreamUpdate> InFullAsync(IAsyncEnumerable<ChatStreamUpdate> reply, Func<string, Task<bool>> onlyAnnounces,
+            Func<string, IAsyncEnumerable<ChatStreamUpdate>> goOn, Action pause, [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            var words = new StringBuilder();
+            bool called = false;
+            ChatStreamUpdate? end = null;
+            await foreach (ChatStreamUpdate update in reply.WithCancellation(cancellationToken).ConfigureAwait(false))
+            {
+                called |= update.ToolProgressPhase != null || update.ParsedToolCalls is { Count: > 0 };
+                words.Append(update.Piece);
+                if (update.Done && !called && update.FinishReason == "eos") end = update;
+                else yield return update;
+            }
+            if (end is not { } ended) yield break;
+            pause?.Invoke();
+            string said = words.ToString();
+            if (!await onlyAnnounces(said).ConfigureAwait(false))
+            {
+                yield return ended;
+                yield break;
+            }
+            await foreach (ChatStreamUpdate update in goOn(said).WithCancellation(cancellationToken).ConfigureAwait(false))
+                yield return update.Done ? update with { EvalTokens = update.EvalTokens + ended.EvalTokens } : update;
+        }
+
         /// <summary>The functions a live reply is written with: the client's, and the one with which the model begins to think.</summary>
         internal static List<ToolFunction> FunctionsOf(List<ToolFunction> tools, SpokenThoughtPolicy policy)
             => policy?.ThinkFunction is not { } think || tools.Exists(tool => tool.Name == think.Name) ? tools : [.. tools, think];
@@ -155,22 +189,26 @@ namespace TensorSharp.Server
         /// An answer to the user that ought to have been thought about is so too (<see cref="UnthoughtAnswer"/>).
         /// </summary>
         /// <param name="pause">Has what speaks the reply say its words to their end: called where those that follow wait.</param>
-        /// <param name="judge">Finds out whether what the user wants has to be worked out: asked where the reply goes on and does not show it. An answer that has not is given
-        /// as it comes, however long it is. Null: each that gives cause to is thought about.</param>
+        /// <param name="judge">Finds out how sure its model is that what the user wants has to be worked out: asked where the reply goes on, or states a number, and does not show it. An
+        /// answer that has not is given as it comes, however long it is. Null: each that gives cause to is thought about.</param>
         internal static async IAsyncEnumerable<ChatStreamUpdate> UntilItThinksAsync(IAsyncEnumerable<ChatStreamUpdate> reply, SpokenThoughtPolicy policy,
             RealtimeReplyRequest request, Func<string, IAsyncEnumerable<ChatStreamUpdate>> thinking, [EnumeratorCancellation] CancellationToken cancellationToken,
-            Action pause = null, Func<CancellationToken, Task<bool>> judge = null)
+            Action pause = null, Func<CancellationToken, Task<double>> judge = null)
         {
             string think = policy.ThinkFunction.Name;
             var said = new StringBuilder();
-            var answer = new UnthoughtAnswer(policy, request);
+            var answer = new UnthoughtAnswer(policy, request, asks: judge != null);
             bool called = false, thinks = answer.NeedsThought;
             int toItsEnd = 0;       // so much of what it has said is said to its end
-            Task<bool> judged = null;
+            Task<double> judged = null;
             using var over = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             try
             {
-                if (thinks && judge != null && !(thinks = await judge(cancellationToken).ConfigureAwait(false))) answer.Pass();
+                if (thinks && judge != null)
+                {
+                    answer.Judge(await judge(cancellationToken).ConfigureAwait(false));
+                    thinks = answer.NeedsThought;
+                }
                 if (!thinks)
                     await foreach (ChatStreamUpdate update in reply.WithCancellation(cancellationToken).ConfigureAwait(false))
                     {
@@ -205,21 +243,25 @@ namespace TensorSharp.Server
                             yield return next;
                         }
                         // (Speech is made of a word once the next one is known: without that it would stand still in the middle of the last one.)
-                        if (!called && answer.EndsItsFirstSentence)
+                        void ToItsEnd()
                         {
                             pause?.Invoke();
                             toItsEnd = said.Length;
                         }
+                        if (!called && answer.EndsItsFirstSentence) ToItsEnd();
                         if (!called && judge != null && answer.IsUnclear)
                         {
                             // (The words that follow are being written meanwhile.)
                             judged ??= judge(over.Token);
-                            if ((answer.NeedsThought || judged.IsCompleted) && !await judged.ConfigureAwait(false))
-                                foreach (ChatStreamUpdate next in answer.Pass())
+                            if (answer.NeedsThought || judged.IsCompleted)
+                            {
+                                foreach (ChatStreamUpdate next in answer.Judge(await judged.ConfigureAwait(false)))
                                 {
                                     if (!next.Done) said.Append(next.Piece);
                                     yield return next;
                                 }
+                                if (answer.EndsItsFirstSentence) ToItsEnd();
+                            }
                         }
                         if (thinks |= answer.NeedsThought) break;
                         if (called) yield return told;
@@ -240,8 +282,9 @@ namespace TensorSharp.Server
         /// The words of an answer to the user that its model has not asked to think about, as they are given: those that may show that it ought to have
         /// been wait until that is known. It states the result of a sum (<see cref="SpokenThoughtPolicy.WorksOut"/>); it says that it works the answer out
         /// (<see cref="SpokenThoughtPolicy.SaysItThinks"/>), or gives it (<see cref="SpokenThoughtPolicy.Answers"/>); it answers a long question at once
-        /// (<see cref="SpokenThoughtPolicy.LongTurnSeconds"/>); or it explains something (<see cref="SpokenThoughtPolicy.UnthoughtSeconds"/>): that is thought
-        /// about from its first sentence on. The last two are no more than a cause to ask (<see cref="IsUnclear"/>).
+        /// (<see cref="SpokenThoughtPolicy.LongTurnSeconds"/>), or a short one with a number (<see cref="SpokenThoughtPolicy.StatesNumber"/>); or it explains something
+        /// (<see cref="SpokenThoughtPolicy.UnthoughtSeconds"/>): that is thought about from its first sentence on. The last three are no more than a cause to ask
+        /// (<see cref="IsUnclear"/>), and the number is none where nobody can be asked.
         /// </summary>
         private sealed class UnthoughtAnswer
         {
@@ -249,10 +292,11 @@ namespace TensorSharp.Server
             private readonly List<ChatStreamUpdate> _held = new();
             private readonly StringBuilder _first, _more = new();
             private readonly bool _begins, _isLong;
-            private bool _answers, _firstIsOver, _mayGoOn, _goesOn, _concludes, _saysItThinks, _shows;
+            private bool _answers, _mindsNumbers, _firstIsOver, _mayGoOn, _goesOn, _isOver, _concludes, _saysItThinks, _shows;
             private int _given;
 
-            public UnthoughtAnswer(SpokenThoughtPolicy policy, RealtimeReplyRequest request)
+            /// <param name="asks">Its model is asked where it is unclear.</param>
+            public UnthoughtAnswer(SpokenThoughtPolicy policy, RealtimeReplyRequest request, bool asks)
             {
                 _policy = policy;
                 string before = request.Said ?? "";
@@ -268,20 +312,37 @@ namespace TensorSharp.Server
                 // (Beside a spoken turn stands at most a note on its language.)
                 double asked = request.TurnSeconds > 0 || request.History[^1].AudioPaths is { Count: > 0 } ? request.TurnSeconds : policy.SecondsOf(request.History[^1].Content ?? "");
                 _isLong = _begins && policy.LongTurnSeconds > 0 && asked >= policy.LongTurnSeconds;
+                _mindsNumbers = _begins && !_isLong && asks && policy.StatesNumber != null;
             }
 
             /// <summary>It is to be thought about before anything more of it is given.</summary>
             public bool NeedsThought { get; private set; }
 
             /// <summary>Some of it waits, or is to be thought about, though nothing in it shows that it works anything out: only that it goes on after its first sentence, or has
-            /// answered a long question at once.</summary>
+            /// answered a long question at once, or any with a number.</summary>
             public bool IsUnclear => _answers && !_shows && !_saysItThinks && (NeedsThought || _concludes || _goesOn);
 
-            /// <summary>There is nothing to work out in what the user wants: it is given as it comes, first what has waited.</summary>
-            public IReadOnlyList<ChatStreamUpdate> Pass()
+            /// <summary>Its model was asked whether there is anything to work out in what the user wants. Returns what waits no longer.</summary>
+            /// <param name="workedOut">How sure it is that there is.</param>
+            public IReadOnlyList<ChatStreamUpdate> Judge(double workedOut)
             {
-                _answers = _concludes = NeedsThought = false;
-                return Release();
+                EndsItsFirstSentence = false;
+                if (workedOut < _policy.Judgement.Least)
+                {
+                    // It is given as it comes.
+                    _answers = _concludes = NeedsThought = false;
+                    return Release();
+                }
+                if (_mindsNumbers && _concludes && workedOut < _policy.LeastForNumber)
+                {
+                    // (What comes after its first sentence may still explain something.)
+                    _mindsNumbers = _concludes = NeedsThought = false;
+                    EndsItsFirstSentence = _firstIsOver && !_isOver;
+                    return _isOver ? Release() : Release(_first.Length);
+                }
+                // (What was concluded without a thought is a guess: nobody waits for the rest of it.)
+                NeedsThought |= _concludes;
+                return [];
             }
 
             /// <summary>Where the words end with which it says that it thinks; 0 without them.</summary>
@@ -297,6 +358,7 @@ namespace TensorSharp.Server
             public IReadOnlyList<ChatStreamUpdate> Add(ChatStreamUpdate update)
             {
                 _held.Add(update);
+                _isOver = update.Done;
                 EndsItsFirstSentence = false;
                 if (!_answers) return Release();
                 if (update.Done)
@@ -326,13 +388,15 @@ namespace TensorSharp.Server
                 _saysItThinks = said > 0;
                 _shows = worksOut == true || answers;
                 NeedsThought = _shows || _saysItThinks && !string.IsNullOrWhiteSpace(text[said..]);
-                int announced = _isLong ? _policy.Announces?.Invoke(text) ?? 0 : 0;
-                _concludes |= _isLong && _policy.Conclusion(text[announced..]) >= 0;
+                int announced = _isLong || _mindsNumbers ? _policy.Announces?.Invoke(text) ?? 0 : 0;
+                // (One that may be the first term of a sum waits for what follows it.)
+                bool? number = _mindsNumbers && worksOut != null ? _policy.StatesNumber(text[announced..]) : false;
+                _concludes |= number == true || _isLong && _policy.Conclusion(text[announced..]) >= 0;
                 _firstIsOver = _policy.EndsPassage(text);
                 _mayGoOn = _firstIsOver && text[^1] == '.';
                 EndsItsFirstSentence = _firstIsOver && !_mayGoOn && !_concludes && !NeedsThought;
                 if (NeedsThought || _concludes) return [];
-                return Release(_firstIsOver ? text.Length : worksOut == null ? _given : Math.Min(answer, _isLong && announced < text.Length ? _policy.Sayable(text) : text.Length));
+                return Release(_firstIsOver ? text.Length : worksOut == null || number == null ? _given : Math.Min(answer, _isLong && announced < text.Length ? _policy.Sayable(text) : text.Length));
             }
 
             /// <summary>Those that wait, up to a place in the first sentence.</summary>

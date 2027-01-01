@@ -511,6 +511,80 @@ public sealed class LiveReplyTests : IDisposable
         Assert.Equal(expected.TrimEnd('|'), told.ToString());
     }
 
+    /// <summary>A reply whose words only announce what it was to give goes on from there, once: with that, or with the call that brings it. Its model is asked where the reply ends by
+    /// itself and has called nothing, and its words are said to their end meanwhile.</summary>
+    [Theory]
+    [InlineData("I'll| tell| you| one|.", "eos", true, "\n\n|Two| men| walk| into| a| bar|.", "I'll tell you one.|\n\nTwo men walk into a bar.", 1)]
+    [InlineData("I'll| look| that| up|.", "eos", true, "<...>|<look_up>", "I'll look that up.|<look_up>", 1)]
+    [InlineData("It| is| Paris|.", "eos", false, "No", "It is Paris.|", 1)]
+    [InlineData("I'll| look| that| up|.|<...>|<look_up>", "eos", true, "No", "I'll look that up.<look_up>", 0)]
+    [InlineData("I'll| tell| you", "max_tokens", true, "No", "I'll tell you", 0)]
+    public async Task AReplyGivesWhatItAnnounces(string pieces, string finish, bool announces, string more, string expected, int asked)
+    {
+        static async IAsyncEnumerable<ChatStreamUpdate> Told(string pieces, string finish)
+        {
+            foreach (string piece in pieces.Split('|'))
+                yield return piece == "<...>" ? ChatStreamUpdate.ToolProgress("writing", "look_up")
+                    : piece[0] == '<' ? ChatStreamUpdate.Parsed(null, null, [new ToolCall { Name = piece.Trim('<', '>'), Arguments = new() }]) : ChatStreamUpdate.Parsed(piece, null, null);
+            await Task.CompletedTask;
+            yield return new ChatStreamUpdate("", true, 1, 7, 0, 0, 0, 0, finish);
+        }
+        var told = new StringBuilder();
+        var asks = new List<string>();
+        var ends = new List<ChatStreamUpdate>();
+        string whole = pieces.Replace("|", "");
+        await foreach (ChatStreamUpdate update in ChatGenerationPipeline.InFullAsync(Told(pieces, finish), words =>
+            {
+                asks.Add(words);
+                return Task.FromResult(announces);
+            }, words =>
+            {
+                Assert.Equal(whole, words);
+                return Told(more, "eos");
+            }, () => told.Append('|'), CancellationToken.None))
+        {
+            told.Append(update.Piece).AppendJoin("", (update.ParsedToolCalls ?? Array.Empty<ToolCall>()).Select(call => $"<{call.Name}>"));
+            if (update.Done) ends.Add(update);
+        }
+        Assert.Equal(expected, told.ToString());
+        Assert.Equal(Enumerable.Repeat(whole, asked), asks);
+        Assert.Equal((finish, asked > 0 && announces ? 14 : 7), (Assert.Single(ends).FinishReason, ends[0].EvalTokens));
+    }
+
+    /// <summary>What goes on does not end before it has said something, and a line of its own is nothing.</summary>
+    [Fact]
+    public void WhatMustGoOnDoesNotEndAtOnce()
+    {
+        var tokenizer = new Letters("\n", "a", "<end>", "<call>");
+        foreach ((int call, string expected) in new[] { (-1, "3"), (3, "0 1 -") })
+        {
+            using ISequenceStepDriver driver = new ChatGenerationPipeline.NotOverYet(tokenizer, call);
+            var drawn = new List<string>();
+            for (int step = 0; step < 3; step++)
+            {
+                // (The end is likeliest, then a call, a new line and a letter; the line only once.)
+                float[] logits = [step == 0 ? 1 : -9, 0, 3, 2];
+                DriverSlot slot = driver.Next(logits, null, () => Array.IndexOf(logits, logits.Max()));
+                drawn.Add(slot.IsStop ? "-" : slot.Token.ToString());
+                if (slot.IsStop || call < 0) break;
+            }
+            Assert.Equal(expected, string.Join(' ', drawn));
+        }
+    }
+
+    private sealed class Letters(params string[] tokens) : ITokenizer
+    {
+        public string[] Vocab => tokens;
+        public int VocabSize => tokens.Length;
+        public int BosTokenId => -1;
+        public int[] EosTokenIds => [2];
+        public List<int> Encode(string text, bool addSpecial = true) => throw new NotSupportedException();
+        public string Decode(List<int> ids) => string.Concat(ids.Select(id => tokens[id]));
+        public void AppendTokenBytes(int tokenId, List<byte> buffer) => buffer.AddRange(Encoding.UTF8.GetBytes(tokens[tokenId]));
+        public bool IsEos(int tokenId) => tokenId == 2;
+        public int LookupToken(string tokenStr) => Array.IndexOf(tokens, tokenStr);
+    }
+
     /// <summary>So are the words before a call once it opens: which function it calls takes its model a while to write.</summary>
     [Fact]
     public async Task TheWordsBeforeACallAreSaidToTheirEndOnceItOpens()
@@ -609,28 +683,49 @@ public sealed class LiveReplyTests : IDisposable
         if (!pieces.Contains('<')) Assert.Equal((pieces.Replace("|", ""), 1), await All(new RealtimeReplyRequest { History = results, TurnSeconds = seconds }));
     }
 
-    /// <summary>That it goes on for long, or answers a long question at once, is only a cause to ask whether there was anything to work out. Its model is asked once the reply goes on;
-    /// if there was not, all of it is given as it comes. Where it shows that it works something out nobody is asked.</summary>
+    /// <summary>That it goes on for long, or answers a long question at once, or any with a number, is only a cause to ask whether there was anything to work out. Its model is asked once
+    /// the reply does; if there was not, all of it is given as it comes. Where it shows that it works something out nobody is asked.</summary>
     [Theory]
     [InlineData(3, true, "Once upon a time there was a fox.| He counted| the stars every night, until one of them fell into the lake behind the hill,| and that was the 7th of them.| It shone on.|",
         "Once upon a time there was a fox. He counted the stars every night, until one of them fell into the lake behind the hill, and that was the 7th of them. It shone on.", 1)]
     [InlineData(3, false, "Once upon a time there was a fox.| He counted| the stars every night, until one of them fell into the lake behind the hill, and it was cold, and it was dark, and it was late, and he was all alone out there,|| and that was the 7th.",
         "Once upon a time there was a fox.(thinks after 'Once upon a time there was a fox.')", 1)]
     // It ends before that, or calls something: it is given either way.
-    [InlineData(3, false, "It is a quarter past eight now.| Shall I| go on?", "It is a quarter past eight now. Shall I go on?", 1)]
+    [InlineData(3, false, "It is raining in Paris now.| Shall I| go on?", "It is raining in Paris now. Shall I go on?", 1)]
     [InlineData(3, false, "I will do that for you.| It takes a while.|<look_up>", "I will do that for you. It takes a while.<look_up>", 1)]
     // The question took long.
     [InlineData(9, true, "There| are| 3| ways| to| do| that|.| The| first| is| yours|.", "There are 3 ways to do that. The first is yours.", 1)]
     [InlineData(9, false, "There| are| 3| ways| to| do| that|.| The| first| is| yours|.", "(thinks after '')", 1)]
     [InlineData(9, true, "Three|.", "Three.", 1)]
+    // The answer is a number.
+    [InlineData(3, true, "You| have| 5| instruments|.", "You have 5 instruments.", 1)]
+    [InlineData(3, false, "You| have| 5| instruments|.", "You have(thinks after 'You have')", 1)]
+    [InlineData(3, true, "一共|是|十|四|块|。", "一共是十四块。", 1)]
+    [InlineData(3, false, "一共|是|十|四|块|。", "一共是(thinks after '一共是')", 1)]
+    [InlineData(3, false, "Nine| to| five|.|<think>", "(thinks after '')", 1)]
+    // (What it is about to do is none.)
+    [InlineData(3, false, "I'll| set| that| for| 5| minutes|.|<look_up>", "I'll set that for 5 minutes.<look_up>", 0)]
     // One sentence, or nothing but a call: nobody asks.
-    [InlineData(3, false, "It is a quarter past eight now.", "It is a quarter past eight now.", 0)]
+    [InlineData(3, false, "It is raining in Paris now.", "It is raining in Paris now.", 0)]
     [InlineData(3, false, "Let me look that up for you.|<look_up>", "Let me look that up for you.<look_up>", 0)]
     [InlineData(3, true, "|<think>", "(thinks after '')", 0)]
     // It works something out.
     [InlineData(3, true, "327|加|48|等于|375|。", "(thinks after '')", 0)]
     [InlineData(3, true, "I'll| work| that| out|.| So| the| answer| is| 4|.", "I'll work that out.(thinks after 'I'll work that out.')", 0)]
-    public async Task ItsModelIsAskedWhetherAnAnswerHadToBeThoughtAbout(double seconds, bool told, string pieces, string expected, int asked)
+    public Task ItsModelIsAskedWhetherAnAnswerHadToBeThoughtAbout(double seconds, bool told, string pieces, string expected, int asked) => IsAskedAsync(seconds, told ? 0 : 1, pieces, expected, asked);
+
+    /// <summary>A number is there already, and most of them are right: it waits for a thought only if the model is quite sure. What is explained after it still does.</summary>
+    [Theory]
+    [InlineData(3, "You| have| 5| instruments|.", "You have 5 instruments.")]
+    [InlineData(3, "You| have| 5| instruments|.| Shall| I| go| on|?", "You have 5 instruments. Shall I go on?")]
+    [InlineData(3, "There| are| 3| of| them| in| all|.| He counted them every night, until one of them fell into the lake behind the hill, and it was cold, and it was dark, and it was late, and he was all alone out there,|| and that",
+        "There are 3 of them in all.(thinks after 'There are 3 of them in all.')")]
+    // The question took long.
+    [InlineData(9, "You| have| 5| instruments|.", "(thinks after '')")]
+    public Task ANumberNeedsASurerModelToWait(double seconds, string pieces, string expected)
+        => IsAskedAsync(seconds, (SophonThoughts.Policy.Judgement.Least + SophonThoughts.Policy.LeastForNumber) / 2, pieces, expected, 1);
+
+    private static async Task IsAskedAsync(double seconds, double workedOut, string pieces, string expected, int asked)
     {
         foreach (bool atOnce in new[] { true, false })
         {
@@ -644,7 +739,7 @@ public sealed class LiveReplyTests : IDisposable
                     else yield return ChatStreamUpdate.Parsed(piece, null, null);
                 }
                 // (Only one that gives cause to waits for the answer.)
-                answered.TrySetResult(!told);
+                answered.TrySetResult(true);
                 await Task.CompletedTask;
                 yield return new ChatStreamUpdate("", true, 1, 1, 0, 0, 0, 0, "eos");
             }
@@ -660,9 +755,8 @@ public sealed class LiveReplyTests : IDisposable
                 Thinking, CancellationToken.None, judge: async stop =>
                 {
                     asks++;
-                    if (atOnce) return !told;
-                    await Task.WhenAny(answered.Task, Task.Delay(50, stop));
-                    return !told;
+                    if (!atOnce) await Task.WhenAny(answered.Task, Task.Delay(50, stop));
+                    return workedOut;
                 }))
             {
                 given.Append(update.Piece).AppendJoin("", (update.ParsedToolCalls ?? Array.Empty<ToolCall>()).Select(call => $"<{call.Name}>"));
@@ -691,7 +785,7 @@ public sealed class LiveReplyTests : IDisposable
         int asks = 0;
         var given = new StringBuilder();
         await foreach (ChatStreamUpdate update in ChatGenerationPipeline.UntilItThinksAsync(Told(ChatStreamUpdate.Parsed(" one", null, null), ChatStreamUpdate.Parsed(" does.", null, null)),
-            SophonThoughts.Policy, request, said => Told(ChatStreamUpdate.Parsed($"(thinks after '{said}')", null, null)), CancellationToken.None, judge: _ => Task.FromResult(asks++ < 0 || !told)))
+            SophonThoughts.Policy, request, said => Told(ChatStreamUpdate.Parsed($"(thinks after '{said}')", null, null)), CancellationToken.None, judge: _ => Task.FromResult(asks++ < 0 || !told ? 1.0 : 0)))
             given.Append(update.Piece);
         Assert.Equal((expected, 1), (given.ToString(), asks));
     }

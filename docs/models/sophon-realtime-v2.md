@@ -123,10 +123,12 @@ rules are those of the project's own server unless this section says otherwise.
 - **Functions.** In a session with functions the model answers or calls at once, without a thought. The project's server
   thinks before it calls, which [did not make the calls better](#functions). For a question that has to be thought about
   the model has one more function, which the client neither declares nor sees: when it calls that, or only says that it
-  will work something out, the reply goes on as one that is thought about. So does an explanation that goes on for long
-  without either, if the model finds, asked as above, that there was something to work out. Before the first call of a
-  turn the model says "One moment." in the user's language, so that the call is not met with silence. The client sends
-  the results and a `response.create`, as with OpenAI's models.
+  will work something out, the reply goes on as one that is thought about. So does an answer with a number in its first
+  sentence, or an explanation that goes on for long, if the model finds, asked as above, that there was something to work
+  out. Where a short reply ends without a call, the model is asked in the same way whether it has only announced what it
+  was to give, such as a story or an explanation: then the reply goes on and gives it. Before the first call of a turn the
+  model says "One moment." in the user's language, so that the call is not met with silence. The client sends the results
+  and a `response.create`, as with OpenAI's models.
 - **Text only.** With `output_modalities: ["text"]` nobody waits for a first sound, so the model thinks to the end and
   then writes the reply.
 - **The language.** The model answers in the language it hears. One named in the session
