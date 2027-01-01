@@ -184,6 +184,68 @@ public sealed class GgmlCudaRowInvariantOpsTests
         Assert.True(apart.Count == 0, string.Join("\n", apart));
     }
 
+    /// <summary>The blocks of a packed matrix (the in-projection of Qwen 3.5's delta net: a one-row step multiplies it whole, a
+    /// verify window block by block) are rows of the whole matrix's one-column product. Since ggml 1.4 ggml-cuda sums a row of a BF16
+    /// matrix over more warps the fewer rows the matrix has, so a block of 16 rows alone rounds apart from the same rows among 4,640.</summary>
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [MemberData(nameof(Types))]
+    public void BlocksOfAPackedMatrixAreRowsOfItsOneColumnProduct(string name, int type, int blockValues, int blockBytes, int[] scaleOffsets)
+    {
+        using var lane = new NetworkGraphTests.LaneContext(NetworkGraphTests.PinnedGgmlLane);
+        using IDisposable invariant = RowInvariantGgmlCuda.On();
+        const int k = 1024, rows = 4640;
+        int[] blocks = { 2560, 2048, 16, 16 };
+        var rng = new Random(4640 + type);
+        byte[] w = Weights(type, blockValues, blockBytes, scaleOffsets, rng, (long)k * rows);
+        float[] x = Activations(rng, k * 5);
+        var whole = new float[5][];
+        for (int j = 0; j < whole.Length; j++) whole[j] = Product(type, w, k, x.AsSpan(j * k, k).ToArray(), 1, rows);
+        var apart = new List<string>();
+        foreach (int n in new[] { 1, 2, 5 })
+        {
+            float[][] parts = BlockProducts(type, w, k, rows, blocks, x.AsSpan(0, k * n).ToArray(), n);
+            for (int p = 0, first = 0; p < blocks.Length; first += blocks[p++])
+                for (int j = 0; j < n; j++)
+                    if (!parts[p].AsSpan(j * blocks[p], blocks[p]).SequenceEqual(whole[j].AsSpan(first, blocks[p])))
+                        apart.Add($"{name}: rows {first} to {first + blocks[p] - 1}, column {j} of {n}");
+        }
+        Assert.True(apart.Count == 0, string.Join("\n", apart));
+    }
+
+    /// <summary>The products of consecutive blocks of a matrix's rows with the same columns, in one step's program.</summary>
+    private static float[][] BlockProducts(int type, byte[] w, int k, int rows, int[] blocks, float[] x, int n)
+    {
+        IntPtr wp = Marshal.AllocHGlobal(w.Length), xp = Marshal.AllocHGlobal(x.Length * sizeof(float));
+        try
+        {
+            Marshal.Copy(w, 0, wp, w.Length);
+            Marshal.Copy(x, 0, xp, x.Length);
+            var b = new GraphProgramBuilder(record: true);
+            b.MarkRowSteps();
+            int wl = b.Leaf(GraphLeafRole.Weight, type, stackalloc long[] { k, rows }, wp, w.Length);
+            int xl = b.Leaf(GraphLeafRole.Weight, GraphFormat.F32, stackalloc long[] { k, n }, xp, (long)x.Length * sizeof(float));
+            long rowBytes = w.Length / rows, first = 0;
+            foreach (int count in blocks)
+            {
+                // A block as StandardDecoderModel's MatMulRows views it.
+                int block = b.Op(GraphOp.View, [wl], [2, k, count, 1, 1, rowBytes, 0, 0, first * rowBytes]);
+                b.Output(b.Op(GraphOp.MulMat, block, xl), (long)count * n);
+                first += count;
+            }
+            using IGraphPlan plan = GgmlGraphExecutor.For(GgmlBackendType.Cuda).Compile(b.ToProgram(replayable: false, reorder: false));
+            Assert.True(plan.Run(ReadOnlySpan<int>.Empty, ReadOnlySpan<IntPtr>.Empty, ReadOnlySpan<long>.Empty), plan.LastError);
+            return blocks.Select((_, i) => (float[])plan.Outputs[i].Clone()).ToArray();
+        }
+        finally
+        {
+            foreach (IntPtr p in new[] { wp, xp })
+            {
+                GgmlBasicOps.InvalidateHostBuffer(p);
+                Marshal.FreeHGlobal(p);
+            }
+        }
+    }
+
     private const int Experts = 16, Used = 4;
 
     private static float[] ExpertProduct(int type, byte[] w, int k, float[] x, bool perRoute, int[] ids, int n, int used = Used,

@@ -509,6 +509,8 @@ namespace
         std::unordered_map<const ggml_tensor*, ggml_tensor*> float_rows;
         // The best so many of an index's scores as TSG_GRAPH_PROMPT_PICKS nodes, by the scores: one for every layer that shares them.
         std::map<std::pair<const ggml_tensor*, std::int64_t>, ggml_tensor*> prompt_picks;
+        // Row-invariant steps: the whole product of a packed BF16 matrix, by the matrix and the rows, which its blocks share (weight_product).
+        std::map<std::pair<const ggml_tensor*, const ggml_tensor*>, ggml_tensor*> packed_products;
         std::deque<tsg::Int4Pair> int4_pairs;
         int dit_regions = 0;                                     // regions served as DiT offload nodes
         // The rotated INT8 form of --diffusion-products int8 (tsg_int8_rot.h, int8rot_product): the weights' rotated rows
@@ -1001,6 +1003,24 @@ namespace
         }
         if (prec == 0)
             if (ggml_tensor* r = wide_swiglu_product(g, w, x)) return r;
+        // Row-invariant steps: a block of a larger BF16 matrix comes out of the whole matrix's product. Since ggml 1.4 the warps that sum a row
+        // of a BF16 matrix against one column depend on how many rows the matrix has (gemv16 in mm-small-m.cu: the fewer, the more warps), so
+        // the same row may round apart in a block and in the whole. A one-row step multiplies by a packed matrix where a window takes its
+        // blocks (the in-projection of Qwen 3.5's delta net): every step then multiplies by the whole, once for the blocks that read the same rows.
+        if (w->type == GGML_TYPE_BF16 && w->view_src != nullptr && row_invariant(g) && x->ne[1] <= kRowInvariantRows && x->ne[2] == 1 && x->ne[3] == 1
+            && w->ne[2] == 1 && w->ne[3] == 1)
+        {
+            ggml_tensor* whole = w->view_src;
+            const Leaf* leaf = leaf_of(g, whole);
+            if (leaf != nullptr && leaf->role == LEAF_WEIGHT && whole->ne[0] == w->ne[0] && whole->nb[1] == w->nb[1] && whole->ne[1] > w->ne[1]
+                && whole->ne[2] == 1 && whole->ne[3] == 1 && w->view_offs % w->nb[1] == 0)
+            {
+                ggml_tensor*& product = g->packed_products[{ whole, x }];
+                if (product == nullptr) product = weight_product(g, whole, x);
+                ggml_tensor* rows = ggml_view_2d(g->ctx, product, w->ne[1], x->ne[1], product->nb[1], w->view_offs / w->nb[1] * sizeof(float));
+                return x->ne[1] == 1 ? rows : ggml_cont(g->ctx, rows);
+            }
+        }
         // Row-invariant steps (row_invariant): each row of a float matrix's product a one-column product on the broadcast
         // axis, a quantized matrix's rows in one pass with ggml-cuda's one-column arithmetic (tsg_rowinv.h), else in
         // products of its one-layout width (mat_vec_columns).
