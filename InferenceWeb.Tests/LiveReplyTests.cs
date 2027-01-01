@@ -551,6 +551,61 @@ public sealed class LiveReplyTests : IDisposable
         Assert.Equal((finish, asked > 0 && announces ? 14 : 7), (Assert.Single(ends).FinishReason, ends[0].EvalTokens));
     }
 
+    /// <summary>A number in a short reply waits for what its model says of it. Once that is known the reply's words are all said to their end, and only then is its model asked
+    /// whether there were to be more.</summary>
+    [Theory]
+    [InlineData("There| are| 8| planets|.", 0.3, "There are 8 planets.|?")]
+    [InlineData("There| are| 8| planets|.", 0.9, "There are|(thinks after 'There are')")]
+    [InlineData("It| is| 8|.", 0.7, "It is 8.|?")]
+    [InlineData("It| is| so|.", 0.9, "It is so.|?")]
+    public async Task AShortAnswerWithANumberIsSaidInOnePiece(string pieces, double workedOut, string expected)
+    {
+        var told = new StringBuilder();
+        var over = new TaskCompletionSource();
+        async IAsyncEnumerable<ChatStreamUpdate> Written()
+        {
+            foreach (string piece in pieces.Split('|')) yield return ChatStreamUpdate.Parsed(piece, null, null);
+            await Task.CompletedTask;
+            over.TrySetResult();
+            yield return new ChatStreamUpdate("", true, 1, 1, 0, 0, 0, 0, "eos");
+        }
+        static async IAsyncEnumerable<ChatStreamUpdate> Thinking(string said)
+        {
+            await Task.CompletedTask;
+            yield return ChatStreamUpdate.Parsed($"(thinks after '{said}')", null, null);
+        }
+        IAsyncEnumerable<ChatStreamUpdate> whole = ChatGenerationPipeline.InFullAsync(Written(), _ =>
+        {
+            told.Append('?');
+            return Task.FromResult(false);
+        }, _ => throw new InvalidOperationException("It is whole."), () => told.Append('|'), CancellationToken.None);
+        await foreach (ChatStreamUpdate update in ChatGenerationPipeline.UntilItThinksAsync(whole, SophonThoughts.Policy, new RealtimeReplyRequest { History = Ask("How many?"), TurnSeconds = 2 },
+            Thinking, CancellationToken.None, () => told.Append('|'), async _ =>
+            {
+                await over.Task;
+                return workedOut;
+            }))
+            told.Append(update.Piece);
+        Assert.Equal(expected, told.ToString());
+    }
+
+    /// <summary>The point of a number is not the end of its sentence, when its model is known to have nothing to work out just then.</summary>
+    [Fact]
+    public async Task ANumberIsNotSaidInTwoPieces()
+    {
+        static async IAsyncEnumerable<ChatStreamUpdate> Written()
+        {
+            foreach (string piece in "Pi is exactly or nearly| 3|.|14|.| It| goes| on|.".Split('|')) yield return ChatStreamUpdate.Parsed(piece, null, null);
+            await Task.CompletedTask;
+            yield return new ChatStreamUpdate("", true, 1, 1, 0, 0, 0, 0, "eos");
+        }
+        var told = new StringBuilder();
+        await foreach (ChatStreamUpdate update in ChatGenerationPipeline.UntilItThinksAsync(Written(), SophonThoughts.Policy, new RealtimeReplyRequest { History = Ask("What is pi?"), TurnSeconds = 2 },
+            said => throw new InvalidOperationException(said), CancellationToken.None, () => told.Append('|'), _ => Task.FromResult(0.7)))
+            told.Append(update.Piece);
+        Assert.Equal("Pi is exactly or nearly 3.14.| It goes on.", told.ToString());
+    }
+
     /// <summary>What goes on does not end before it has said something, and a line of its own is nothing.</summary>
     [Fact]
     public void WhatMustGoOnDoesNotEndAtOnce()

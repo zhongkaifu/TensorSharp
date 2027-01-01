@@ -168,6 +168,7 @@ namespace TensorSharp.Server
                 else yield return update;
             }
             if (end is not { } ended) yield break;
+            yield return ChatStreamUpdate.Text("") with { EndsWords = true };
             pause?.Invoke();
             string said = words.ToString();
             if (!await onlyAnnounces(said).ConfigureAwait(false))
@@ -337,7 +338,7 @@ namespace TensorSharp.Server
                 {
                     // (What comes after its first sentence may still explain something.)
                     _mindsNumbers = _concludes = NeedsThought = false;
-                    EndsItsFirstSentence = _firstIsOver && !_isOver;
+                    EndsItsFirstSentence = _firstIsOver && !_mayGoOn && !_isOver;
                     return _isOver ? Release() : Release(_first.Length);
                 }
                 // (What was concluded without a thought is a guess: nobody waits for the rest of it.)
@@ -358,10 +359,10 @@ namespace TensorSharp.Server
             public IReadOnlyList<ChatStreamUpdate> Add(ChatStreamUpdate update)
             {
                 _held.Add(update);
-                _isOver = update.Done;
+                _isOver = update.Done || update.EndsWords;
                 EndsItsFirstSentence = false;
                 if (!_answers) return Release();
-                if (update.Done)
+                if (_isOver)
                 {
                     NeedsThought = _concludes || _saysItThinks;
                     return NeedsThought ? [] : Release();

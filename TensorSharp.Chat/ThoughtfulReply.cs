@@ -323,6 +323,9 @@ namespace TensorSharp.Server
         /// <summary>All that the reply has said, <c>said</c> first.</summary>
         public string Said { get; private set; }
 
+        /// <summary>What its model has written of that.</summary>
+        public string Written => _written;
+
         /// <summary>The tokens written of it, what was not said among them.</summary>
         public int Tokens { get; private set; }
 
@@ -382,8 +385,8 @@ namespace TensorSharp.Server
                 if (thought.IsWhole)
                 {
                     WholeAt ??= _clock.Seconds;
-                    // A reply that says nothing, or stops after it has said that it is thinking, is none.
-                    bool mustGoOn = boughtTime || Said.Trim().Length == 0;
+                    // A reply that says nothing, or stops after it has said that it is thinking (of its own accord, or while it waited), is none.
+                    bool mustGoOn = boughtTime || _isApart || Said.Trim().Length == 0;
                     int before = Said.Length;
                     await foreach (string words in WriteOnAsync(thought, mustGoOn: false, cancellationToken).ConfigureAwait(false)) yield return words;
                     OwesAnswer = mustGoOn && Said.Length == before && !WasCut && !_answeredAgain;
@@ -709,11 +712,12 @@ namespace TensorSharp.Server
             {
                 if (_isNew) return words;
                 if (IsOver) return "";
-                string before = Plain(_waiting);
+                string before = _waiting;
                 if (IsHowOneBegins(Plain(_waiting += words))) return "";
-                if (_sentences.Contains(before))
+                if (!GoesOn(before, words) && _sentences.Contains(Plain(before)))
                 {
-                    _waiting = "";
+                    // (What stood between it and the next one stays.)
+                    _waiting = before[before.TrimEnd().Length..];
                     HasOnlyRepeated = true;
                     return Add(words);
                 }
@@ -734,12 +738,23 @@ namespace TensorSharp.Server
                 return _waiting;
             }
 
+            /// <summary>These words are still of the sentence before them: "It is 391", "It is 39.5" and "It is 39 days" are not "It is 39" said again.</summary>
+            private static bool GoesOn(string before, string words)
+            {
+                int last = before.Length - 1;
+                while (last >= 0 && !char.IsLetterOrDigit(before[last])) last--;
+                return last >= 0 && OneSentence().IsMatch(before[last..] + words);
+            }
+
             private bool IsInAnotherLanguage() => _language != null && languageOf(_waiting) is { } other && other != _language;
 
             private bool IsHowOneBegins(string words) => words.Length == 0 || _sentences.Exists(sentence => sentence.StartsWith(words, StringComparison.Ordinal));
 
             [GeneratedRegex(@"(?<=[.!?])(?=\s)|(?<=[。！？])|\n")]
             private static partial Regex SentenceEnd();
+
+            [GeneratedRegex(@"^(?:.[ \t]*[\p{L}\p{N}]|\d[.,:/]\d)")]
+            private static partial Regex OneSentence();
         }
 
         /// <summary>The reply has said these words before, whatever stood around them.</summary>

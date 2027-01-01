@@ -98,6 +98,9 @@ namespace TensorSharp.Server
         /// <summary>A spoken reply as a later turn splices it back (terminal update of a reply that spoke, else null).</summary>
         public SpokenTurnRecord SpokenTurn { get; init; }
 
+        /// <summary>These are all its words, unless it turns out that it has only announced what it was to say: what waited for more of them waits no longer. An update without any, which the terminal one follows.</summary>
+        internal bool EndsWords { get; init; }
+
         /// <summary>A piece of a spoken reply's speech.</summary>
         public static ChatStreamUpdate AudioChunk(float[] samples, int sampleRate) =>
             new(string.Empty, false, 0, 0, 0, 0, 0, 0, null) { Audio = samples, AudioSampleRate = sampleRate };

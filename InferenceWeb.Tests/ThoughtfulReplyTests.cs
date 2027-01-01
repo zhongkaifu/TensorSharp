@@ -301,6 +301,39 @@ namespace InferenceWeb.Tests
             Assert.InRange(reply.WholeAt!.Value, 46, 50);
         }
 
+        /// <summary>Nor is it a reply's last word, whatever it said before that: one that owes no answer by then still says what it concludes.</summary>
+        [Fact]
+        public void ThatItIsStillThinkingIsNotItsLastWord()
+        {
+            var model = new Model { Thought = Enumerable.Range(1, 1500).Select(i => (i * 0.03, " so")).ToArray(), WholeAfter = 16, Else = "" };
+            model.Clauses.Enqueue((" Tom is the tallest of them all.", false));
+            model.Rests.Enqueue("");
+            model.Rests.Enqueue(" So the answer is Tom.");
+            const string first = "I'll work that out.";
+            ThoughtfulReply reply = Reply(model, out ReplyVoice voice, said: first, isSpeaking: true);
+            voice.Say(first);
+            voice.Add(1.5);
+            Assert.Matches(@"^ Tom is the tallest of them all\.( [^.]+\.)* So the answer is Tom\.$", Speak(model, reply, voice));
+            Assert.Contains("thinking", reply.Said);
+            Assert.DoesNotContain("thinking", reply.Written);
+            Assert.Empty(model.Rests);
+        }
+
+        /// <summary>A sentence that only begins as one that was said is another.</summary>
+        [Theory]
+        [InlineData("So the answer is 39.", "So the answer is 3|9|1.", "So the answer is 391.")]
+        [InlineData("So the answer is 39.", "So the answer is 3|9|.| No more.", " No more.")]
+        [InlineData("答案是39。", "答案是3|9|个。", "答案是39个。")]
+        [InlineData("答案是39。", "答案是3|9|。|对。", "对。")]
+        [InlineData("It is a cat.", "It is a cat| indeed.", "It is a cat indeed.")]
+        [InlineData("It is 39.", "It is 39|.|5.", "It is 39.5.")]
+        [InlineData("It is 39.", "It is 39.|\n\n|5 more.", "\n\n5 more.")]
+        public void OnlyAWholeSentenceIsSaidAgain(string said, string goesOn, string isNew)
+        {
+            var again = new ThoughtfulReply.NotAgain(said);
+            Assert.Equal(isNew, string.Concat(goesOn.Split('|').Select(again.Add)) + again.End());
+        }
+
         /// <summary>A reply that has just said that it thinks does so at once. It says no such thing again, and nothing of what it would have concluded
         /// before it knew.</summary>
         [Fact]

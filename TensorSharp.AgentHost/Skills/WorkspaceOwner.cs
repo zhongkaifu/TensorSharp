@@ -49,11 +49,15 @@ namespace TensorSharp.AgentHost.Skills
         {
             try
             {
+                // Whole from the start: a host that finds a stamp without its content takes the
+                // workspace for an orphan's.
+                string path = Path.Combine(workspaceRoot, FileName), written = path + ".new";
                 File.WriteAllText(
-                    Path.Combine(workspaceRoot, FileName),
+                    written,
                     Environment.ProcessId.ToString(CultureInfo.InvariantCulture)
                         + "\n" + StartTicks(Process.GetCurrentProcess()).ToString(CultureInfo.InvariantCulture)
                         + "\n");
+                File.Move(written, path, overwrite: true);
             }
             catch (Exception ex) when (ex is not (OutOfMemoryException or StackOverflowException))
             {

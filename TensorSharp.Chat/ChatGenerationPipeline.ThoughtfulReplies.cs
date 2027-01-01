@@ -64,7 +64,7 @@ namespace TensorSharp.Server
                 if (reply.WantsToCall)
                 {
                     bool any = false;
-                    await foreach (ChatStreamUpdate update in OnceItHasThoughtAsync(calling(decoder, voice.EndPassage, reply.Said[(request.Said?.Length ?? 0)..], ct), policy, ct).ConfigureAwait(false))
+                    await foreach (ChatStreamUpdate update in OnceItHasThoughtAsync(calling(decoder, voice.EndPassage, reply.Written[(request.Said?.Length ?? 0)..], ct), policy, ct).ConfigureAwait(false))
                     {
                         if (update.Done) end = update with { ReasoningTokens = reply.ThoughtTokens };
                         else yield return update;
