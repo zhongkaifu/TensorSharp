@@ -61,7 +61,7 @@ jobs:
             kernels: "75,120"
           - rid: win-x64
             os: windows-latest
-            timeout: 110
+            timeout: 130
             native: "75-real;120-real"
             kernels: "75,120"
           - rid: linux-arm64-GB10
