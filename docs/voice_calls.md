@@ -52,8 +52,8 @@ The chat's choices hold for its calls: the skills and MCP servers that are switc
 
 - **It interrupts itself or answers its own words.** The microphone hears the loudspeaker. The browser and TensorAgent
   remove that echo, but not perfectly in every room: use headphones or lower the volume. This removal needs the first
-  words of a call to adapt. During the first two seconds of its voice, therefore, only a sound of 0.6 s or more interrupts
-  it, not a short "stop".
+  words of a call to adapt. During the first two seconds of its voice, therefore, it takes about a second of speech to
+  interrupt it, not a short "stop".
 - **It breaks off when somebody else speaks.** It cannot tell voices apart. Switch the microphone off in the bar while you
   talk with others.
 - **It pauses in the middle of an answer.** It thinks before it states what it has to work out, and says that it is still

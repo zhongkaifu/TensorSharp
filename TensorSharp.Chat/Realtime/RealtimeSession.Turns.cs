@@ -62,8 +62,9 @@ namespace TensorSharp.Server.Realtime
         /// <summary>What takes the voice out of the microphone's sound, in the browser or the device, has to learn the room first: half a second into a
         /// conversation's first words it lets the voice through for a moment, as loud as the user (Apple's does, beside a MacBook's loudspeaker), and the
         /// reply broke itself off. Until the voice has been heard for so long, a sound that begins while it plays, or so soon after it, is the user's only
-        /// once it has lasted longer than such a moment.</summary>
-        internal const double EchoLearnt = 2.0, EchoSound = 0.6;
+        /// once it has lasted longer than such a moment, the short pauses in it (<see cref="SpeechDetector.Gap"/>) not counted. (Of 214 recorded questions 194 had as much speech
+        /// with no longer pause in it, after 0.9 s for most; only 86 had even 0.6 s without any.)</summary>
+        internal const double EchoLearnt = 2.0, EchoSound = 0.8, EchoGap = 0.1;
         private const double EchoDelay = 0.25;
 
         /// <summary>Audio this far ahead of the clock is not being recorded as it comes. What the network held back may come at once,
@@ -182,7 +183,7 @@ namespace TensorSharp.Server.Realtime
             {
                 // Audio that is ahead of the clock waits for the model's answer, as a live pause would have.
                 if (_turn?.Asking != null && !Live) return;
-                if (_detector is { InTurn: false, SpeechSeconds: 0 }) _detector.Beginning = MayHearItself ? EchoSound : FirstSound;
+                if (_detector is { InTurn: false, SpeechSeconds: 0 }) (_detector.Beginning, _detector.Gap) = MayHearItself ? (EchoSound, EchoGap) : (FirstSound, 0);
                 SpeechFrame frame = _detector.Next(Buffered(_framed, SpeechDetector.FrameSamples));
                 _framed += SpeechDetector.FrameSamples;
                 switch (frame)
@@ -193,7 +194,7 @@ namespace TensorSharp.Server.Realtime
                         break;
                     case SpeechFrame.Began:
                         DropAudio(Math.Max(0, _framed - Prefix(detection) - Samples(Late)));
-                        _turn = new Turn { LeadIn = Math.Max(0, _framed - Samples(_detector.SpeechSeconds)), Time = UsersTime };
+                        _turn = new Turn { LeadIn = Math.Max(0, _framed - Samples(_detector.SoundSeconds)), Time = UsersTime };
                         Emit(new RealtimeSpeechStarted(Milliseconds(_bufferStart), _turn.ItemId));
                         if (detection.Interrupts) Interrupt(_turn);
                         // (What they did not hear of the last reply has left it.)
@@ -217,7 +218,7 @@ namespace TensorSharp.Server.Realtime
         }
 
         /// <summary>How much later than others the sound that begins now is known for speech (<see cref="EchoSound"/>).</summary>
-        private double Late => Math.Max(0, _detector.SpeechSeconds - FirstSound);
+        private double Late => Math.Max(0, _detector.SoundSeconds - FirstSound);
 
         /// <summary>How much of the voice the user has not heard yet, in seconds (less than none: since when they have heard it all).</summary>
         private double VoiceLeft => _time.GetElapsedTime(_time.GetTimestamp(), _voiceUntil).TotalSeconds;
@@ -232,6 +233,13 @@ namespace TensorSharp.Server.Realtime
         {
             _voiceUntil = Math.Max(_voiceUntil, _time.GetTimestamp()) + (long)(seconds * _time.TimestampFrequency);
             _voice += seconds;
+        }
+
+        /// <summary>The client plays no more of what it has of it.</summary>
+        private void VoiceEnds()
+        {
+            _voice = VoiceHeard;
+            _voiceUntil = 0;
         }
 
         private int Prefix(RealtimeTurnDetection detection) => Samples(PrefixOf(detection, Judges(detection)).TotalSeconds + FirstSound);
@@ -255,9 +263,8 @@ namespace TensorSharp.Server.Realtime
         /// <summary>The user speaks while a reply is given, or soon after: it stops, and what they did not hear of it was never said.</summary>
         private void Interrupt(Turn turn)
         {
-            // The client plays no more of what it has: of the replies before the last, too, only what was heard was said.
-            _voice = VoiceHeard;
-            _voiceUntil = 0;
+            // (Of the replies before the last, too, only what was heard was said.)
+            VoiceEnds();
             double behind = Reaction + Late;
             foreach (Response earlier in _playing.ToArray())
                 if (earlier != _reply && earlier.Whole && earlier.HeardSeconds(_time, behind) is var part && part < earlier.SoundSeconds - 0.3)
@@ -282,7 +289,7 @@ namespace TensorSharp.Server.Realtime
             turn.Merges = reply;
             turn.Before = reply.Heard;
             turn.Language = reply.Question.Language;
-            turn.Mistaken = heard < Noticed ? Math.Max(_end.Mistaken, (_bufferStart + _framed - _end.At) / (double)Rate - _detector.SpeechSeconds) : _end.Mistaken;
+            turn.Mistaken = heard < Noticed ? Math.Max(_end.Mistaken, (_bufferStart + _framed - _end.At) / (double)Rate - _detector.SoundSeconds) : _end.Mistaken;
             SetAside(reply, true);
         }
 

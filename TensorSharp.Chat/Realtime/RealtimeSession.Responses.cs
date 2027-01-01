@@ -198,6 +198,7 @@ namespace TensorSharp.Server.Realtime
             Response reply = responseId == null || responseId == _active?.Id ? _active : _beside.Find(other => other.Id == responseId);
             if (reply == null) throw new RealtimeRequestException("response_cancel_not_active", null, "Cancellation failed: no active response found.");
             DropDraft();
+            if (reply == _active) VoiceEnds();
             Close(reply, RealtimeResponseStatus.Cancelled, heard: reply.HeardSeconds(_time, 0));
         }
 

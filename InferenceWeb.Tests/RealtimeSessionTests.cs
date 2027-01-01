@@ -1002,9 +1002,9 @@ public sealed class RealtimeSessionTests
         ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
         reply.Say(Counting).Speak(4);
         await talk.Next<RealtimeAudioDelta>();
-        await talk.Pause(0.6);
-        await talk.Speak(0.5);
-        await talk.Pause(1.2);
+        await talk.Pause(0.5);
+        await talk.Speak(0.7);
+        await talk.Pause(1.1);
         Assert.False(reply.Stop.IsCancellationRequested);
         Assert.Single(talk.Told.OfType<RealtimeSpeechStarted>());
         // They have been heard for two seconds: from now on a sound is somebody else's.
@@ -1024,6 +1024,23 @@ public sealed class RealtimeSessionTests
         string[] heard = (await talk.Model.NextReply()).Heard;
         // What they heard of the reply ends where they began to speak, and their turn has the 0.3 s before that, as any other.
         Assert.Equal(new[] { "assistant: One, two, three, four [cut]", "user <1.4s>" }, heard[1..]);
+    }
+
+    /// <summary>Nobody speaks without a pause: a word has one before each t and k.</summary>
+    [Fact]
+    public async Task SoIsWhoPausesBetweenTheSyllables()
+    {
+        await using var talk = new RealtimeTalk();
+        await talk.Exchange(Counting, spoken: 4);
+        await talk.Pause(1.9);
+        for (int i = 0; i < 5; i++)
+        {
+            await talk.Speak(0.2);
+            await talk.Pause(0.08);
+        }
+        await talk.Pause(0.52);
+        string[] heard = (await talk.Model.NextReply()).Heard;
+        Assert.Equal(new[] { "assistant: One, two, three, four [cut]", "user <1.7s>" }, heard[1..]);
     }
 
     /// <summary>A short answer to a conversation's first words, which were short, too.</summary>
@@ -1051,7 +1068,7 @@ public sealed class RealtimeSessionTests
         (await talk.Model.NextReply()).Say(Counting).Speak(4);
         await talk.Next<RealtimeAudioDelta>();
         await talk.Pause(1.3);
-        await talk.Speak(0.7);
+        await talk.Speak(0.9);
         Assert.True((await talk.Next<RealtimeResponseDone>()).Response.UserSpoke);
         talk.Session.ClearAudio();
         talk.Wait(5);
