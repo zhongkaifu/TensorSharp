@@ -42,8 +42,10 @@ namespace TensorSharp.Models.Sophon
             WithoutEar = AudioInputSupport.Qwen35Message,
             Turns = SophonTurns.PolicyV2,
             TurnQuestionLanguage = "zh",
-            System = _ => SophonPrompts.SystemV2,
+            System = _ => SophonPrompts.WrittenV2,
             Assistant = SophonPrompts.AssistantV2,
+            // (Under its own prompt it follows its user by itself.)
+            LanguageChange = (language, instructed) => instructed ? SophonPrompts.LanguageChange(language, instructed) : null,
             WriteDown = SophonPrompts.WriteDownV2,
             // The voices are rows of the talker's codes, trained for the release. (It has two more, which its server does not offer: they
             // come out garbled.)
@@ -70,7 +72,8 @@ namespace TensorSharp.Models.Sophon
         internal bool HearsItsOwnReplies { get; private init; }
 
         /// <summary>The system prompt of a conversation in a language (null: nobody named one), what it adds where the replies may call
-        /// functions, and what stands beside the turn in which a user changed to another: null for nothing.</summary>
+        /// functions, and what stands beside the turn in which a user changed to another (<see cref="ISpeechOutputModel.LanguageChangeNote"/>): null for
+        /// nothing.</summary>
         internal Func<string, string> System { get; private init; } = _ => null;
 
         internal Func<string, string> Tools { get; private init; } = _ => null;
@@ -78,7 +81,7 @@ namespace TensorSharp.Models.Sophon
         /// <summary>Who the model is, for a chat with a host's skills and tools, or null: it calls none of them.</summary>
         internal string Assistant { get; private init; }
 
-        internal Func<string, string> LanguageChange { get; private init; } = _ => null;
+        internal Func<string, bool, string> LanguageChange { get; private init; } = (_, _) => null;
 
         /// <summary>The system prompt under which the thinker writes down a clip instead of answering it, or null: a quarter of the words it
         /// writes are not the speaker's (the 4B's).</summary>

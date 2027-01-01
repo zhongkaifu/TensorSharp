@@ -49,7 +49,8 @@ namespace TensorSharp.Server
             if (model.SpeechReplyPathFor(language) == SpeechReplyPath.Streamed)
                 return new ReplySpeaker(model.SpeakText(new SpeechReplyOptions
                 {
-                    Voice = speech.Voice, Language = language, Seed = speech.Seed, Temperature = speech.Temperature, MaxLeadSeconds = maxLeadSeconds,
+                    Voice = speech.Voice, Language = language, LikelyLanguage = speech.LikelyLanguage, Seed = speech.Seed, Temperature = speech.Temperature,
+                    MaxLeadSeconds = maxLeadSeconds,
                 }), cancellationToken);
             return new ReplySpeaker((piece, index, ct) => synthesize(piece, new SpeechSynthesisOptions
             {
@@ -127,6 +128,24 @@ namespace TensorSharp.Server
                 if (FirstAudioMs < 0 || SampleRate <= 0) return 0;
                 return Samples / (double)SampleRate - (_now() - FirstAudioMs) / 1000.0;
             }
+        }
+
+        /// <summary>The listener has next to nothing left to hear, or has heard nothing yet: what comes next is waited for
+        /// (<see cref="SequenceState.IsWaitedFor"/>). Not where no word has come for long: the model writes something else then, such as a
+        /// function's arguments, and may for minutes.</summary>
+        public bool RunsShort => Volatile.Read(ref _heardAtMs) - _now() is > -LongMs and < ShortMs;
+
+        /// <summary>What a step of somebody else's prompt takes between two words, and the next one after it.</summary>
+        private const double ShortMs = 400;
+
+        private const double LongMs = 6000;
+
+        // When the listener will have heard all there is. (After a pause they go on with what comes.)
+        private double _heardAtMs;
+
+        private void Hears(int samples)
+        {
+            if (SampleRate > 0) Volatile.Write(ref _heardAtMs, Math.Max(_heardAtMs, _now()) + samples * 1000.0 / SampleRate);
         }
 
         /// <summary>Time spent holding pieces back for <see cref="MaxLeadSeconds"/>, in milliseconds.</summary>
@@ -274,6 +293,7 @@ namespace TensorSharp.Server
                     if (FirstAudioMs < 0) FirstAudioMs = lastMs;
                     SampleRate = _speech.SampleRate;
                     Samples += samples.Length;
+                    Hears(samples.Length);
                     _audio.Writer.TryWrite(ChatStreamUpdate.AudioChunk(samples, SampleRate));
                 }
                 Frames.AddRange(_speech.Frames);
@@ -325,6 +345,7 @@ namespace TensorSharp.Server
                         if (FirstAudioMs < 0) FirstAudioMs = firstMs;
                         Samples += samples.Length;
                         if (update.AudioSampleRate > 0) SampleRate = update.AudioSampleRate;
+                        Hears(samples.Length);
                         _audio.Writer.TryWrite(update);
                     }
                     lock (_timings)

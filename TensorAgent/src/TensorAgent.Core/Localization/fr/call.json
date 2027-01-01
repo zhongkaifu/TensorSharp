@@ -1,0 +1,22 @@
+{
+  "call.start": "Parler avec l’agent comme au téléphone",
+  "call.title": "Appel vocal",
+  "call.leave": "Raccrocher",
+  "call.connecting": "Connexion…",
+  "call.reconnecting": "La connexion a été perdue. Nouvel essai…",
+  "call.listening": "Parlez quand vous voulez",
+  "call.hearing": "À l’écoute…",
+  "call.muted": "Votre microphone est coupé",
+  "call.thinking": "Réflexion…",
+  "call.speaking": "Parle. Vous pouvez l’interrompre",
+  "call.failed": "La voix n’a pas pu répondre. Veuillez répéter.",
+  "call.working": "Agent : {doing}",
+  "call.mute": "Couper le microphone",
+  "call.unmute": "Activer le microphone",
+  "call.spoken": "(oral)",
+  "call.lost": "La connexion a été perdue.",
+  "call.ended": "L’appel est terminé : {error}",
+  "call.noMicrophone": "Cette app ne donne pas de microphone à ses pages. Ouvrez cette page dans un navigateur pour appeler.",
+  "call.task": "Agent :",
+  "call.pictureFailed": "Impossible de montrer l’image pendant l’appel : {error}"
+}

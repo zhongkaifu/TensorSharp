@@ -36,7 +36,7 @@ public sealed class Ltx25ServerPageTests
             var currentArchitecture='ltx-2.5', currentVideoCaps={supportsImageConditioning:true,supportsEndImageConditioning:true,supportsKeyframeConditioning:true,supportsReferenceConditioning:false,maxReferenceImages:16,defaultPreviewFrames:17,minimumReferenceFrames:121};
             var performance={now:function(){return 0;}};
             var calls=[],bubble={},stats={};
-            var built=[], pendingUploadCount=0, pendingAttachments=[], currentLoadedModel='ltx.gguf', activeImageEditTarget=null;
+            var built=[], pendingUploadCount=0, pendingAttachments=[], currentLoadedModel='ltx.gguf', activeImageEditTarget=null, activeCall=null;
             // The composer's video controls (the page keeps them per loaded model).
             var videoComposerMode='auto', videoComposerFrames=0, videoComposerResolution='default';
             function videoResolutionChoices(){return [{value:'default',label:'Model default'}];}

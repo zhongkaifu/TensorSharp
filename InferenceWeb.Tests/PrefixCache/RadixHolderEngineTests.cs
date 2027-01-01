@@ -25,6 +25,9 @@ public partial class RadixHolderEngineTests
 
     private static List<int> Tokens(int count, int start = 1) => Enumerable.Range(start, count).ToList();
 
+    /// <summary>A prompt whose first tokens are those of all others of its kind, and the rest its own.</summary>
+    private static List<int> Instructions(int common, int own) => Enumerable.Range(0, common).Select(i => 1 + i % 90).Concat(Tokens(40, own)).ToList();
+
     private static SequenceState Request(string id, List<int> tokens, string? scope = "conversation",
         int shared = 0, IReadOnlyList<int>? breaks = null) => new(id, tokens, 3, 8, SamplingConfig.Greedy,
             cacheScope: scope, sharedPrefixTokens: shared, cacheBreakpoints: breaks);
@@ -263,6 +266,85 @@ public partial class RadixHolderEngineTests
         if (reused) Assert.Equal(16, requests[1].PrefixCacheReusedTokens);
         Assert.Equal(files, store.Count);
         Assert.Equal(files, model.Exports);
+    }
+
+    /// <summary>What a live conversation begins with is read when it begins, and another begins with other words: it has no file, and
+    /// the files of chats do not go for it.</summary>
+    [Theory]
+    [InlineData(false, 1)]
+    [InlineData(true, 0)]
+    public async Task PublicCheckpointFiles_AreNotWrittenForLiveConversations(bool live, int files)
+    {
+        var store = new MultipleCheckpointStore();
+        var model = OracleFakes.R(8);
+        using var engine = new InferenceEngine(model, Configuration());
+        engine.PrefixCheckpointStore = store;
+        var first = new SequenceState("r0", Tokens(40, 1), 1, 8, SamplingConfig.Greedy, sharedPrefixTokens: 16, cacheScope: "s0") { IsLive = live };
+        await Run(engine, first);
+        engine.FlushPrefixCheckpointSaves();
+        Assert.Equal(files, store.Count);
+        // The next one starts from it in memory all the same.
+        SequenceState next = Request("r1", Tokens(16, 1).Concat(Tokens(24, 201)).ToList(), "s1", shared: 16);
+        await Run(engine, next);
+        Assert.Equal(16, next.PrefixCacheReusedTokens);
+    }
+
+    /// <summary>What a host prepares for the live conversations to come has a file, whose length only that request knows: after a restart one that parts
+    /// from it a little further on starts from it, with explicit breakpoints or without. A client's own breakpoints find no file.</summary>
+    [Theory]
+    [InlineData(true, true, true)]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, false)]
+    public async Task WhatLiveConversationsBeginWith_IsSavedWhereItIsPrepared(bool live, bool breakpoints, bool restored)
+    {
+        const int Common = 320, Shared = 340;
+        SequenceState Read(string id, int time, int saved = 0, bool isLive = true, bool named = true) => new(id, Instructions(Common, time), 1, 8, SamplingConfig.Greedy,
+            cacheBreakpoints: !named ? null : saved > 0 ? [saved, Shared] : [Shared], sharedPrefixTokens: Shared, cacheScope: "s" + id) { IsLive = isLive, SavedPrefixTokens = saved };
+        var store = new MultipleCheckpointStore();
+        using (var engine = new InferenceEngine(OracleFakes.R(8), Configuration()) { PrefixCheckpointStore = store })
+        {
+            await Run(engine, Read("r0", 101));
+            engine.FlushPrefixCheckpointSaves();
+            Assert.Equal(0, store.Count);
+            Assert.Equal(1, store.Asked);
+            await Run(engine, Read("r1", 151, saved: Common));
+            engine.FlushPrefixCheckpointSaves();
+            Assert.Equal(Common, Assert.Single(store.SavedLengths));
+        }
+        using (var engine = new InferenceEngine(OracleFakes.R(8), Configuration()) { PrefixCheckpointStore = store })
+        {
+            SequenceState next = Read("r2", 201, isLive: live, named: breakpoints);
+            await Run(engine, next);
+            Assert.Equal(restored ? Common : 0, next.PrefixCacheReusedTokens);
+            engine.FlushPrefixCheckpointSaves();
+            // (A chat's has its own.)
+            Assert.Equal(live ? [Common] : [Common, Shared], store.SavedLengths);
+        }
+    }
+
+    /// <summary>A conversation that began before the host had prepared any left a state in memory: preparing them writes its file, once. A state that goes
+    /// further, for that conversation knew nothing of the place, is not enough: up to there it is read again.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WhatLiveConversationsBeginWith_IsSavedThoughItWasReadBefore(bool further)
+    {
+        const int Common = 320, Shared = 340;
+        SequenceState Read(string id, int time, int saved = 0) => new(id, Instructions(Common, time), 1, 8, SamplingConfig.Greedy,
+            cacheBreakpoints: further && saved == 0 ? [Shared] : [Common, Shared], sharedPrefixTokens: Shared, cacheScope: "s" + id) { IsLive = true, SavedPrefixTokens = saved };
+        var store = new MultipleCheckpointStore();
+        using var engine = new InferenceEngine(OracleFakes.R(8), Configuration()) { PrefixCheckpointStore = store };
+        await Run(engine, Read("r0", 101));
+        engine.FlushPrefixCheckpointSaves();
+        Assert.Equal(0, store.Count);
+        foreach (string id in new[] { "r1", "r2" })
+        {
+            SequenceState prepared = Read(id, further ? 101 : id == "r1" ? 151 : 201, saved: Common);
+            await Run(engine, prepared);
+            Assert.Equal(!further ? Common : id == "r1" ? 0 : Shared, prepared.PrefixCacheReusedTokens);
+            engine.FlushPrefixCheckpointSaves();
+            Assert.Equal(Common, Assert.Single(store.SavedLengths));
+        }
     }
 
     /// <summary>A model that has to release payloads itself hears which checkpoints other requests started from have no file yet
@@ -1371,6 +1453,31 @@ public partial class RadixHolderEngineTests
         }
     }
 
+    /// <summary>What a live conversation goes on from is not the end of a reply that its user cut short: where a state cannot be cut to what they heard,
+    /// none is kept, which would push out the one that the next reply starts from. A chat goes on from all that was written.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AReplyThatIsCutShortLeavesAStateOnlyToAChat(bool isLive)
+    {
+        using var engine = new InferenceEngine(OracleFakes.R(8), Configuration());
+        int kept = 0;
+        for (int i = 0; i < 12; i++)
+        {
+            using var stop = new CancellationTokenSource();
+            var reply = new SequenceState("reply " + i, Tokens(40, 1 + 10 * i), 1000, 8, SamplingConfig.Greedy, cacheScope: "conversation " + i) { IsLive = isLive };
+            InferenceRequestHandle handle = engine.SubmitRequest(reply, stop.Token);
+            await handle.Tokens.ReadAsync();
+            stop.Cancel();
+            Assert.Equal(SequenceStatus.FinishedAborted, (await handle.Completion.WaitAsync(TimeSpan.FromSeconds(10))).Status);
+            await engine.WhenStepSettledAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            SequenceState next = Request("next " + i, reply.PromptTokens.Concat(reply.OutputTokens).Concat(Tokens(4, 200)).ToList(), "conversation " + i);
+            kept += (await Run(engine, next)).PrefixCacheReusedTokens > reply.PromptTokens.Count ? 1 : 0;
+        }
+        if (isLive) Assert.Equal(0, kept);
+        else Assert.InRange(kept, 1, 12);
+    }
+
     [Fact]
     public async Task AbortingNonBatchedModel_ReleasesRadixRequestMetadata()
     {
@@ -1459,6 +1566,8 @@ public partial class RadixHolderEngineTests
         internal int Count { get { lock (_payloads) return _payloads.Count; } }
         internal readonly List<int> SavedLengths = new();
         internal readonly List<int> OpenedLengths = new();
+        /// <summary>How often the longest saved prefix was asked for.</summary>
+        internal int Asked;
         public bool TryOpen(string modelFingerprint, ReadOnlySpan<int> prefixTokens, out Stream payload)
         {
             OpenedLengths.Add(prefixTokens.Length);
@@ -1477,6 +1586,13 @@ public partial class RadixHolderEngineTests
             lock (_payloads) _payloads[modelFingerprint + ":" + string.Join(',', prefixTokens.ToArray())] = stream.ToArray();
             SavedLengths.Add(prefixTokens.Length);
             return true;
+        }
+        public int LongestPrefix(string modelFingerprint, ReadOnlySpan<int> tokens)
+        {
+            Asked++;
+            string prompt = modelFingerprint + ":" + string.Join(',', tokens.ToArray()) + ",";
+            lock (_payloads)
+                return _payloads.Keys.Where(saved => prompt.StartsWith(saved + ",", StringComparison.Ordinal)).Select(saved => saved.Split(':')[^1].Split(',').Length).DefaultIfEmpty().Max();
         }
     }
 }

@@ -136,6 +136,102 @@ public partial class SpeculativeExecutionTests
         Assert.True(losing ? draftingSteps < steps / 4 : draftingSteps > steps * 3 / 4, $"drafted on {draftingSteps} steps");
     }
 
+    /// <summary>The first words of a voice, which are heard as they come, come one a step, however good the drafts are. Then it drafts.</summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(10)]
+    public void SoloBatchedStep_WordsThatAreWaitedForComeEvenly(int urgent)
+    {
+        const int prompt = 6, steps = 24;
+        var model = new FakeBatchedSpeculativeModel { ResumesAfterGap = true };
+        var options = new SpeculationOptions
+        {
+            Enabled = true, SpeculatorName = SpeculatorRegistry.DraftHead, MaxDraftTokens = 4, MaxDraftTokensExplicit = true,
+            MinDraftProb = 0f,
+        };
+        var pool = new BlockPool(64, BlockSize, BlockSize * 4);
+        var scheduler = new ContinuousBatchScheduler(new SchedulerConfig { Speculation = options, StopRepetition = false }, pool);
+        var executor = new BatchExecutor(model, pool, scheduler);
+        var seq = new SequenceState("voice", Enumerable.Range(1, prompt).ToList(), steps * 6, BlockSize, SamplingConfig.Greedy) { UrgentTokens = urgent };
+        foreach (var block in pool.AllocateNew(50)!) seq.BlockTable.AppendBlock(block);
+        seq.AdvanceComputedTokens(prompt);
+        seq.Status = SequenceStatus.Running;
+        seq.PendingDeviceToken = model.ExpectedNext(prompt - 1);
+        seq.PendingDevicePosition = prompt;
+        model.Start("voice", prompt);
+        var step = typeof(BatchExecutor).GetMethod("TryBatchedSpeculativeDecode", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        for (int i = 0; i < steps; i++)
+        {
+            int before = seq.OutputTokens.Count, drafts = model.DraftStepCalls;
+            var results = new List<SequenceStepResult>();
+            Assert.True((bool)step.Invoke(executor, new object[] { new List<ScheduledSequenceWork> { new(seq, 1, false, false) }, results })!);
+            Assert.All(results, r => Assert.Null(r.Error));
+            if (before < urgent) Assert.Equal((1, drafts), (seq.OutputTokens.Count - before, model.DraftStepCalls));
+        }
+        for (int t = 0; t < seq.OutputTokens.Count; t++)
+            Assert.Equal(model.ExpectedNext(prompt - 1 + t), seq.OutputTokens[t]);
+        Assert.Empty(model.ProtocolViolations);
+        Assert.True(seq.SpecStats.TokensAccepted > steps, $"accepted {seq.SpecStats.TokensAccepted} drafts over {steps} steps");
+    }
+
+    /// <summary>Each sequence's next token, which is certain whatever becomes of its drafts, is handed over to be streamed before the
+    /// step's verify, and the step's results begin with it. Where the verify declines, the plain step takes the same draw.</summary>
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(2, false)]
+    [InlineData(2, true)]
+    public void BatchedStep_HandsOverItsFirstTokensBeforeTheVerify(int width, bool decline)
+    {
+        const int prompt = 6, steps = 6;
+        var model = new FakeBatchedSpeculativeModel { ResumesAfterGap = true, SupportsBatchedSpecLogits = decline, DeclineSampledVerify = decline };
+        var options = new SpeculationOptions
+        {
+            Enabled = true, SpeculatorName = SpeculatorRegistry.DraftHead, MaxDraftTokens = 4, MaxDraftTokensExplicit = true,
+            MinDraftProb = 0f,
+        };
+        var pool = new BlockPool(width * 32, BlockSize, BlockSize * 4);
+        var scheduler = new ContinuousBatchScheduler(new SchedulerConfig { Speculation = options, StopRepetition = false }, pool);
+        var executor = new BatchExecutor(model, pool, scheduler);
+        var work = new List<ScheduledSequenceWork>();
+        for (int lane = 0; lane < width; lane++)
+        {
+            var sampling = decline ? new SamplingConfig { Seed = 19, Temperature = 1, TopP = 1, TopK = 0, RepetitionPenalty = 1 } : SamplingConfig.Greedy;
+            var seq = new SequenceState($"lane-{lane}", Enumerable.Range(1, prompt).ToList(), 64, BlockSize, sampling);
+            foreach (var block in pool.AllocateNew(24)!) seq.BlockTable.AppendBlock(block);
+            seq.AdvanceComputedTokens(prompt);
+            seq.Status = SequenceStatus.Running;
+            seq.LastLogits = new float[VocabSize];
+            if (!decline)
+            {
+                seq.PendingDeviceToken = model.ExpectedNext(prompt - 1);
+                seq.PendingDevicePosition = prompt;
+            }
+            model.Start(seq.RequestId, prompt);
+            work.Add(new ScheduledSequenceWork(seq, 1, false, false));
+        }
+        var handed = new List<(SequenceState Seq, int Token, int Emitted, int Verifies)>();
+        executor.DecodeTokenDrawn = (seq, token, emitted) => handed.Add((seq, token, emitted, model.BatchedVerifies));
+        var step = typeof(BatchExecutor).GetMethod("TryBatchedSpeculativeDecode", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        for (int i = 0; i < (decline ? 1 : steps); i++)
+        {
+            int verifies = model.BatchedVerifies;
+            int[] before = work.ConvertAll(w => w.Sequence.OutputTokens.Count).ToArray();
+            handed.Clear();
+            var results = new List<SequenceStepResult>();
+            Assert.Equal(!decline, (bool)step.Invoke(executor, new object[] { work, results })!);
+            Assert.Equal(width, handed.Count);
+            for (int lane = 0; lane < width; lane++)
+            {
+                SequenceState seq = work[lane].Sequence;
+                Assert.Equal((seq, before[lane] + 1, verifies), (handed[lane].Seq, handed[lane].Emitted, handed[lane].Verifies));
+                if (decline)
+                    Assert.Equal((0, (int?)handed[lane].Token), (seq.OutputTokens.Count, seq.PendingDeviceToken));
+                else
+                    Assert.Equal((handed[lane].Token, handed[lane].Token), (results[lane].SampledToken, seq.OutputTokens[before[lane]]));
+            }
+        }
+    }
+
     /// <summary>
     /// One request on the batched step: a drafter whose drafts cost four verifies and are always rejected is parked by the
     /// governor (its parked steps verify the anchor alone, so the drafter's state stays in step), and one whose drafts are

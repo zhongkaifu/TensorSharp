@@ -153,7 +153,7 @@ namespace TensorSharp.Runtime.Scheduling
                     PublishEarlyFirstToken(seq, handle);
             };
             // A plain decode token is streamed, and one that ends its request ends its stream, before the step forwards it.
-            _executor.PlainDecodeTokenDrawn = StreamAhead;
+            _executor.DecodeTokenDrawn = StreamAhead;
             // So admission can say WHY a turn reused nothing.
             _scheduler.AttachReuseDiagnostics(() => _executor.LastFusedContinuationDeclineReason);
             // Shared-prefix checkpoints: end a prefill chunk exactly where the chat
@@ -326,23 +326,91 @@ namespace TensorSharp.Runtime.Scheduling
         /// one step of all four gives every one of them its first token by 0.16 s (an RTX PRO 6000 slice). A lone request ends
         /// its own preparation when it is submitted, so it never waits.
         /// </summary>
-        public IDisposable BeginPreparation()
+        /// <param name="isLive">Somebody speaks with the model and hears the answer: no step begins before the request is submitted, whatever else runs
+        /// (at most <see cref="LivePreparationWait"/>). It needs the device itself, to hear what was said, and a step that began meanwhile would
+        /// hold it up twice: before that, and again before its own first one.</param>
+        public IDisposable BeginPreparation(bool isLive = false)
         {
+            var scope = new PreparationScope(this, isLive);
+            if (isLive)
+                lock (_livePreparations) _livePreparations.Add(scope);
             Interlocked.Increment(ref _preparing);
-            return new PreparationScope(this);
+            return scope;
         }
 
-        private sealed class PreparationScope(InferenceEngine engine) : IDisposable
+        private sealed class PreparationScope(InferenceEngine engine, bool isLive) : IDisposable
         {
             private int _ended;
+
+            /// <summary>For how long steps have waited for it (the engine's thread).</summary>
+            public TimeSpan Held { get; set; }
 
             public void Dispose()
             {
                 if (Interlocked.Exchange(ref _ended, 1) != 0) return;
+                if (isLive)
+                    lock (engine._livePreparations) engine._livePreparations.Remove(this);
                 Interlocked.Decrement(ref engine._preparing);
                 engine._preparationEnded.Set();
             }
         }
+
+        private readonly List<PreparationScope> _livePreparations = new();
+
+        /// <summary>The longest that steps wait for one request of a live conversation (<see cref="BeginPreparation"/>).</summary>
+        internal static readonly TimeSpan DefaultLivePreparationWait = TimeSpan.FromMilliseconds(250);
+
+        /// <summary><see cref="DefaultLivePreparationWait"/>, settable for tests.</summary>
+        internal TimeSpan LivePreparationWait { get; set; } = DefaultLivePreparationWait;
+
+        /// <summary>Wait until the live requests being prepared (<see cref="BeginPreparation"/>) are submitted, and take the commands that did it, so
+        /// the next step is theirs.</summary>
+        private void AwaitLivePreparations()
+        {
+            bool waited = false;
+            while (!_shutdownCts.IsCancellationRequested)
+            {
+                _preparationEnded.Reset();
+                PreparationScope[] pending;
+                lock (_livePreparations) pending = _livePreparations.FindAll(scope => scope.Held < LivePreparationWait).ToArray();
+                if (pending.Length == 0) break;
+                waited = true;
+                long started = System.Diagnostics.Stopwatch.GetTimestamp();
+                _preparationEnded.Wait(LivePreparationWait - pending.Min(scope => scope.Held));
+                TimeSpan held = System.Diagnostics.Stopwatch.GetElapsedTime(started);
+                foreach (PreparationScope scope in pending) scope.Held += held;
+            }
+            if (waited) DrainCommands();
+        }
+
+        /// <summary>The voice of an answer that has just ended (<see cref="SequenceState.IsWaitedFor"/>).</summary>
+        private Func<bool>? _lastWords;
+
+        /// <summary>The longest that a step waits for the voice of an answer that has ended.</summary>
+        internal TimeSpan LastWordsWait { get; set; } = TimeSpan.FromMilliseconds(20);
+
+        /// <summary>An answer has ended whose voice has next to nothing left to say. It learns only now that it may say the last words, or gets more to say
+        /// from its writer, and the next step may be a long one of somebody else's: that one waits until the voice asks for the device, or until
+        /// something is submitted.</summary>
+        private void AwaitLastWords()
+        {
+            if (Interlocked.Exchange(ref _lastWords, null) is not { } isWaitedFor) return;
+            long started = System.Diagnostics.Stopwatch.GetTimestamp();
+            while (isWaitedFor() && !_commands.Reader.TryPeek(out _) && GpuLockWaiters.Count(_model.GpuComputeLock) == 0
+                && System.Diagnostics.Stopwatch.GetElapsedTime(started) < LastWordsWait)
+                Thread.Sleep(1);
+            DrainCommands();
+        }
+
+        /// <summary>Whether somebody is in a live conversation with the model: no prompt's step then holds the engine for longer than about a quarter
+        /// of a second (<see cref="ContinuousBatchScheduler.KeepsStepsShort"/>).</summary>
+        public bool IsInConversation
+        {
+            get => Volatile.Read(ref _inConversation);
+            set => Volatile.Write(ref _inConversation, value);
+        }
+
+        private bool _inConversation;
 
         /// <summary>
         /// With nothing running, wait (at most <see cref="PreparationWait"/>) until no request is being prepared, then take the
@@ -571,7 +639,11 @@ namespace TensorSharp.Runtime.Scheduling
         /// completed, so a caller that resubmits the ID when the completion arrives never finds the
         /// finished submission still registered.</summary>
         private bool TryRetire([NotNullWhen(true)] InferenceRequestHandle? handle)
-            => handle != null && _handles.TryRemove(new KeyValuePair<string, InferenceRequestHandle>(handle.RequestId, handle));
+        {
+            if (handle == null || !_handles.TryRemove(new KeyValuePair<string, InferenceRequestHandle>(handle.RequestId, handle))) return false;
+            if (handle.Sequence.IsWaitedFor is { } isWaitedFor) Volatile.Write(ref _lastWords, isWaitedFor);
+            return true;
+        }
 
         /// <summary>Ends a published submission the scheduler never received: nothing ran or was
         /// reserved for it, so there is no state to release.</summary>
@@ -780,6 +852,8 @@ namespace TensorSharp.Runtime.Scheduling
                 }
 
                 AwaitPreparedSubmissions();
+                AwaitLastWords();
+                AwaitLivePreparations();
 
                 // A thread waiting for the GPU lock (media preparation) takes it now, between
                 // steps, before this step's admission and forward: the step below holds the lock
@@ -803,6 +877,7 @@ namespace TensorSharp.Runtime.Scheduling
                         // The step boundary: the execution options this step's admission, plan, executor and prefix cache
                         // read (one version for the whole step; an UpdateExecutionOptions takes effect here).
                         _executor.BeginStep();
+                        _scheduler.KeepsStepsShort = IsInConversation;
                         output = _scheduler.Schedule();
                         ScheduledForTests?.Invoke(output);
                     }
@@ -841,7 +916,7 @@ namespace TensorSharp.Runtime.Scheduling
                     try
                     {
                         results = _executor.ExecuteStep(output);
-                        if (_scheduler.AnswersWaitForTheDevice) (_model as IUnifiedBatchModel)?.FinishQueuedWork();
+                        if (_scheduler.StepIsWaitedFor) (_model as IUnifiedBatchModel)?.FinishQueuedWork();
                         GpuLockWaiters.StepEnded(_model.GpuComputeLock);
                     }
                     catch (Exception ex)
@@ -1612,7 +1687,7 @@ namespace TensorSharp.Runtime.Scheduling
         }
 
         /// <summary>
-        /// A plain decode token, drawn by a unified step that has yet to forward it, is streamed now instead of after that
+        /// A decode token, drawn by a step that has yet to forward it, is streamed now instead of after that
         /// forward, which takes as long as the step before it: every token reaches the client a step sooner, as the first
         /// does (<see cref="PublishEarlyFirstToken"/>). Between that one and the second lay two steps: 0.12 s of a 27B model
         /// on a Mac, where the first clause of a spoken reply is seven tokens. One that ends its request (an end of sequence,
@@ -1623,14 +1698,20 @@ namespace TensorSharp.Runtime.Scheduling
         /// reverted). The step's results then count the token, make every other check of it and finish the request as before
         /// (<see cref="InferenceRequestHandle.Completion"/>, the handle retired), so the engine's users that wait for
         /// Completion see what they always saw. The stop and length checks are ApplyResults' own for that token, in its order.
+        /// <paramref name="emitted"/>: how many tokens the reply has with this one. The one a verify begins with is not among
+        /// <see cref="SequenceState.OutputTokens"/> yet: where something reads it there (the end of a reply, a budget of its
+        /// reasoning) it is streamed with the step's results.
         /// </summary>
-        private void StreamAhead(SequenceState seq, int token)
+        private void StreamAhead(SequenceState seq, int token, int emitted)
         {
             if (!StreamAheadForTests || seq.StreamEndedAhead || seq.StepDriver != null || HandleOf(seq) is not { } handle)
                 return;
-            int emitted = seq.OutputTokens.Count;
+            bool committed = emitted <= seq.OutputTokens.Count;
+            if (!committed && seq.SamplingConfig?.MessageThinkingBudget != null)
+                return;
             if (BatchExecutor.EndsSequence(_model.Tokenizer, seq, token))
             {
+                if (!committed) return;
                 seq.StreamEndedAhead = true;
                 handle.EndStream(SequenceStatus.FinishedStopped, "eos");
                 return;
@@ -1639,7 +1720,11 @@ namespace TensorSharp.Runtime.Scheduling
             bool streamed = emitted == 1 && seq.EarlyFirstTokenPublished;
             if (streamed && token != seq.EarlyFirstToken)
                 return;
+            // Or for a verify that then declined.
+            streamed |= emitted <= seq.TokensStreamedAhead;
             bool isLast = emitted >= seq.MaxNewTokens || (_contextLimit > 0 && (long)seq.PromptTokens.Count + emitted >= _contextLimit);
+            if (isLast && !committed)
+                return;
             if (isLast)
                 seq.Reasoning?.Observe(seq.OutputTokens, emitted - 1, token, DateTime.UtcNow, seq.GetOrCreateSampler());
             // Whoever reads the token asks at once whether it spent the reasoning's budget (SequenceState.MessageThinkingBudgetExhaustedAt).

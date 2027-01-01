@@ -82,5 +82,6 @@
   "host.license.notRequired": "{model} 沒有需要接受的許可條款。",
   "host.mcp.notFound": "沒有 MCP 伺服器「{id}」",
   "host.mcp.badBody": "請傳送 {\"enabled\": true} 或 {\"enabled\": false}",
-  "host.mcp.badServer": "請傳送 {\"server\": {\"command\": ..., \"args\": [...]} 或 {\"url\": ...}, \"name\": ..., \"description\": ...}"
+  "host.mcp.badServer": "請傳送 {\"server\": {\"command\": ..., \"args\": [...]} 或 {\"url\": ...}, \"name\": ..., \"description\": ...}",
+  "host.call.noModel": "請先載入模型。"
 }

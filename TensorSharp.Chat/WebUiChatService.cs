@@ -29,6 +29,7 @@ using TensorSharp.Runtime.Telemetry;
 using TensorSharp.Server.Knowledge;
 using TensorSharp.Server.Hosting;
 using TensorSharp.Server.ProtocolAdapters;
+using TensorSharp.Server.Realtime;
 using TensorSharp.Server.RequestParsers;
 using TensorSharp.Server.ResponseSerializers;
 using TensorSharp.Server.Responses;
@@ -82,7 +83,7 @@ namespace TensorSharp.Chat
     /// skills plan simply never offers the shell tool.
     /// </para>
     /// </summary>
-    public sealed class WebUiChatService
+    public sealed partial class WebUiChatService
     {
         /// <summary>
         /// Route prefix baked into the download URLs of files a shell command or a skill
@@ -491,6 +492,8 @@ namespace TensorSharp.Chat
                 // option only when `available`, and `reason` says why not (a model that does not
                 // speak, or LFM3-Omni without the projector that carries its speech decoder).
                 speechOutput = SpeechOutputCapability(),
+                // Whether the page can call the model (DescribeCall), and the chat's agent works for it then.
+                calls = CallCapability(),
                 // A model of spoken conversations (Sophon-Realtime): a recording sent without words is what
                 // the user says, and the pages put no question about it beside it.
                 spokenTurns = _svc.IsLoaded && _svc.SpokenTurnModel != null,
@@ -568,7 +571,7 @@ namespace TensorSharp.Chat
         /// <c>POST /api/voices</c> (a form: <c>name</c>, <c>consent</c> = <c>true</c> and the file <c>recording</c>) — a voice made from a recording;
         /// answers <c>{ name, speechOutput }</c>, the latter as in <c>/api/models</c>. 400 <c>{ error }</c> for what cannot be one.
         /// </summary>
-        public async Task<object> AddVoiceAsync(string name, string consent, WebUiUploadFile recording, CancellationToken cancellationToken)
+        public async Task<object> AddVoiceAsync(string? name, string? consent, WebUiUploadFile? recording, CancellationToken cancellationToken)
         {
             if (recording == null) throw new WebUiRequestRejectedException(400, new { error = "Send the recording as the form's file 'recording'." });
             try
@@ -3224,7 +3227,8 @@ namespace TensorSharp.Chat
             // reaches the server. Cancel locally and wait for the preceding producer's
             // transcript and tool cleanup before preparing the replacement prompt.
             using WebUiTurnCoordinator.Lease turnLease = chatSession.SharedAcrossConversations
-                ? null : await chatSession.WebUiTurns.EnterAsync(replaceActive, cancellationToken);
+                ? null : await chatSession.WebUiTurns.EnterAsync(replaceActive, cancellationToken,
+                    again: body.TryGetProperty(SameTurn, out JsonElement same) && same.ValueKind == JsonValueKind.True);
             cancellationToken = turnLease?.Token ?? cancellationToken;
             cancellationToken.ThrowIfCancellationRequested();
             if (chatSession.IsDisposed)
@@ -3319,6 +3323,8 @@ namespace TensorSharp.Chat
                     "/api/chat rejected: attachment path outside upload directory");
                 throw new WebUiRequestRejectedException(400, new { error = attachmentError });
             }
+            string userRequest = SkillToolContext.LatestUserText(messages);
+            messages = VoiceCall.ForAgent(messagesEl, messages);
 
             bool hasImageInputs = messages.Any(
                 message => message?.ImagePaths is { Count: > 0 });
@@ -3599,6 +3605,8 @@ namespace TensorSharp.Chat
             {
                 // Both pages take shown text back through a whole-answer `replace`.
                 skillPlan.ClientRetractsAnswerText = true;
+                skillPlan.Additions = turnLease?.Additions;
+                skillPlan.ToolContext.UserRequest = userRequest;
                 messages = skillPlan.Apply(messages);
                 if (!string.IsNullOrWhiteSpace(inferredSkillRoute?.Instructions))
                     messages = SkillPrompt.Apply(messages, inferredSkillRoute.Instructions);

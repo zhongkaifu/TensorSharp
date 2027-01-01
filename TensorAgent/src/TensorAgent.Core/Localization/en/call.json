@@ -1,0 +1,22 @@
+{
+  "call.start": "Talk with the agent as on the phone",
+  "call.title": "Voice call",
+  "call.leave": "Hang up",
+  "call.connecting": "Connecting…",
+  "call.reconnecting": "The connection was lost. Trying again…",
+  "call.listening": "Speak whenever you like",
+  "call.hearing": "Listening…",
+  "call.muted": "Your microphone is off",
+  "call.thinking": "Thinking…",
+  "call.speaking": "Speaking. You can interrupt",
+  "call.failed": "The voice could not answer. Please say it again.",
+  "call.working": "Agent: {doing}",
+  "call.mute": "Turn the microphone off",
+  "call.unmute": "Turn the microphone on",
+  "call.spoken": "(spoken)",
+  "call.lost": "The connection was lost.",
+  "call.ended": "The call ended: {error}",
+  "call.noMicrophone": "This app gives its pages no microphone. Open this page in a browser to call.",
+  "call.task": "Agent:",
+  "call.pictureFailed": "The picture could not be shown on the call: {error}"
+}

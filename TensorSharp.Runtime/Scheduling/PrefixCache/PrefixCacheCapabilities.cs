@@ -67,6 +67,15 @@ public sealed record PrefixCacheCapabilities
     // operator sets them, since a count tuned for whole-cache copies evicts states that still fit.
     public bool CountCapsByBytes { get; init; }
 
+    /// <summary>Public checkpoints beside as many as the option allows: for what the requests of a live conversation begin with, on a model that
+    /// has several kinds of them work on one spoken reply. Beside those of its chats they would push one another out.</summary>
+    public int LivePublicStates { get; init; }
+
+    /// <summary>Kinds of requests that work on a live conversation (<see cref="SequenceState.IsLive"/>), each with a scope of its own. What the next one of
+    /// each kind starts from is kept beside as many states of conversations as the option allows, and what it starts from if the user has not heard the last
+    /// reply to its end. These states are short, and all of them are needed as soon as the user has spoken.</summary>
+    public int LiveStates { get; init; }
+
     // A clone of an end state or checkpoint shares the payload's K/V in the model (copy-on-write),
     // so requests that clone the same payload share its blocks in the scheduler's pool too.
     public bool ClonesShareKv { get; init; }

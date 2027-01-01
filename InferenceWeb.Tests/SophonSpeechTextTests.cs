@@ -29,6 +29,11 @@ public sealed class SophonSpeechTextTests
         { "[smiles] Sure (quietly), let's go.", " Sure , let's go.", " Sure , let's go." },
         { "（小声地）你好【注】吗？", "你好吗？", "你好吗？" },
         { "**重点**：`x`#1", "重点：x1", "重点：x1" },
+        { "Call (415) 555-2671, (123) or so.", "Call 415-555-2671,  or so.", "Call 415-555-2671,  or so." },
+        { "电话（021）12345678。", "电话021-12345678。", "电话021-12345678。" },
+        { "It is (415) ", "It is ", "It is  " },
+        { "12 * 4 = 48, 2*3, **5** 6, *5* 6, 7 ** 8", "12 × 4 = 48, 2×3, 5 6, 5 6, 7  8", "12 × 4 = 48, 2×3, 5 6, 5 6, 7  8" },
+        { "It is 12 *", "It is 12 ", "It is 12 " },
         { "三个数 [1, 2, 3 都在", "三个数 ", "三个数 " },
         { "a < b and c > d", "a  d", "a  d" },
         { "把温度调到≥26度，不要≤20", "把温度调到 at least 26度，不要 at most 20", "把温度调到 at least 26度，不要 at most 20" },
@@ -106,9 +111,9 @@ public sealed class SophonSpeechTextTests
         // 25 s of speech are past in the twelfth sentence.
         string[] segments = Segments(string.Concat(Enumerable.Repeat(Sentence, 30)));
         Assert.Equal(new[] { 12 * 11, 12 * 11, 6 * 11 }, segments.Select(s => s.Length));
-        // English words take 0.4 s: the 63rd is at 25.2 s. "3.5" ends no sentence.
-        string words = string.Join(' ', Enumerable.Repeat("word", 64)) + " is 3.5 now. And this follows.";
-        Assert.Equal(new[] { words[..(words.IndexOf("now.", StringComparison.Ordinal) + 4)], "And this follows." }, Segments(words));
+        // Words take 0.4 s: the 63rd is at 25.2 s. "3.5" ends no sentence. (German numbers are not put into words.)
+        string words = string.Join(' ', Enumerable.Repeat("Wort", 64)) + " ist 3.5 nun. Und dies folgt.";
+        Assert.Equal(new[] { words[..(words.IndexOf("nun.", StringComparison.Ordinal) + 4)], "Und dies folgt." }, Segments(words));
     }
 
     [Fact]
@@ -130,8 +135,8 @@ public sealed class SophonSpeechTextTests
         string clause = "这是一个很长的句子，";
         Assert.Equal(new[] { 150, 50 }, Segments(string.Concat(Enumerable.Repeat(clause, 20)), segments: SophonSegments.V2).Select(s => s.Length));
         // "1,000" and "3.5" end nothing; a comma with a space after it does.
-        string words = new string('a', 149) + " 1,000 or 3.5 of them, and no more.";
-        Assert.Equal(new[] { words[..(words.IndexOf("them,", StringComparison.Ordinal) + 5)], "and no more." }, Segments(words, segments: SophonSegments.V2));
+        string words = new string('a', 149) + " 1,000 oder 3.5 davon, und nicht mehr.";
+        Assert.Equal(new[] { words[..(words.IndexOf("davon,", StringComparison.Ordinal) + 6)], "und nicht mehr." }, Segments(words, segments: SophonSegments.V2));
         // Without any end near, twice as far.
         Assert.Equal(new[] { 300, 100 }, Segments(new string('天', 400), segments: SophonSegments.V2).Select(s => s.Length));
 
@@ -199,6 +204,113 @@ public sealed class SophonSpeechTextTests
         speech.Update();
         Assert.Equal("晴天。", Decode(speech.Tokens.ToList()));
         Assert.True(speech.Finished);
+    }
+
+    /// <summary>The talker gets numbers in words, each once it is known to be whole. Waiting for that is no reason to end the words before it, and text that is
+    /// taken back behind it takes nothing of it away.</summary>
+    [Fact]
+    public void NumbersComeInWords()
+    {
+        var speech = new SophonSpeechText(Encode, Decode);
+        speech.Append("一共是15");
+        speech.Update();
+        Assert.Equal("一共", Decode(speech.Tokens.ToList()));
+        speech.EndBeforeAside();
+        Assert.False(speech.SegmentEnded);
+        speech.Append(",6");
+        speech.Append("96元。");
+        speech.Append("不对");
+        speech.Update();
+        Assert.Equal("一共是一万五千六百九十六元。不", Decode(speech.Tokens.ToList()));
+
+        speech = new SophonSpeechText(Encode, Decode);
+        speech.Append("一共是15");
+        speech.Append("，不对");
+        speech.Retract("，不对");
+        speech.Append("个。");
+        speech.Complete();
+        speech.Update();
+        Assert.Equal("一共是十五个。", Decode(speech.Tokens.ToList()));
+        Assert.Equal(new[] { "It costs one thousand two hundred thirty-four now." }, Segments("It costs 1,234 now.", () => 1));
+    }
+
+    /// <summary>The voice has nothing left to say while something is written that it does not: the words before that are said to their end, and the text goes on
+    /// behind it.</summary>
+    [Theory]
+    [InlineData("Apples ($1.20 each", ") and pears ($1.50 each).", "Apples", "and pears .")]
+    [InlineData("因为它太累了（two", "-tired）。", "因为它太累了", "")]
+    [InlineData("价格如下：\n| 苹果 |", " 1.20 |\n就这些。", "价格如下：", "就这些。")]
+    [InlineData("Look:\n```sh\nls", " -l\n```\nThat is all.", "Look:", "That is all.")]
+    [InlineData("他们（the one in the red coat", " whom you met there last week) came", "他们", "the one in the red coat whom you met there last week) came")]
+    public void WordsAreSaidToTheirEndBeforeAnAside(string first, string second, string before, string after)
+    {
+        var speech = new SophonSpeechText(Encode, Decode);
+        speech.EndBeforeAside();
+        Assert.False(speech.SegmentEnded);
+        speech.Append(first);
+        speech.Update();
+        Assert.False(speech.SegmentEnded);
+        speech.EndBeforeAside();
+        Assert.True(speech.SegmentEnded);
+        Assert.Equal(before, Decode(speech.Tokens.ToList()));
+
+        speech.Append(second);
+        speech.Complete();
+        speech.Update();
+        Assert.Equal(before, Decode(speech.Tokens.ToList()));
+        speech.NextSegment();
+        Assert.Equal(after, Decode(speech.Tokens.ToList()));
+        Assert.True(speech.Finished);
+    }
+
+    /// <summary>... which text that is only slow does not do.</summary>
+    [Theory]
+    [InlineData("I will look")]
+    [InlineData("**重点")]
+    [InlineData("数学：f(x)")]
+    [InlineData("One.\nTwo")]
+    public void SlowTextIsNotCut(string text)
+    {
+        var speech = new SophonSpeechText(Encode, Decode);
+        speech.Append(text);
+        speech.Update();
+        Assert.NotEmpty(speech.Tokens);
+        speech.EndBeforeAside();
+        Assert.False(speech.SegmentEnded);
+    }
+
+    /// <summary>Between two segments: what is kept behind the last one is still to be said, and what comes instead of its words begins anew.</summary>
+    [Fact]
+    public void TextIsTakenBackBehindASegment()
+    {
+        foreach (bool begun in new[] { false, true })
+        {
+            var speech = new SophonSpeechText(Encode, Decode);
+            speech.Append("苹果很多（三个");
+            speech.Update();
+            speech.EndBeforeAside();
+            speech.Append("）和梨。我查");
+            speech.Retract("我查");
+            if (begun) speech.NextSegment();
+            speech.Complete();
+            if (!begun) speech.NextSegment();
+            else speech.Update();
+            Assert.Equal("和梨。", Decode(speech.Tokens.ToList()));
+            Assert.True(speech.Finished);
+
+            speech = new SophonSpeechText(Encode, Decode);
+            speech.Append("苹果很多（三个");
+            speech.Update();
+            speech.EndBeforeAside();
+            speech.Retract("很多（三个");
+            if (begun) speech.NextSegment();
+            speech.Append("也有梨。");
+            speech.Complete();
+            if (!begun) speech.NextSegment();
+            else speech.Update();
+            Assert.Equal("也有梨。", Decode(speech.Tokens.ToList()));
+            Assert.True(speech.Finished);
+        }
     }
 
     [Fact]
@@ -273,7 +385,11 @@ public sealed class SophonSpeechTextTests
         Assert.Null(SophonPrompts.Tools(null));
         // A change of language is stated in words that name it, and only for one that a text tells for certain.
         Assert.Equal(new[] { "（用户现在说的是中文。）", "(The user is speaking English now.)", "(The user is speaking Japanese now.)", "(The user is speaking Korean now.)", null, null },
-            new[] { "zh", "en", "ja", "ko", "fr", null }.Select(SophonPrompts.LanguageChange));
+            new[] { "zh", "en", "ja", "ko", "fr", null }.Select(language => SophonPrompts.LanguageChange(language, instructed: false)));
+        // Under a client's instructions it is an order that leaves room for a wish.
+        Assert.Equal(new[] { "（用户现在说的是中文。除非他们要求用别的语言，否则用中文回答。）", "(The user is speaking English now. Unless they have asked for another language, answer in English.)",
+                "(The user is speaking Korean now. Unless they have asked for another language, answer in Korean.)", null },
+            new[] { "zh", "en", "ko", "fr" }.Select(language => SophonPrompts.LanguageChange(language, instructed: true)));
         Assert.Null(SophonCodes.LanguageCode(null));
         Assert.Equal(("zh", "zh", "en"), (SophonCodes.LanguageCode("zh-CN"), SophonCodes.LanguageCode("Chinese"), SophonCodes.LanguageCode("en-US")));
     }

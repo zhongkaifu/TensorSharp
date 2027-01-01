@@ -13,6 +13,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
+using System.Net.WebSockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -95,6 +96,8 @@ public abstract class LoopbackResponse
     public static LoopbackResponse Bytes(byte[] body, string contentType, int status = 200) => new BytesResponse(body, contentType, status);
     public static LoopbackResponse File(string path, string contentType, bool attachment = false, string? downloadName = null) => new FileResponse(path, contentType, attachment, downloadName);
     public static LoopbackResponse Status(int status) => new TextResponse(string.Empty, status, "text/plain");
+    /// <summary>The connection becomes a WebSocket, which is <paramref name="talk"/>'s until it returns.</summary>
+    public static LoopbackResponse Upgrade(string? subprotocol, Func<WebSocket, CancellationToken, Task> talk) => new WebSocketResponse(subprotocol, talk);
     public static LoopbackResponse NotFound(object? payload = null) => payload is null ? Status(404) : Json(payload, 404);
     /// <summary>A Server-Sent-Events stream: each yielded object becomes one 'data: {json}' frame.</summary>
     /// <param name="frames">The frames to write, pulled one at a time.</param>
@@ -128,6 +131,19 @@ public abstract class LoopbackResponse
     /// generation still saves something.
     /// </summary>
     internal static readonly TimeSpan DefaultKeepAlive = TimeSpan.FromSeconds(5);
+
+    private sealed class WebSocketResponse(string? subprotocol, Func<WebSocket, CancellationToken, Task> talk) : LoopbackResponse
+    {
+        public override Task WriteAsync(HttpListenerResponse response, CancellationToken ct) =>
+            throw new NotSupportedException("A WebSocket is made of a request.");
+
+        internal override async Task WriteAsync(HttpListenerContext context, CancellationToken ct)
+        {
+            HttpListenerWebSocketContext accepted = await context.AcceptWebSocketAsync(subprotocol).ConfigureAwait(false);
+            using WebSocket socket = accepted.WebSocket;
+            await talk(socket, ct).ConfigureAwait(false);
+        }
+    }
 
     /// <summary>A reply whose whole body is in memory: JSON, text, or exact bytes.</summary>
     private abstract class BufferedResponse(int status, string contentType) : LoopbackResponse

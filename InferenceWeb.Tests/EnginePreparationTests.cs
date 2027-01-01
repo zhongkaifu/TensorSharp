@@ -87,6 +87,80 @@ public sealed class EnginePreparationTests
         Assert.Equal(0, engine.StepsHeldForPreparation);
     }
 
+    /// <summary>Somebody speaks with the model while it works for others: no step begins between the moment their words are taken up and the request
+    /// that carries them, which is part of the very next one.</summary>
+    [Fact]
+    public async Task ALiveRequestBeingPreparedIsPartOfTheNextStepThatBegins()
+    {
+        using var model = new SlotModel { ForwardDelay = TimeSpan.FromMilliseconds(5) };
+        using var engine = new InferenceEngine(model, Config()) { LivePreparationWait = Long };
+        var steps = new ConcurrentQueue<string>();
+        engine.ScheduledForTests = output => steps.Enqueue(Describe(output));
+        var running = engine.SubmitRequest(Sequence("a", output: 200));
+        Assert.True(await running.Tokens.WaitToReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10)));
+
+        IDisposable preparing = engine.BeginPreparation(isLive: true);
+        await Task.Delay(100);   // (a step was on its way)
+        int before = steps.Count;
+        await Task.Delay(150);
+        Assert.Equal(before, steps.Count);
+        var voice = engine.SubmitRequest(Sequence("voice", output: 1));
+        preparing.Dispose();
+        await voice.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Contains("voice:P", steps.ElementAt(before));
+        Assert.Equal(200, (await running.Completion.WaitAsync(TimeSpan.FromSeconds(10))).OutputTokenCount);
+    }
+
+    /// <summary>One that takes long, or that nobody ends, holds the others up once and for a moment.</summary>
+    [Fact]
+    public async Task ALivePreparationThatTakesLongHoldsTheOthersUpOnce()
+    {
+        using var model = new SlotModel { ForwardDelay = TimeSpan.FromMilliseconds(1) };
+        using var engine = new InferenceEngine(model, Config()) { LivePreparationWait = TimeSpan.FromMilliseconds(60) };
+        using IDisposable never = engine.BeginPreparation(isLive: true);
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        // (Forty steps that each waited as long would take 2.4 s.)
+        Assert.Equal(40, (await engine.SubmitRequest(Sequence("a", output: 40)).Completion.WaitAsync(TimeSpan.FromSeconds(10))).OutputTokenCount);
+        Assert.InRange(clock.ElapsedMilliseconds, 50, 1_800);
+    }
+
+    /// <summary>The voice of an answer learns with its end that it may say the last words. Where its listener has nothing left to hear, it has the device
+    /// before anybody else goes on; else nobody waits.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TheLastWordsOfAnAnswerAreSpokenBeforeOthersGoOn(bool runsShort)
+    {
+        using var model = new SlotModel { ForwardDelay = TimeSpan.FromMilliseconds(2) };
+        using var engine = new InferenceEngine(model, Config()) { LastWordsWait = Long };
+        int steps = 0, before = 0;
+        engine.ScheduledForTests = _ => Interlocked.Increment(ref steps);
+        var running = engine.SubmitRequest(Sequence("a", output: 200));
+        Assert.True(await running.Tokens.WaitToReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10)));
+        var voice = engine.SubmitRequest(new SequenceState("voice", Enumerable.Repeat(1, 8).ToList(), 4, 8, SamplingConfig.Greedy)
+        {
+            Priority = 1,
+            IsWaitedFor = () => runsShort,
+        });
+        await voice.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        if (runsShort)
+        {
+            // (Its last step may still be ending.)
+            await Task.Delay(50);
+            before = Volatile.Read(ref steps);
+            await Task.Delay(100);
+            Assert.Equal(before, Volatile.Read(ref steps));
+            object device = ((IModelArchitecture)model).GpuComputeLock;
+            GpuLockWaiters.EnterInTurn(device);
+            Assert.Equal(before, Volatile.Read(ref steps));
+            runsShort = false;
+            Monitor.Exit(device);
+        }
+        Assert.Equal(200, (await running.Completion.WaitAsync(TimeSpan.FromSeconds(10))).OutputTokenCount);
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(10));
+    }
+
     [Fact]
     public async Task AnIdleEngineRunsTheModelsIdleSlicesUntilItHasNoMore()
     {
@@ -196,6 +270,22 @@ public sealed class EnginePreparationTests
             Assert.True(forwards[i + 1].Queued != waited, $"forward {i} ({forwards[i].Who}, {forwards[i].Rows} rows; {computed} of the prompt)");
         }
         Assert.True(waitedFor >= 3, $"{waitedFor} steps of the prompt alone");
+    }
+
+    /// <summary>A long prompt's steps return with their work queued, one behind the other: whoever spoke meanwhile waited for all of it. In a live
+    /// conversation each has run before the next is begun.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task InAConversationNoMoreThanOneStepWaitsForTheDevice(bool conversation)
+    {
+        using var model = new UnifiedSlotModel { ForwardDelay = TimeSpan.FromMilliseconds(1), MaxContextLength = 1 << 16 };
+        using var engine = new InferenceEngine(model, new SchedulerConfig { NumBlocks = 8192, BlockSize = 8, EnablePrefixCaching = false, StopRepetition = false })
+            { IsInConversation = conversation };
+        await engine.SubmitRequest(Sequence("long", 20_000, output: 1)).Completion.WaitAsync(TimeSpan.FromSeconds(30));
+        var forwards = model.Forwards.Where(forward => forward.Rows > 1).Skip(1).ToArray();
+        Assert.True(forwards.Length >= 3, $"{forwards.Length} steps after the first");
+        Assert.All(forwards, forward => Assert.Equal(!conversation, forward.Queued));
     }
 
     /// <summary>The model says how many prompt rows a step of several requests may carry, for each step anew (what a GPU has free

@@ -53,6 +53,10 @@ namespace TensorSharp.Models.Sophon
             => (info.Name.StartsWith("blk.", StringComparison.Ordinal) || info.Name is "token_embd.weight" or "output.weight" or "output_norm.weight")
                 && base.ShouldLoadWeight(info);
 
+        /// <summary>Over a q4_0 cache it takes three to five times as long to say the same words; over a q8_0 one it speaks as over f16.</summary>
+        protected override string BlockQuantizedKvCacheRefusal(KvCacheDtype requested) => requested == KvCacheDtype.Q4_0
+            ? "keeps an f16 K/V cache for a q4_0 request: it draws its words out over a q4_0 cache" : base.BlockQuantizedKvCacheRefusal(requested);
+
         protected override string FingerprintExtras => $"|qwen3tts|{RotaryIdentity}";
 
         protected override void PrepareStoredWeights()

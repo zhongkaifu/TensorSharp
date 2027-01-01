@@ -88,6 +88,10 @@ public sealed class LoopbackWebHost : IDisposable
             DevicePaths(), WebRoot, loggerFactory, python, javaScript,
             backends: BackendsFor(Compute.Selection));
 
+#if IOS || MACCATALYST
+        _host.CallDevice = new Services.CallDevice();
+#endif
+
         // Which language the interface came up in, and from what: the line a person reads
         // when the app shows a language they did not expect.
         Console.WriteLine($"TensorAgent: interface language {Core.Localization.Loc.Language.Tag} " +

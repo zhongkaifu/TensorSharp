@@ -27,6 +27,10 @@ public sealed class StoredMessage
     [JsonPropertyName("role")] public string Role { get; set; } = "user";
     [JsonPropertyName("content")] public string Content { get; set; } = string.Empty;
     [JsonPropertyName("thinking")] public string? Thinking { get; set; }
+    /// <summary>Of a voice call: <c>said</c>, what the user or the voice said on it; <c>task</c>, what its voice asked the agent for.</summary>
+    [JsonPropertyName("call")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Call { get; set; }
     /// <summary>The model's terminal turn counters, preserved for the performance footer.</summary>
     [JsonPropertyName("stats")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]

@@ -153,6 +153,29 @@ public sealed class RealtimeAudioTests
         Assert.Throws<ArgumentException>(() => detector.Next(new float[100]));
     }
 
+    /// <summary>Where it takes more of it than a syllable, the short pauses that speech has do not end it, nor are they counted.</summary>
+    [Fact]
+    public void SpeechHasPauses()
+    {
+        var detector = new SpeechDetector { Beginning = 0.5, Gap = 0.1 };
+        for (int i = 0; i < 2; i++)
+        {
+            Assert.All(Hear(detector, 0.1, 10), frame => Assert.Equal(SpeechFrame.Quiet, frame));
+            Assert.All(Hear(detector, 0.002, 5), frame => Assert.Equal(SpeechFrame.Quiet, frame));
+        }
+        Assert.Equal((0.4, 0.6, 0.0), (Math.Round(detector.SpeechSeconds, 6), Math.Round(detector.SoundSeconds, 6), detector.SilenceSeconds));
+        Assert.Equal(new[] { SpeechFrame.Quiet, SpeechFrame.Quiet, SpeechFrame.Quiet, SpeechFrame.Quiet, SpeechFrame.Began, SpeechFrame.Speech }, Hear(detector, 0.1, 6));
+        // (When it began is no longer moved by what follows.)
+        Assert.Equal((0.52, 0.7), (Math.Round(detector.SpeechSeconds, 6), Math.Round(detector.SoundSeconds, 6)));
+        detector.EndTurn();
+        // A longer one ends it.
+        Hear(detector, 0.1, 20);
+        Hear(detector, 0.002, 6);
+        Assert.Equal((0.0, 0.0), (detector.SpeechSeconds, detector.SoundSeconds));
+        Assert.All(Hear(detector, 0.1, 24), frame => Assert.Equal(SpeechFrame.Quiet, frame));
+        Assert.Equal(SpeechFrame.Began, detector.Next(Frame(0.1)));
+    }
+
     /// <summary>What was speech in a quiet room is noise in a loud one, once that has lasted; speech over it is still heard.</summary>
     [Fact]
     public void TheRoomsNoiseIsNoSpeech()

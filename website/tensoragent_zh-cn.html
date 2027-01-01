@@ -118,6 +118,9 @@ Get-FileHash .\tensoragent-desktop-V-win-x64-cpu.msi -Algorithm SHA256</code></p
   <h3 id="find-skills">发现新技能</h3>
   <p>在设置中开启 <strong>Network</strong>，直接提出任务即可。没有已安装技能可用时，模型可以搜索技能中心，把找到的技能固定到一个提交安装并在同一轮中使用；对话中会显示 <em>Installed owner/repo@name from … @ commit</em>，技能面板会显示每个技能的来源。安装不执行仓库代码，也不覆盖现有技能；运行脚本仍需开启运行代码，iOS 上需要外部程序或编译型包的技能会被拒绝并说明原因。新增 <code>grill-me</code>、<code>grill-with-docs</code>、<code>tdd</code> 与 <code>handoff</code>；共享包共 17 个。 <a href="agentic_zh-cn.html#find-skills">宿主条件与验证 →</a></p>
 
+  <h3 id="voice-calls">给它打电话</h3>
+  <p>加载 <a href="models-text_zh-cn.html#sophon-realtime-v2">Sophon-Realtime v2 29B</a>（48 GB 内存的 Mac）后，输入框旁的电话按钮可以开始语音通话。像打电话一样与智能体对话，随时打断它，把事情交给它在聊天里做，同时继续和它说话。第一次通话时应用会请求使用麦克风。v2026.12.09 及更早的安装包没有这项功能。<a href="agentic_zh-cn.html#voice-calls">通话如何进行 →</a></p>
+
   <h3 id="computer-use">让它操作你的 Mac</h3>
   <p>打开 <strong>☰ → MCP 服务器</strong>，开启 <strong>Computer</strong>，模型就能读取 Mac 上各个程序的窗口、点击、输入和截图。macOS 会先要求一项权限，该行会写明在哪里允许。此功能默认关闭，Windows 上不可用；v2026.12.09 及更早的安装包没有这项功能。模型以你的权限操作，它操作时请留在旁边。<a href="agentic_zh-cn.html#computer-use">它做什么、不做什么 →</a></p>
 

@@ -86,26 +86,30 @@ speech lacks. Without the picture encoder it refuses pictures; the rest works.
 conclusions. Q8_0 is closer to the original weights: in 66 spoken conversations
 its likeliest next word was that of the BF16 weights in 98.9% of 10,685 places, Q4_K_M's in 95.7%.
 
-**Memory.** Everything runs on one device. On an A40 the Q4_K_M preset takes 23.8 GiB of GPU memory once it is loaded and
-at most 30.0 GiB with four conversations at once; the Q8_0 preset takes 36.1 GiB and 42.0 GiB. What the prefix cache keeps
-is given up when the memory is needed. With 23.0 GiB free, what a card with 24 GB has, Q4_K_M fills them once it is loaded:
-one conversation is answered as fast, and of four at once each hears the answer to a puzzle begin after 1.5 s instead of 1.1 s
-(median). On a Mac the Q4_K_M preset used up to 25.4 GiB, with four conversations at once. It was tested on 48 GB; smaller
-Macs were not.
+**Memory.** Everything runs on one device. On an A40 the Q4_K_M preset takes 23.8 GiB of GPU memory once it is loaded
+and at most 30.0 GiB with four conversations at once; the Q8_0 preset takes 36.1 GiB and 42.0 GiB. What the prefix cache
+keeps is given up when the memory is needed. With 23.0 GiB free, what a card with 24 GB has, Q4_K_M fills them once it
+is loaded: one conversation is answered as fast, and of four at once each hears the answer to a puzzle begin after 1.5 s
+instead of 1.1 s (median). On a Mac the Q4_K_M preset used up to 25.4 GiB, with four conversations at once. It was
+tested on 48 GB; smaller Macs were not. `--kv-cache-dtype q4_0` or `q8_0` makes the thinker's cache smaller; the talker
+keeps f16 where q4_0 is asked for, over which it draws its words out.
 
 ## A live conversation
 
 A client opens `/v1/realtime`, streams the microphone without stopping, silence included, and plays what comes back. The
 rules are those of the project's own server unless this section says otherwise.
 
-- **It thinks while it speaks.** One request thinks about the user's turn, up to 1,600 tokens. Another writes the first
-  clause of the reply at the same time, without waiting for it, and the talker speaks that clause while it is being
-  written. Each later clause is written when the listener is about to run out of speech, from as much of the thought as
-  there is, and once the thought is whole the rest follows in one go. An answer, a verdict or a number is not said before
-  the thought is over: the reply first says a few words such as "Let me …" that buy time and then waits, telling a
-  listener who has heard nothing for 8 s that it is still thinking. It concludes from an unfinished thought only when
-  that has gone on for 400 more tokens or 30 s. The project's server waits for 3 s, which
-  [was too short here](#questions-with-one-right-answer).
+- **It thinks while it speaks.** The first clause of a reply is written at once, and the talker speaks it while it is being
+  written. Then the model is asked within the conversation, with one token for an answer, whether the user wants something
+  worked out, such as a sum, a date or a puzzle, or only told. What is only to be told follows in one go, however long it
+  is. Otherwise a request thinks about the user's turn, up to 1,600 tokens. It hears the turn and also reads what the model
+  itself has written down of it: tried on 130 spoken puzzles outside a conversation, that made the thoughts a third
+  shorter, and 127 answers were right instead of 121. Each later clause is written when the listener is about to run out of
+  speech, from as much of the thought as there is, and once the thought is whole the rest follows in one go. An answer, a
+  verdict or a number is not said before the thought is over: the reply first says a few words such as "Let me …" that buy
+  time and then waits, telling a listener who has heard nothing for 5 s that it is still thinking, and after three times
+  every 10 s. It concludes from an unfinished thought only when that has gone on for 400 more tokens or 30 s. The project's
+  server thinks about every turn and waits for 3 s, which [was too short here](#questions-with-one-right-answer).
 - **The end of a turn.** When the user falls silent, the model is asked within the conversation whether they have
   finished. It is asked 0.2 s into the pause and again at 0.6, 0.9, 1.2, 1.5 and 2.0 s, and each time a lower probability
   (from 95% down to 15%) is enough. After a long turn the reply also waits a little for more, 0.15 s for every second the
@@ -117,15 +121,26 @@ rules are those of the project's own server unless this section says otherwise.
 - **Talking over the model.** The reply stops as soon as the user is heard to speak, and the conversation keeps only the
   part they had heard. A short "mm-hm" does not count: the model recognises it, and the reply is taken up again.
 - **Functions.** In a session with functions the model answers or calls at once, without a thought. The project's server
-  thinks before it calls, which [did not make the calls better](#functions). Before the first call of a turn the model
-  says "One moment." in the user's language, so that the call is not met with silence. The client sends the results and a
-  `response.create`, as with OpenAI's models.
+  thinks before it calls, which [did not make the calls better](#functions). For a question that has to be thought about
+  the model has one more function, which the client neither declares nor sees: when it calls that, or only says that it
+  will work something out, the reply goes on as one that is thought about. So does an answer with a number in its first
+  sentence, or an explanation that goes on for long, if the model finds, asked as above, that there was something to work
+  out. Where a short reply ends without a call, the model is asked in the same way whether it has only announced what it
+  was to give, such as a story or an explanation: then the reply goes on and gives it. Before the first call of a turn the
+  model says "One moment." in the user's language, so that the call is not met with silence. The client sends the results
+  and a `response.create`, as with OpenAI's models.
 - **Text only.** With `output_modalities: ["text"]` nobody waits for a first sound, so the model thinks to the end and
   then writes the reply.
 - **The language.** The model answers in the language it hears. One named in the session
-  (`audio.input.transcription.language` or `audio.output.language`) picks the talker's.
-- **Instructions** replace the project's system prompt in front of the replies. The thinking request has only the
-  project's facts about Sophon before the conversation, as on the project's server.
+  (`audio.input.transcription.language` or `audio.output.language`) picks the talker's. Instructions of the client's own
+  can hold it to the language they are written in: with `audio.output.language: "auto"` it follows the user all the same.
+- **Instructions** replace the project's system prompt in front of the replies. The thinking request has the project's
+  facts about Sophon before the conversation, as on the project's server, and after them the client's
+  `reasoning.instructions`, or its `instructions` if there are none. In `reasoning.instructions` belongs what an answer may
+  depend on, such as the date or the user's name, but no rules for speaking.
+- **The time.** Instructions tell when a conversation began. If the session names what the user's clock shows
+  (`"user_time": "2026-12-31T17:05:00+09:00"`), the model reads the time as "(17:12)" beside what the user says, whenever
+  a minute has passed since it was told last. Say in the instructions what that is.
 - **The history.** The last 8 turns or 2 minutes of speech stay in the model's view (`truncation: auto`).
 
 Live replies are not sampled: the model takes the likeliest next word unless the client sets a `temperature`. Typed chats
@@ -166,11 +181,12 @@ A client that shows what the user said asks for it in the session:
 The model then writes down each spoken turn, in `conversation.item.input_audio_transcription.delta` and `.completed`. The
 reply does not wait for this: the text comes after the reply's first sound.
 
-Measured with 115 clips that macOS voices spoke, without noise, on a Mac (`ggml_metal`, Q4_K_M): 0.5% to 0.6% of the
-Chinese characters were wrong and 2.7% of the English words, most of them "twelve" written as "12". A clip took about
-0.7 s. Real microphones, rooms with noise and other languages were not measured. Replies began as soon with transcripts as
-without, after about 0.6 s (median of the [short questions](#speed)). While the text is being written the voice can stand
-still for 0.1 to 0.2 s.
+The words are in the language that was spoken. Measured with 115 clips that macOS voices spoke, without noise, on a Mac
+(`ggml_metal`, Q4_K_M): 0.5% of the Chinese characters were wrong and 3.0% of the English words, all of them numbers. Most
+were digits for words ("10" for "ten"), once the number itself was wrong ("1000" for "ten thousand"). A clip took about
+0.7 s. In 18 clips in eight other languages the errors were not counted, and real microphones and rooms with noise were not
+measured. Replies began as soon with transcripts as without, after about 0.6 s (median of the [short questions](#speed)).
+While the text is being written the voice can stand still for 0.1 to 0.2 s.
 
 ## Voices from recordings
 
@@ -178,7 +194,7 @@ The model speaks as `chelsie`, or in a voice made from 3 to 12 seconds of a reco
 in a quiet room. **Use only your own voice, or one whose owner agreed.**
 
 In the Web UI and in TensorAgent, turn on **Speak replies** and press **＋** beside the list of voices. The dialog records
-you (not in TensorAgent for the Mac) or takes a file. Over HTTP:
+you or takes a file. Over HTTP:
 
 ```bash
 curl http://localhost:5000/v1/audio/voices -F name=Anna -F consent=true -F audio_sample=@anna.wav
@@ -243,6 +259,19 @@ medians on the A40, from the user's last word.
 
 The project's server says nothing after some calls, such as one that switches a light. On the Mac 57 of the 60 calls were
 right and all results were answered; the call came after 2.59 s.
+
+### Voice calls
+
+[Calls with the agent](../voice_calls.md), held from a script with recorded voices in Chinese and English on 31 December
+2026: in the Web UI with the A40, and in TensorAgent on the M5 Pro.
+
+| | A40, Web UI | M5 Pro, TensorAgent |
+|---|---:|---:|
+| First sound of an answer, median and 90% | 0.70 s, 1.04 s | 0.75 s, 1.17 s |
+| Sums and dates, answered correctly | 40 of 40 | 20 of 20 |
+| How long it thinks about one, median and most | 6 s, 18 s | 15 s, 39 s |
+| Longest silence within an answer | 6.2 s | 12.8 s |
+| Orders in a test shop, placed through the browser | 2 of 2 | 2 of 2 |
 
 ### The end of a turn
 
@@ -338,13 +367,18 @@ Sources: `Qwen35RuntimeModel.Sophon.cs`; `SophonRealtime*.cs`, `SophonThoughts.c
 
 ## Limits
 
-- **Transcripts** may have numbers as digits, "12" for "twelve". Only clear clips of synthetic voices
-  [were measured](#transcripts).
+- **Transcripts** may have numbers as digits, "12" for "twelve", and a foreign word translated: "你好" for a "Hello" within a
+  Chinese sentence. Only clear clips of synthetic voices [were measured](#transcripts).
 - **Waits for the thought.** A question that takes long to think about makes the reply stand still after its first
   sentence or two ([Speed](#speed)): on a slower device longer, for the thought is written at the speed of the thinker.
 - **Long replies.** A spoken reply stops at the end of the sentence in which it passes 2,500 characters, about three minutes
   of English. Its status is then `incomplete`.
-- **Functions or thoughts.** A session with functions answers everything without a thought, hard questions too.
+- **What is thought about.** The model itself decides that, and now and then it answers a hard question at once or stops to
+  think about an easy one ("How many days are there in a year?"). What waits for the thought then, TensorSharp finds by its
+  words: digits and "the answer is" in ten languages, but verdicts, days of the week and numbers in words only in English
+  and Chinese.
+- **The date.** Where the instructions do not tell it, the model may state a wrong one with confidence: it took the day of
+  the test for 22 June 2026. The calls of the Web UI and of TensorAgent tell it.
 - **No video.** A live conversation takes pictures only, and video in chats was not tested.
 - **Voices from recordings** were tested only with quiet recordings of synthetic voices. A reply in such a voice needs
   Sophon-Realtime, v2 or the 4B, as the loaded model: no other model speaks with it.

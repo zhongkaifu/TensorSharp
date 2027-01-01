@@ -144,6 +144,10 @@ speaks (LFM3-Omni or Sophon-Realtime), **Speak replies** plays the reply while i
 With Sophon-Realtime, **＋** beside the voices makes one from 3 to 12 seconds of a recording:
 use only your own voice, or one whose owner agreed.
 
+With **Sophon-Realtime v2 29B** loaded, a telephone button beside the message box starts a **voice call**: you talk with the
+agent as on the phone, interrupt it at any time, and give it work that it does in the chat while you go on talking. The app
+asks for the microphone at the first call. Use headphones if it hears itself. See [Voice calls](voice_calls.md).
+
 **How does the source catalog differ from the release?** On `main`, [Muse-Glimmer 1.5 30B](models/muse-glimmer.md) has its own 32 GB entry. Download just the weights for text, add the projector for images and video, and optionally install the DFlash 2 drafter. Experimental [Sophon-Realtime 4B Flash](models/sophon-realtime.md), which hears and speaks Chinese and English, is in the 24 GB tier, its larger successor [Sophon-Realtime v2 29B](models/sophon-realtime-v2.md) (experimental too), which also reads pictures, in the 48 GB tier, and experimental [DeepSeek V4.1 Flash 1214](models/deepseek41.md) in the 512 GB tier. These entries came after the `v2026.12.09` installers linked above.
 
 Interrupted model downloads retain partial files. Return to **Models** and choose

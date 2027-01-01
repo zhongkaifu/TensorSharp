@@ -49,11 +49,15 @@ namespace TensorSharp.AgentHost.Skills
         {
             try
             {
+                // Whole from the start: a host that finds a stamp without its content takes the
+                // workspace for an orphan's.
+                string path = Path.Combine(workspaceRoot, FileName), written = path + ".new";
                 File.WriteAllText(
-                    Path.Combine(workspaceRoot, FileName),
+                    written,
                     Environment.ProcessId.ToString(CultureInfo.InvariantCulture)
                         + "\n" + StartTicks(Process.GetCurrentProcess()).ToString(CultureInfo.InvariantCulture)
                         + "\n");
+                File.Move(written, path, overwrite: true);
             }
             catch (Exception ex) when (ex is not (OutOfMemoryException or StackOverflowException))
             {
@@ -68,6 +72,9 @@ namespace TensorSharp.AgentHost.Skills
                 // stamps did.
             }
         }
+
+        /// <summary>Whether any process has recorded itself there.</summary>
+        public static bool IsStamped(string workspaceRoot) => File.Exists(Path.Combine(workspaceRoot, FileName));
 
         /// <summary>
         /// Whether <paramref name="workspaceRoot"/> is owned by a process that is still

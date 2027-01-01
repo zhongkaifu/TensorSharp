@@ -171,6 +171,12 @@ M5 Pro 上的 Qwen4-35B-A3B）。引擎要先测到不同大小的步才知道�
 这样无论有多少 prompt 在进行，回复都能得到三分之一的时间。在有回复运行时到达的多个长 prompt，会比“每步各计算 256 个
 token”更晚算完，而回复的速度是那时的几倍。
 
+**有人在听的语音最优先。** [实时对话](models/sophon-realtime-v2_zh-cn.md#一次实时对话)（因此也包括[语音通话](voice_calls_zh-cn.md)）
+的回复，优先级高于其他所有请求；其次是为它们提前读入的 prompt。用户还没听到的语音不足半秒时，只有这个回复继续运行，其他请求都
+等待。但每 64 步中有一步仍然包含其他请求：在笔记本电脑这样勉强跟得上说话速度的设备上，它们也能继续前进。在 A40 上，与这样的对话
+（Sophon-Realtime v2，Q4_K_M）同时运行的另一个请求，读取 prompt 为每秒 218 个 token，生成回复为每秒 11.9 个；没有这条规则时为
+310 个和 16.9 个。
+
 设置 `TS_SCHED_PREFILL_CHUNK`（`--prefill-chunk-size`）会关闭轮流执行：与回复一起运行的每一步都包含所有回复，并按每个
 进行中的 prompt 这么多 token 来计算 prompt。回复的停顿不会超过这样一步的时间（提前开始的回复除外，它们跟随整步的 prompt
 一起运行），但 prompt 会更慢。
@@ -775,8 +781,9 @@ Qwen4-35B-A3B 在 M5 Pro 上，提示由文档和问题组成，共 8,237 个 to
 没有请求运行时写出新取得的检查点（逐个缓存地写，期间到达的请求最多等待几毫秒；在此之前就被
 前缀缓存淘汰的检查点，只有被其他请求使用过才会写文件）；字节格式由模型家族自己负责（`IBatchedPagedModel.TryExportRetainedCache`
 / `TryImportRetainedCache`，Qwen 3.5/3.6 与 Gemma 4 已实现）并在读入时校验。`PrefixCheckpointFileStore`
-（`TensorSharp.Runtime.Scheduling`）是基于文件的实现，每个模型最多保留四个文件，它让启动后的第一条消息和第二条
-一样快。服务端为启动模型挂上它，文件放在二进制旁的 `prefix-cache/<模型文件名>-<哈希>/` 下（可用
+（`TensorSharp.Runtime.Scheduling`）是基于文件的实现，每个模型最多保留四个文件；像 Sophon-Realtime v2 这样能进行
+[语音通话](voice_calls_zh-cn.md)的模型再多三个：每次通话开头相同的内容（到日期为止）在模型加载后读入，并在那时保存。它让启动后的
+第一条消息和第二条一样快。服务端为启动模型挂上它，文件放在二进制旁的 `prefix-cache/<模型文件名>-<哈希>/` 下（可用
 `TENSORSHARP_PREFIX_CACHE_DIR` 移走，用 `--no-prefix-cache` 关闭），并在开始接受请求之前预热共享提示；
 TensorAgent 为每个模型在应用缓存目录下挂一个。CLI 只在内存中保留检查点。
 

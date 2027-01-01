@@ -64,8 +64,8 @@ namespace TensorSharp.Models.Sophon
         string ISpeechOutputModel.SpokenReplyToolsPrompt(string language)
             => Sophon.Ear == null ? null : Sophon.Release.Tools(SophonCodes.LanguageCode(language));
 
-        string ISpeechOutputModel.LanguageChangeNote(string language)
-            => Sophon.Ear == null ? null : Sophon.Release.LanguageChange(SophonCodes.LanguageCode(language));
+        string ISpeechOutputModel.LanguageChangeNote(string language, bool instructed)
+            => Sophon.Ear == null ? null : Sophon.Release.LanguageChange(SophonCodes.LanguageCode(language), instructed);
 
         string ISpeechSynthesisModel.SpeechModelFamily => ((ModelBase)this).Config.Architecture;
 

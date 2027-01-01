@@ -1,0 +1,22 @@
+{
+  "call.start": "전화하듯 에이전트와 대화하기",
+  "call.title": "음성 통화",
+  "call.leave": "전화 끊기",
+  "call.connecting": "연결하는 중…",
+  "call.reconnecting": "연결이 끊어졌습니다. 다시 시도하는 중…",
+  "call.listening": "언제든 말씀하세요",
+  "call.hearing": "듣는 중…",
+  "call.muted": "마이크가 꺼져 있습니다",
+  "call.thinking": "생각하는 중…",
+  "call.speaking": "말하는 중입니다. 끼어들어도 됩니다",
+  "call.failed": "음성이 답하지 못했습니다. 다시 말씀해 주세요.",
+  "call.working": "에이전트: {doing}",
+  "call.mute": "마이크 끄기",
+  "call.unmute": "마이크 켜기",
+  "call.spoken": "(음성)",
+  "call.lost": "연결이 끊어졌습니다.",
+  "call.ended": "통화가 끝났습니다: {error}",
+  "call.noMicrophone": "이 앱은 페이지에 마이크를 제공하지 않습니다. 통화하려면 이 페이지를 브라우저에서 여세요.",
+  "call.task": "에이전트:",
+  "call.pictureFailed": "통화에서 사진을 보여 줄 수 없습니다: {error}"
+}

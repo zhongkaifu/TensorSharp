@@ -1,0 +1,22 @@
+{
+  "call.start": "像打电话一样与智能体对话",
+  "call.title": "语音通话",
+  "call.leave": "挂断",
+  "call.connecting": "正在接通…",
+  "call.reconnecting": "连接中断，正在重试…",
+  "call.listening": "请随时说话",
+  "call.hearing": "正在听…",
+  "call.muted": "麦克风已关闭",
+  "call.thinking": "正在思考…",
+  "call.speaking": "正在说话，可以随时打断",
+  "call.failed": "语音没能回答，请再说一遍。",
+  "call.working": "智能体：{doing}",
+  "call.mute": "关闭麦克风",
+  "call.unmute": "打开麦克风",
+  "call.spoken": "（语音）",
+  "call.lost": "连接已中断。",
+  "call.ended": "通话已结束：{error}",
+  "call.noMicrophone": "此应用不向网页提供麦克风。请在浏览器中打开本页面再通话。",
+  "call.task": "智能体：",
+  "call.pictureFailed": "无法在通话中展示图片：{error}"
+}

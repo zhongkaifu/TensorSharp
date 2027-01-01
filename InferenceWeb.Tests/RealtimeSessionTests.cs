@@ -40,6 +40,48 @@ public sealed class RealtimeSessionTests
 
     private static string TextOf(RealtimeResponse response) => response.Output.Single(item => item.Kind == RealtimeItemKind.Message).Content.Single().Text;
 
+    // ================================================================ what stays on the disk
+
+    /// <summary>The clips of a call go with it, and where its host was killed, when a host starts the next time. Not those of a host that is running, whatever its version.</summary>
+    [Fact]
+    public async Task WhatWasSaidDoesNotStayOnTheDisk()
+    {
+        static string Left(string owner, int days = 0)
+        {
+            string directory = Directory.CreateTempSubdirectory("tensorsharp-realtime-").FullName;
+            File.WriteAllText(Path.Combine(directory, "1.wav"), "a word");
+            if (owner != null) File.WriteAllText(Path.Combine(directory, ".owner"), owner);
+            Directory.SetLastWriteTimeUtc(directory, DateTime.UtcNow.AddDays(-days));
+            return directory;
+        }
+        static HashSet<string> Directories() => Directory.GetDirectories(Path.GetTempPath(), "tensorsharp-realtime-*").ToHashSet();
+
+        string killed = Left(owner: $"{Environment.ProcessId}\n{DateTime.UtcNow.AddDays(-3).Ticks}\n"), old = Left(owner: null, days: 2), young = Left(owner: null);
+        try
+        {
+            HashSet<string> before = Directories();
+            string running;
+            await using (var talk = new RealtimeTalk())
+            {
+                await talk.Pause(0.5);
+                await talk.Speak(1.0);
+                await talk.Pause(0.7);
+                await talk.Model.NextReply();
+                running = Assert.Single(Directories().Except(before), directory => File.Exists(Path.Combine(directory, "1.wav")));
+                TensorSharp.Server.Realtime.RealtimeSession.SweepOrphans(Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance);
+                Assert.True(File.Exists(Path.Combine(running, "1.wav")));
+            }
+            Assert.False(Directory.Exists(running));
+            Assert.False(Directory.Exists(killed));
+            Assert.False(Directory.Exists(old));
+            Assert.True(Directory.Exists(young));
+        }
+        finally
+        {
+            foreach (string directory in new[] { killed, old, young }) if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
+        }
+    }
+
     // ================================================================ a turn and its answer
 
     [Fact]
@@ -477,10 +519,10 @@ public sealed class RealtimeSessionTests
     public async Task TheConversationIsReadAheadOfTheNextTurn()
     {
         await using var talk = new RealtimeTalk(new RealtimeSessionOptions { Instructions = "Be brief." }, new ScriptedRealtimeModel { ReadsAhead = true });
-        Assert.Equal(new[] { "system: Be brief." }, await talk.Model.NextReadAhead());
+        Assert.Equal(new[] { "system: Be brief." }, await talk.ReadAhead());
         talk.Session.Update(options => options with { Voice = "two" });
         talk.Session.Update(options => options with { Instructions = "Be kind." });
-        Assert.Equal(new[] { "system: Be kind." }, await talk.Model.NextReadAhead());
+        Assert.Equal(new[] { "system: Be kind." }, await talk.ReadAhead());
         await talk.Speak(1.0);
         await talk.Pause(0.6);
         ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
@@ -491,6 +533,13 @@ public sealed class RealtimeSessionTests
         await talk.Pause(2.54);
         await talk.Speak(0.8);
         Assert.Equal(new[] { "system: Be kind.", "user <1.1s>", "assistant: One, two, three, four, five [cut]" }, await talk.Model.NextReadAhead());
+        // The client knows better what of it was heard.
+        string cut = talk.Told.OfType<RealtimeItemAdded>().Last(e => e.Item.Role == "assistant").Item.Id;
+        talk.Session.TruncateItem(cut, 1500);
+        Assert.Equal(new[] { "system: Be kind.", "user <1.1s>", "assistant: One, two, three, [cut]" }, await talk.Model.NextReadAhead());
+        talk.Session.TruncateItem(cut, 1500);
+        await talk.Session.CaughtUpAsync();
+        Assert.False(talk.Model.AskedToReadAhead);
         await talk.Pause(0.6);
         Assert.Equal(4, (await talk.Model.NextReply()).Heard.Length);
         Assert.False(talk.Model.AskedToReadAhead);
@@ -500,12 +549,43 @@ public sealed class RealtimeSessionTests
     public async Task WhatCouldNotBeReadAheadIsReadTheNextTime()
     {
         await using var talk = new RealtimeTalk(new RealtimeSessionOptions { Instructions = "Be brief." }, new ScriptedRealtimeModel { ReadsAhead = true, FailsToReadAhead = true });
-        Assert.Equal(new[] { "system: Be brief." }, await talk.Model.NextReadAhead());
+        Assert.Equal(new[] { "system: Be brief." }, await talk.ReadAhead());
         await talk.Noted("could not be read ahead");
         talk.Model.FailsToReadAhead = false;
         talk.Session.Update(options => options with { Voice = "two" });
-        Assert.Equal(new[] { "system: Be brief." }, await talk.Model.NextReadAhead());
+        Assert.Equal(new[] { "system: Be brief." }, await talk.ReadAhead());
         talk.Session.Update(options => options with { Voice = "one" });
+        await talk.Settle();
+        talk.Wait(0.5);
+        await talk.Settle();
+        Assert.False(talk.Model.AskedToReadAhead);
+    }
+
+    /// <summary>A client begins with its options, and the items of an earlier conversation: that is read, and nothing that it tells better a moment later.</summary>
+    [Fact]
+    public async Task WhatAClientBeginsWithIsReadInOneGo()
+    {
+        await using var talk = new RealtimeTalk(model: new ScriptedRealtimeModel { ReadsAhead = true });
+        await talk.Settle();
+        talk.Wait(0.4);
+        talk.Session.Update(options => options with { Instructions = "Be kind." });
+        await talk.Settle();
+        for (int i = 0; i < 3; i++)
+        {
+            talk.Wait(0.09);
+            talk.Session.CreateItem(Typed($"Hello {i}"));
+            await talk.Settle();
+            Assert.False(talk.Model.AskedToReadAhead);
+        }
+        talk.Wait(0.1);
+        Assert.Equal(new[] { "system: Be kind.", "user: Hello 0", "user: Hello 1", "user: Hello 2" }, await talk.Model.NextReadAhead());
+        // Who speaks sooner is waited for no longer.
+        talk.Session.Update(options => options with { Instructions = "Be brief." });
+        await talk.Settle();
+        talk.Session.AppendAudio(talk.Encoded(0.3, 0.3f));
+        Assert.Equal("system: Be brief.", (await talk.Model.NextReadAhead())[0]);
+        await talk.Settle();
+        talk.Wait(0.5);
         await talk.Settle();
         Assert.False(talk.Model.AskedToReadAhead);
     }
@@ -911,6 +991,71 @@ public sealed class RealtimeSessionTests
         Assert.Single(talk.Told.OfType<RealtimeItemTruncated>());
     }
 
+    /// <summary>What cancels the loudspeaker's echo has yet to learn the room when a conversation's first reply is told, and lets some of it through: the reply
+    /// does not break itself off, and no turn is made of that. Later it does not happen.</summary>
+    [Fact]
+    public async Task AConversationsFirstWordsDoNotInterruptThemselves()
+    {
+        await using var talk = new RealtimeTalk();
+        await talk.Speak(1.0);
+        await talk.Pause(0.6);
+        ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
+        reply.Say(Counting).Speak(4);
+        await talk.Next<RealtimeAudioDelta>();
+        await talk.Pause(0.5);
+        await talk.Speak(0.7);
+        await talk.Pause(1.1);
+        Assert.False(reply.Stop.IsCancellationRequested);
+        Assert.Single(talk.Told.OfType<RealtimeSpeechStarted>());
+        // They have been heard for two seconds: from now on a sound is somebody else's.
+        await talk.Speak(0.12);
+        Assert.Equal(2, talk.Told.OfType<RealtimeSpeechStarted>().Count());
+        Assert.True((await talk.Next<RealtimeResponseDone>()).Response.UserSpoke);
+    }
+
+    [Fact]
+    public async Task WhoGoesOnOverAConversationsFirstWordsIsHeardFromTheirFirst()
+    {
+        await using var talk = new RealtimeTalk();
+        await talk.Exchange(Counting, spoken: 4);
+        await talk.Pause(1.9);
+        await talk.Speak(1.0);
+        await talk.Pause(0.6);
+        string[] heard = (await talk.Model.NextReply()).Heard;
+        // What they heard of the reply ends where they began to speak, and their turn has the 0.3 s before that, as any other.
+        Assert.Equal(new[] { "assistant: One, two, three, four [cut]", "user <1.4s>" }, heard[1..]);
+    }
+
+    /// <summary>Nobody speaks without a pause: a word has one before each t and k.</summary>
+    [Fact]
+    public async Task SoIsWhoPausesBetweenTheSyllables()
+    {
+        await using var talk = new RealtimeTalk();
+        await talk.Exchange(Counting, spoken: 4);
+        await talk.Pause(1.9);
+        for (int i = 0; i < 5; i++)
+        {
+            await talk.Speak(0.2);
+            await talk.Pause(0.08);
+        }
+        await talk.Pause(0.52);
+        string[] heard = (await talk.Model.NextReply()).Heard;
+        Assert.Equal(new[] { "assistant: One, two, three, four [cut]", "user <1.7s>" }, heard[1..]);
+    }
+
+    /// <summary>A short answer to a conversation's first words, which were short, too.</summary>
+    [Fact]
+    public async Task AShortWordAfterAConversationsFirstWordsIsATurn()
+    {
+        await using var talk = new RealtimeTalk();
+        await talk.Exchange("Yes?", spoken: 0.7);
+        await talk.Pause(1.0);
+        await talk.Speak(0.3);
+        await talk.Pause(0.6);
+        string[] heard = (await talk.Model.NextReply()).Heard;
+        Assert.Equal(new[] { "assistant: Yes?", "user <0.7s>" }, heard[1..]);
+    }
+
     /// <summary>The user goes on in their turn, and the client then throws that audio away: the reply to the turn's first part was the
     /// model's last word after all.</summary>
     [Fact]
@@ -923,7 +1068,7 @@ public sealed class RealtimeSessionTests
         (await talk.Model.NextReply()).Say(Counting).Speak(4);
         await talk.Next<RealtimeAudioDelta>();
         await talk.Pause(1.3);
-        await talk.Speak(0.5);
+        await talk.Speak(0.9);
         Assert.True((await talk.Next<RealtimeResponseDone>()).Response.UserSpoke);
         talk.Session.ClearAudio();
         talk.Wait(5);
@@ -1058,13 +1203,13 @@ public sealed class RealtimeSessionTests
     public async Task AConversationWithFunctionsIsReadAheadToo()
     {
         await using var talk = new RealtimeTalk(new RealtimeSessionOptions(), new ScriptedRealtimeModel { ReadsAhead = true });
-        Assert.Empty(await talk.Model.NextReadAhead());
+        Assert.Empty(await talk.ReadAhead());
         talk.Session.Update(options => options with { Tools = new[] { new ToolFunction { Name = "weather" } } });
-        Assert.Empty(await talk.Model.NextReadAhead());
+        Assert.Empty(await talk.ReadAhead());
         talk.Session.Update(options => options with { Tools = new[] { new ToolFunction { Name = "time" } } });
-        Assert.Empty(await talk.Model.NextReadAhead());
+        Assert.Empty(await talk.ReadAhead());
         talk.Session.Update(options => options with { Tools = new[] { new ToolFunction { Name = "time", ParametersSchemaJson = "{\"type\": \"object\"}" } } });
-        Assert.Empty(await talk.Model.NextReadAhead());
+        Assert.Empty(await talk.ReadAhead());
         await talk.Speak(1.0);
         await talk.Pause(0.6);
         (await talk.Model.NextReply()).Say("One moment.").Speak(0.5).Call("time", new()).End();
@@ -1369,7 +1514,7 @@ public sealed class RealtimeSessionTests
     {
         await using var talk = new RealtimeTalk(model: new ScriptedRealtimeModel { Sees = true, ReadsAhead = true });
         byte[] picture = RealtimeTalk.Picture(64, 48);
-        Assert.Empty(await talk.Model.NextReadAhead());
+        Assert.Empty(await talk.ReadAhead());
         talk.Session.CreateItem(Shown(picture, "one"));
         Assert.Equal(new[] { "user [64x48]" }, await talk.Model.NextReadAhead());
         await talk.Speak(1.0);
@@ -1583,8 +1728,14 @@ public sealed class RealtimeSessionTests
         Assert.Equal("zh", reply.Request.Language);
         reply.Say("I hear you.");
         await talk.Next<RealtimeTextDelta>();
-        // The reply's first sound goes before it.
+        // The reply goes before it, until it is well ahead of the user.
         reply.Speak(0.5);
+        await talk.Next<RealtimeAudioDelta>();
+        talk.Wait(0.2);
+        reply.Speak(0.6);
+        await talk.Next<RealtimeAudioDelta>();
+        Assert.False(talk.Model.AskedToWriteDown);
+        reply.Speak(0.2);
         ScriptedRealtimeModel.Clip clip = await talk.Model.NextClip();
         Assert.Equal("zh", clip.Options.Language);
         Assert.InRange(clip.Seconds, 1.05, 1.15);
@@ -1602,6 +1753,30 @@ public sealed class RealtimeSessionTests
         await talk.Speak(0.6);
         await talk.Pause(0.7);
         Assert.Equal("user <1.1s>", (await talk.Model.NextReply()).Heard[0]);
+    }
+
+    /// <summary>A reply that is spoken no faster than it is heard, or stands still while the model thinks, does not keep the user's words back for good; one
+    /// that calls a function is not waited for at all.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WhatTheUserSaidDoesNotWaitForASlowReply(bool calls)
+    {
+        await using var talk = new RealtimeTalk(new RealtimeSessionOptions { Transcription = new RealtimeTranscription() });
+        await talk.Speak(1.0);
+        await talk.Pause(0.7);
+        ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
+        reply.Say("Let me see.");
+        reply.Speak(0.5);
+        await talk.Next<RealtimeAudioDelta>();
+        await talk.Settle();
+        Assert.False(talk.Model.AskedToWriteDown);
+        if (calls) reply.Call("look");
+        else talk.Wait(RealtimeSession.WritesWithin.TotalSeconds);
+        (await talk.Model.NextClip()).Say("What is that?");
+        Assert.Equal("What is that?", (await talk.Next<RealtimeTranscriptDone>()).Transcript);
+        reply.End();
+        await talk.Next<RealtimeResponseDone>();
     }
 
     [Fact]
@@ -1754,6 +1929,106 @@ public sealed class RealtimeSessionTests
         Assert.Equal(("model_unloaded", true), (gone.Code, gone.Server));
         await talk.DisposeAsync();
         Assert.True(talk.Model.Disposed);
+    }
+
+    /// <summary>A model that needs to know the user's language is asked for it while they speak, once a turn: the reply has the answer with it.</summary>
+    [Fact]
+    public async Task TheUsersLanguageIsAskedWhileTheyGoOn()
+    {
+        await using var talk = new RealtimeTalk(model: new ScriptedRealtimeModel { WantsLanguage = true });
+        await talk.Speak(1.0);
+        Assert.False(talk.Model.AskedForLanguage);
+        await talk.Speak(1.0);
+        ScriptedRealtimeModel.LanguageQuestion question = await talk.Model.NextLanguageQuestion();
+        Assert.InRange(question.Seconds, RealtimeSession.LanguageSpeech, RealtimeSession.LanguageSpeech + 0.65);
+        Assert.Empty(question.Conversation.History);
+        Assert.True(File.Exists(question.Clip));
+        await talk.Pause(0.3);
+        await talk.Speak(2.0);
+        question.Told.SetResult("zh");
+        await talk.Pause(0.6);
+        ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
+        while (reply.Stop.IsCancellationRequested) reply = await talk.Model.NextReply();   // (the one begun in the pause)
+        Assert.Equal("zh", await reply.Request.TurnLanguage);
+        Assert.InRange(reply.Request.TurnSeconds, 4.3, 5.2);
+        Assert.False(talk.Model.AskedForLanguage);
+        reply.Say("好的。").End();
+        await talk.Next<RealtimeResponseDone>();
+        // Nothing is left of what was asked.
+        using var patience = new CancellationTokenSource(RealtimeTalk.Patience);
+        while (File.Exists(question.Clip)) await Task.Delay(5, patience.Token);
+        Assert.Contains(question.Clip, talk.Model.Forgotten);
+
+        // Too short a turn: the reply finds out by itself.
+        talk.Wait(5);
+        await talk.Speak(0.8);
+        await talk.Pause(0.6);
+        reply = await talk.Model.NextReply();
+        Assert.Null(reply.Request.TurnLanguage);
+        Assert.False(talk.Model.AskedForLanguage);
+        reply.Say("Yes").End();
+        await talk.Next<RealtimeResponseDone>();
+
+        // It cannot be found out: that is the reply's to deal with, and no error.
+        talk.Wait(5);
+        await talk.Speak(1.6);
+        question = await talk.Model.NextLanguageQuestion();
+        Assert.Equal(new[] { "user", "assistant", "user", "assistant" }, question.Conversation.History.Select(message => message.Role));
+        question.Told.SetException(new InvalidOperationException("no memory"));
+        await talk.Pause(0.6);
+        reply = await talk.Model.NextReply();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => reply.Request.TurnLanguage);
+        reply.Say("Well");
+        await talk.Next<RealtimeTextDelta>();
+
+        // Who goes on is still in that turn, and speaks its language.
+        await talk.Speak(1.6);
+        Assert.False(talk.Model.AskedForLanguage);
+        Assert.Empty(talk.Told.OfType<RealtimeError>());
+    }
+
+    /// <summary>The instructions tell when a conversation began. What time it is later stands beside what the user says, where a minute has passed, and stays there.</summary>
+    [Fact]
+    public async Task TheModelReadsWhatTimeItIsByNow()
+    {
+        await using var talk = new RealtimeTalk(new RealtimeSessionOptions { Instructions = "It is 23:57.", UserTime = new DateTimeOffset(2026, 12, 31, 23, 57, 10, TimeSpan.FromHours(-8)) });
+        async Task<string[]> Asked(double passed)
+        {
+            talk.Wait(passed);
+            await talk.Speak(0.8);
+            await talk.Pause(0.7);
+            ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
+            reply.Say("Yes.").End();
+            await talk.Next<RealtimeResponseDone>();
+            Assert.All(reply.Request.History, message => Assert.True(message.Role != "user" || message.AudioPaths is { Count: 1 } == (message.Content?.StartsWith('W') != true)));
+            return reply.Request.History.Where(message => message.Role == "user").Select(message => message.Content).ToArray();
+        }
+        Assert.Equal(new[] { "" }, await Asked(0));
+        Assert.Equal(new[] { "", "" }, await Asked(30));
+        Assert.Equal(new[] { "", "", "(23:58)" }, await Asked(40));
+        Assert.Equal(new[] { "", "", "(23:58)", "" }, await Asked(20));
+        // What is typed has it below. A picture without a word has none, nor does what the user says about it lose its own.
+        talk.Wait(100);
+        talk.Session.CreateItem(new RealtimeItem { Role = "user", Content = new[] { new RealtimeContent(RealtimeContentKind.InputText) { Text = "What time is it?" } } });
+        Assert.Equal(new[] { "", "", "(23:58)", "", "What time is it?\n(2027-01-01 00:00)", "" }, await Asked(1));
+        // Another clock, or none.
+        talk.Session.Update(options => options with { UserTime = null });
+        Assert.DoesNotContain(await Asked(100), said => said.Contains('('));
+    }
+
+    /// <summary>A model whose replies do not depend on it is asked once a turn at most, and one that gives none not at all.</summary>
+    [Fact]
+    public async Task ALanguageThatNobodyNeedsIsNotAsked()
+    {
+        await using var talk = new RealtimeTalk();
+        await talk.Speak(2.0);
+        await talk.Pause(0.6);
+        Assert.Null(await (await talk.Model.NextReply()).Request.TurnLanguage);
+        await using var written = new RealtimeTalk(new RealtimeSessionOptions { TranscribesOnly = true, Transcription = new RealtimeTranscription() }, new ScriptedRealtimeModel { WantsLanguage = true });
+        await written.Speak(2.0);
+        await written.Pause(0.6);
+        await written.Model.NextClip();
+        Assert.False(written.Model.AskedForLanguage);
     }
 
     [Fact]

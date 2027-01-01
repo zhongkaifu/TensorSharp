@@ -6,16 +6,16 @@
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 //
 // Makes a voice in the page's dialog, from the microphone and from a file, picks it, and forgets it. See README.md.
-//   node eng/voice/voices.mjs --url http://127.0.0.1:5000 --clip SPEECH.wav --output artifacts/voice [--keep]
+//   node eng/voice/voices.mjs --url http://127.0.0.1:5000 --clip SPEECH.wav --output artifacts/voice [--keep] [--browser webkit]
 import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { openPage, options } from './browser.mjs';
 
-const { url = 'http://127.0.0.1:5000', clip, output = 'artifacts/voice', chrome, keep, width = 1280, height = 900 } = options(process.argv.slice(2));
+const { url = 'http://127.0.0.1:5000', clip, output = 'artifacts/voice', browser = 'chrome', chrome, keep, width = 1280, height = 900, cookie } = options(process.argv.slice(2));
 if (!clip) throw new Error('--clip: a recording of 4 to 12 seconds of speech');
 mkdirSync(output, { recursive: true });
-const page = await openPage(url, { chrome, width: +width, height: +height });
+const page = await openPage(url, { browser, chrome, width: +width, height: +height, cookies: cookie ? [JSON.parse(cookie)] : [] });
 const shot = name => page.screenshot(path.join(output, `voices-${name}.png`));
 const done = (name, detail = '') => console.log('PASS', name, detail);
 const field = (selector, value) => page.run((s, v) => { const n = document.querySelector(s); if (typeof v === 'boolean') { if (n.checked !== v) n.click(); } else { n.value = v; n.dispatchEvent(new Event('input')); } }, selector, value);

@@ -20,7 +20,7 @@ function sourceBetween(startMarker, endMarker) {
 }
 
 const sendSource = sourceBetween('async function sendMessage()', '// Finish the interrupted assistant entry');
-const videoSource = sourceBetween('async function runVideoGenerate(', 'async function requestAssistantResponse()');
+const videoSource = sourceBetween('async function runVideoGenerate(', 'async function requestAssistantResponse(');
 const referenceCaps = { supportsReferenceConditioning: true, maxReferenceImages: 3 };
 const keyframeCaps = { supportsImageConditioning: true, supportsEndImageConditioning: true };
 const wanCaps = { supportsImageConditioning: true, supportsEndImageConditioning: false };

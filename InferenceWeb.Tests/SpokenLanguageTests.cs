@@ -116,7 +116,7 @@ public sealed class SpokenLanguageTests(SophonSyntheticCompanion files) : IClass
     }
 
     /// <summary>The toy thinker with its ear, which says that whatever it hears.</summary>
-    private sealed class Listener : Qwen3Model
+    private class Listener : Qwen3Model
     {
         public Listener(string path, string words) : base(path, BackendType.Cpu)
         {
@@ -124,6 +124,32 @@ public sealed class SpokenLanguageTests(SophonSyntheticCompanion files) : IClass
             Config.ChatTemplate = "{%- for message in messages %}{{- '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n' }}{%- endfor %}"
                 + "{%- if add_generation_prompt %}{{- '<|im_start|>assistant\\n' }}{%- endif %}";
         }
+    }
+
+    private sealed class WritingListener(string path, string words) : Listener(path, words), ISpeechTranscribingModel
+    {
+        public bool WritesDownSpeech => true;
+        public (string System, string Text) TranscriptionPrompt(string language) => (language == null ? "Write down." : $"Write down in {language}.", "");
+        public IReadOnlyList<string> LanguagesToName => Array.Empty<string>();
+    }
+
+    /// <summary>A model that writes down what it hears is asked for that: an answer may be a number.</summary>
+    [Fact]
+    public async Task ASpokenTurnsLanguageIsTheOneOfItsWords()
+    {
+        Listener model = null;
+        using var service = new ModelService(NullLogger<ModelService>.Instance, (path, _, _, _) => model = new WritingListener(path, "三百二十七"));
+        service.LoadModel(files.Thinker, files.Ear, "cpu");
+        string clip = Clip(1.1, 4);
+        try
+        {
+            var asked = ((Saying)model.Tokenizer).Asked;
+            asked.Clear();
+            Assert.Equal("zh", await service.LanguageOfSpeechAsync(clip, CancellationToken.None));
+            Assert.Equal("<|im_start|>system\nWrite down.<|im_end|>\n<|im_start|>user\n<|audio|><|im_end|>\n<|im_start|>assistant\n",
+                Assert.Single(asked.Distinct(), text => text.Contains("<|audio|>")));
+        }
+        finally { File.Delete(clip); }
     }
 
     /// <summary>The model is asked for the reply to the clip alone, under its own prompt.</summary>
@@ -185,7 +211,7 @@ public sealed class SpokenLanguageTests(SophonSyntheticCompanion files) : IClass
     {
         public string Prompt { get; init; }
         public string SpokenReplySystemPrompt(string language) => Prompt;
-        public string LanguageChangeNote(string language) => language is "zh" or "en" ? $"(the {language})" : null;
+        public string LanguageChangeNote(string language, bool instructed) => language is "zh" or "en" ? $"(the {language}{(instructed ? ", please" : "")})" : null;
         public bool HasSpeechOutput => true;
         public string SpeechOutputUnavailableReason => null;
         public IReadOnlyList<string> SpeechVoices => Array.Empty<string>();
@@ -208,6 +234,24 @@ public sealed class SpokenLanguageTests(SophonSyntheticCompanion files) : IClass
             return Task.FromResult(spoken);
         }, NullLogger.Instance, CancellationToken.None) is { } note ? ChatGenerationPipeline.WithNote(history, history.FindLastIndex(m => m.Role == "user"), note) : null;
 
+    /// <summary>Under a client's instructions the note is an order, and the first turn may need one too: they are what the model would go on in the language of.</summary>
+    [Theory]
+    [InlineData("Answer in one short sentence, and be kind.", null, "zh", "(the zh, please)")]
+    [InlineData("Answer in one short sentence, and be kind.", null, "en", null)]
+    [InlineData("请简短回答。", null, "en", "(the en, please)")]
+    [InlineData("Answer in one short sentence, and be kind.", "四个。", "en", "(the en, please)")]
+    [InlineData("Answer in one short sentence, and be kind.", "四个。", "zh", null)]
+    [InlineData(null, null, "zh", null)]                                   // nothing has a language yet
+    public async Task UnderInstructionsTheNoteIsAnOrder(string instructions, string lastReply, string spoken, string noted)
+    {
+        var history = new List<ChatMessage>();
+        if (instructions != null) history.Add(new ChatMessage { Role = "system", Content = instructions });
+        if (lastReply != null) history.AddRange([User("How many?"), Assistant(lastReply)]);
+        history.Add(User("", "a.wav"));
+        List<ChatMessage> result = await Noted(history, spoken, new List<string>());
+        Assert.Equal(noted, result?[^1].Content);
+    }
+
     [Theory]
     [InlineData("四个。", "", "en", "(the en)")]
     [InlineData("Four of them.", "", "zh", "(the zh)")]
@@ -221,7 +265,7 @@ public sealed class SpokenLanguageTests(SophonSyntheticCompanion files) : IClass
     public async Task ASpokenTurnInANewLanguageSaysSo(string lastReply, string words, string spoken, string noted)
     {
         var asked = new List<string>();
-        var history = new List<ChatMessage> { User("How many?"), Assistant("One."), Assistant(lastReply), User(words, "a.wav") };
+        var history = new List<ChatMessage> { User("How many?"), Assistant("Un."), Assistant(lastReply), User(words, "a.wav") };
         List<ChatMessage> result = await Noted(history, spoken, asked);
         Assert.Equal("a.wav", Assert.Single(asked));
         Assert.Equal(words, history[^1].Content);
@@ -317,6 +361,89 @@ public sealed class SpokenLanguageTests(SophonSyntheticCompanion files) : IClass
                     (_, _) => Task.FromException<string>(failure), log, wanted));
                 Assert.Equal(wanted.IsCancellationRequested ? 0 : 1, log.Of("speech.language could not be found out").Length);
             }
+    }
+
+    private static async Task<(string[] Pieces, int Asked)> ConcludedAsync(string likely, string named, params string[] pieces)
+    {
+        int asked = 0;
+        async IAsyncEnumerable<ChatStreamUpdate> Reply()
+        {
+            foreach (string piece in pieces)
+            {
+                await Task.Yield();
+                yield return ChatStreamUpdate.Text(piece);
+            }
+            yield return new ChatStreamUpdate("", true, 1, 2, 3, 4, 5, 6, "stop");
+        }
+        var given = new List<ChatStreamUpdate>();
+        await foreach (ChatStreamUpdate update in ChatGenerationPipeline.ConcludedInItsLanguageAsync(Reply(), TensorSharp.Models.Sophon.SophonThoughts.Policy, "",
+            text => named ?? SpokenLanguage.Of(text) ?? (text.Any(char.IsLetter) ? "en" : null), _ => { asked++; return Task.FromResult(likely); }, CancellationToken.None)) given.Add(update);
+        Assert.True(given[^1] is { Done: true, FinishReason: "stop", PromptTokens: 1 });
+        Assert.DoesNotContain(given.SkipLast(1), update => update.Done);
+        return (given.SkipLast(1).Select(update => update.Piece).ToArray(), asked);
+    }
+
+    /// <summary>The prompt has the model begin its conclusion with English words, which nobody else wants to hear.</summary>
+    [Theory]
+    [InlineData("我来算一下。|  So| the| answer| is| |391|平方米。", "我来算一下。|  |所以答案是391|平方米。")]
+    [InlineData("我来算一下。 So the answer is 8岁。", "我来算一下。 所以答案是8岁。")]
+    [InlineData("我想了想，so the answer is: B。", "我想了想，所以答案是: B。")]
+    [InlineData("算一算。 So the answer is 3。 对，So the answer is 3。", "算一算。 所以答案是3。 对，所以答案是3。")]
+    [InlineData("計算してみますね。 So the answer is 8歳です。", "計算してみますね。 答えは8歳です。")]
+    [InlineData("한번 계산해 볼게요. So the answer is 여덟 살이에요.", "한번 계산해 볼게요. 그래서 답은 여덟 살이에요.")]
+    // Other words that begin like those.
+    [InlineData("这首歌叫 So| the| answer|是一首老歌。", "这首歌叫 |So the answer是一首老歌。")]
+    [InlineData("这首歌叫 So the answer isn't here。", "这首歌叫 So the answer isn't here。")]
+    [InlineData("他说 Also the answer is no。", "他说 Also the answer is no。")]
+    [InlineData("最后一句是 So the answer", "最后一句是 |So the answer")]
+    // In English nothing waits.
+    [InlineData("Let me see. | So| the| answer| is| 8.", "Let me see. | So| the| answer| is| 8.")]
+    [InlineData("Let me see. So the answer is 我.", "Let me see. So the answer is 我.")]
+    public async Task AConclusionBeginsInTheLanguageOfItsReply(string pieces, string said)
+    {
+        (string[] given, int asked) = await ConcludedAsync(null, null, pieces.Split('|'));
+        Assert.Equal(said, string.Join('|', given));
+        Assert.Equal(0, asked);
+    }
+
+    /// <summary>A reply that begins with its conclusion shows no language: it is the user's, and nobody asks for it until those words are there.</summary>
+    [Theory]
+    [InlineData("zh", " So| the| answer is| 8岁。", " |所以答案是8岁。", 1)]
+    [InlineData("en", "So| the| answer is| 8.", "So the answer is 8.", 1)]
+    [InlineData(null, "So the answer is 8.", "So the answer is 8.", 1)]
+    [InlineData("zh", "So|, 你好。", "So, 你好。", 0)]
+    [InlineData("zh", "8| So the answer is 8。", "8| 所以答案是8。", 1)]
+    public async Task AReplyThatBeginsWithItsConclusionIsInItsUsersLanguage(string likely, string pieces, string said, int asked)
+    {
+        (string[] given, int times) = await ConcludedAsync(likely, null, pieces.Split('|'));
+        Assert.Equal((said, asked), (string.Join('|', given), times));
+    }
+
+    /// <summary>Latin letters do not tell their language: that is known where the client has named it.</summary>
+    [Theory]
+    [InlineData("de", "Lass mich kurz rechnen. So the answer is acht.", "Lass mich kurz rechnen. Die Antwort ist also acht.")]
+    [InlineData("fr", "Je calcule, so the answer is huit.", "Je calcule, donc la réponse est huit.")]
+    [InlineData("vi", "Để tôi tính. So the answer is tám.", "Để tôi tính. So the answer is tám.")]
+    public async Task ANamedLanguageIsTheOneOfItsConclusion(string named, string reply, string said)
+        => Assert.Equal(said, string.Concat((await ConcludedAsync("zh", named, reply)).Pieces));
+
+    /// <summary>What is no text comes after the words before it.</summary>
+    [Fact]
+    public async Task WordsThatWaitGoBeforeACall()
+    {
+        static async IAsyncEnumerable<ChatStreamUpdate> Reply()
+        {
+            await Task.Yield();
+            yield return ChatStreamUpdate.Text("我来看看。So");
+            yield return ChatStreamUpdate.Parsed("", null, new List<ToolCall> { new() { Name = "f" } });
+            yield return new ChatStreamUpdate("", true, 0, 0, 0, 0, 0, 0, "stop");
+        }
+        var given = new List<ChatStreamUpdate>();
+        await foreach (ChatStreamUpdate update in ChatGenerationPipeline.ConcludedInItsLanguageAsync(Reply(), TensorSharp.Models.Sophon.SophonThoughts.Policy, null,
+            SpokenLanguage.Of, _ => Task.FromResult<string>(null), CancellationToken.None)) given.Add(update);
+        Assert.Equal(["我来看看。", "So", "", ""], given.Select(update => update.Piece));
+        Assert.Equal("f", Assert.Single(given[2].ParsedToolCalls).Name);
+        Assert.True(given[3].Done);
     }
 
     private sealed class Lines : ILogger<ModelService>

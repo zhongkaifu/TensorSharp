@@ -198,6 +198,7 @@ namespace TensorSharp.Server.Realtime
             Response reply = responseId == null || responseId == _active?.Id ? _active : _beside.Find(other => other.Id == responseId);
             if (reply == null) throw new RealtimeRequestException("response_cancel_not_active", null, "Cancellation failed: no active response found.");
             DropDraft();
+            if (reply == _active) VoiceEnds();
             Close(reply, RealtimeResponseStatus.Cancelled, heard: reply.HeardSeconds(_time, 0));
         }
 
@@ -288,13 +289,18 @@ namespace TensorSharp.Server.Realtime
             RealtimeSessionOptions session = _options;
             IReadOnlyList<ToolFunction> tools = asked.Tools ?? session.Tools;
             string choice = asked.ToolChoice ?? session.ToolChoice;
+            Entry turn = conversation.LastOrDefault(entry => entry.Item.Role == "user");
             return new RealtimeReplyRequest
             {
                 History = Conversation(conversation, asked.Instructions ?? session.Instructions),
+                ReasoningInstructions = session.ReasoningInstructions,
                 LastReply = asked.Input == null ? SpokenLanguage.Telling(Said()) : null,
+                TurnSeconds = turn?.Seconds ?? 0,
+                TurnLanguage = turn?.Language,
                 Speaks = asked.Speaks ?? session.Speaks,
                 Voice = asked.Voice ?? session.Voice,
                 Language = NamedLanguage,
+                FollowsUser = session.FollowsUser,
                 LikelyLanguage = LikelyLanguage,
                 Tools = choice == "none" || tools.Count == 0 ? null : tools.ToList(),
                 ToolChoice = choice,
@@ -400,7 +406,13 @@ namespace TensorSharp.Server.Realtime
             reply.Speech.AddRange(samples);
             reply.SpeechSeconds = reply.Speech.Count / (double)_model.SpeechRate;
             Send(reply, reply.ToWire.Add(samples));
-            if (reply.FirstAudioAt != null) return;
+            if (reply.FirstAudioAt == null) FirstSpoken(reply);
+            Plays(samples.Length / (double)_model.SpeechRate);
+            if (_toTranscribe.Count > 0 && reply.SpeechSeconds - _time.GetElapsedTime(reply.FirstAudioAt.Value).TotalSeconds >= WellAhead) TranscribeWaiting();
+        }
+
+        private void FirstSpoken(Response reply)
+        {
             reply.FirstAudioAt = _time.GetTimestamp();
             if (reply.Asked.InConversation)
             {
@@ -412,7 +424,7 @@ namespace TensorSharp.Server.Realtime
             if (reply.SilentSince != 0 && _logger.IsEnabled(LogLevel.Information))
                 _logger.LogInformation("realtime {SessionId}: the reply is heard {Milliseconds:F0} ms after the user fell silent", Id,
                     _time.GetElapsedTime(reply.SilentSince).TotalMilliseconds);
-            TranscribeWaiting();
+            if (_toTranscribe.Count > 0) TranscribeWithin(reply);
         }
 
         /// <summary>The clock when the client has played all the speech it has of a reply.</summary>
@@ -477,6 +489,8 @@ namespace TensorSharp.Server.Realtime
             RealtimeItem whole = entry.Item with { Status = RealtimeItemStatus.Completed, Arguments = JsonSerializer.Serialize(call.Arguments ?? new(), s_arguments) };
             Emit(new RealtimeArguments(reply.Id, reply.Items.Count - 1, whole));
             Finish(reply, entry, whole);
+            // (Whoever does it may want the user's own words.)
+            TranscribeWaiting();
         }
 
         /// <summary>A response is over, by itself or not.</summary>

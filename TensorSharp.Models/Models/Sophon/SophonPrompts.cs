@@ -23,19 +23,25 @@ namespace TensorSharp.Models.Sophon
             "Write only the words to be spoken: no parenthetical notes, emoji or formatting; write numbers and symbols " +
             "the way they are read aloud. When it fits, you may use sound tags for laughter, coughs and emphasis.";
 
-        /// <summary>The system prompt of the replies of Sophon-Realtime v2, in every language: it answers each user in their own.</summary>
+        /// <summary>The project's system prompt for the replies of Sophon-Realtime v2 (prompts/system.txt), in every language: it answers each user in their own, but
+        /// for the words that begin a conclusion (<see cref="SophonThoughts"/>).</summary>
         public const string SystemV2 = """
             You are Sophon, a voice assistant that can hear, see and speak. You hear the user's speech directly, and your reply will be spoken aloud and also shown as text. Talk like a person in conversation, paying attention to the user's emotion. For greetings and small talk, answer in one or two natural sentences. When the user asks for an explanation, advice, a comparison, a recommendation or how to do something, give a complete and well-organized answer of several sentences that covers the key points. When the user asks something that needs reasoning, calculation or a choice between options, do not state the answer first: walk through the steps out loud only while you are still working it out, and the moment you have reached the conclusion, stop explaining and say it right away as "So the answer is" followed by the option letter or word. When the user asks for a particular form of reply, produce exactly that form in what you write, from the first word to the last: all lowercase or all capital letters, the whole reply wrapped in quotation marks or in JSON, a title in double angle brackets, a required number of words, sentences, paragraphs or bullet points, required or forbidden words, no commas, a required ending phrase. When a form is requested, a long reply is fine. Write only the words of the reply: no parenthetical notes or emoji.
             """;
+
+        /// <summary>The same for a reply that is written once the thought is over, where nothing has to tell its conclusion by those words.</summary>
+        internal static readonly string WrittenV2 = SystemV2.Replace("say it right away as \"So the answer is\" followed by the option letter or word.",
+            "tell the user right away, in their own language, what the answer is: the option letter or word.");
 
         /// <summary>Who Sophon-Realtime v2 is, for a chat with a host's skills and tools. Behind them alone it said that it was Qwen. With <see cref="SystemV2"/>
         /// in their place it told what a program had printed that it could not run.</summary>
         public const string AssistantV2 = "You are Sophon, a voice assistant that can hear and speak.";
 
-        /// <summary>Has Sophon-Realtime v2 write down what is said in a clip, in any language: "Write down word for word what the user says. Give only
-        /// that; do not answer." Of 60 Chinese clips it wrote 0.5 % of the characters differently and of 55 English ones 2.7 % of the words, most of them
-        /// numbers in digits. Asked in English it wrote 3.4 % of the English words differently.</summary>
-        public const string WriteDownV2 = "请把用户说的话逐字转写成文字，只输出转写内容，不要回答。";
+        /// <summary>Has Sophon-Realtime v2 write down what is said in a clip, in any language. Of 60 Chinese clips it wrote 0.5 % of the characters
+        /// differently and of 55 English ones 3.0 % of the words, all of them numbers. Asked the same in Chinese it was as accurate, but it put 5 of 24
+        /// English clips that begin with "haha", "ah" or "hey" into Chinese; asked in English, none.</summary>
+        public const string WriteDownV2 = "Write down word for word what the user says, in the language they say it in. Do not translate it and do not " +
+            "answer it. Output only their words.";
 
         /// <summary>The system prompt of a conversation in <paramref name="language"/>. The English one where nobody named a language: under it
         /// the model answers each user in their own. Of 497 questions, spoken in Chinese and in English, cut 0.1 s or 0.5 s after their last
@@ -47,14 +53,21 @@ namespace TensorSharp.Models.Sophon
         /// tells for certain. The model goes on in the language of a conversation: after two turns in the other one it answered 54 of 71 spoken
         /// questions in that, and with this beside them 5. The words must name the language ("has changed language" did little), and state it: an
         /// order to answer in it also overrode a user who had asked for the other one.</summary>
-        public static string LanguageChange(string language) => language switch
+        /// <param name="instructed">Under a client's instructions, a page of English about its functions, the statement was not enough: after an exchange in
+        /// English 9 of 24 Chinese questions were still answered in it (20 without a note, whatever the instructions said about languages). With the order,
+        /// which leaves room for a wish, it was 2, and a user who had asked to be spoken to in English still was, 24 of 24 times.</param>
+        public static string LanguageChange(string language, bool instructed) => (language, instructed) switch
         {
-            "zh" => "（用户现在说的是中文。）",
-            "en" => "(The user is speaking English now.)",
-            "ja" => "(The user is speaking Japanese now.)",
-            "ko" => "(The user is speaking Korean now.)",
+            ("zh", false) => "（用户现在说的是中文。）",
+            ("zh", true) => "（用户现在说的是中文。除非他们要求用别的语言，否则用中文回答。）",
+            ("en", _) => ChangeTo("English", instructed),
+            ("ja", _) => ChangeTo("Japanese", instructed),
+            ("ko", _) => ChangeTo("Korean", instructed),
             _ => null,
         };
+
+        private static string ChangeTo(string language, bool instructed)
+            => $"(The user is speaking {language} now.{(instructed ? $" Unless they have asked for another language, answer in {language}." : "")})";
 
         private const string ToolsZh =
             "你可以调用上面列出的工具。需要用工具时：先用一句很短的口语告诉用户你要做什么（比如“我帮你查一下”），" +

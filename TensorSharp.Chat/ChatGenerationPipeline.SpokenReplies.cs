@@ -84,6 +84,10 @@ namespace TensorSharp.Server
         internal static string? SpokenSystemPrompt(List<ChatMessage> history, ISpeechOutputModel? speaker, string? language)
             => history == null || history.Exists(m => m?.Role is "system" or "developer") ? null : speaker?.SpokenReplySystemPrompt(language);
 
+        /// <summary>The one of a live conversation, whose replies may be thought about while they are spoken.</summary>
+        internal static string? LiveSystemPrompt(ISpeechOutputModel? speaker, string? language)
+            => (speaker as ISpokenThoughtModel)?.SpokenThought?.SystemPrompt ?? speaker?.SpokenReplySystemPrompt(language);
+
         /// <summary>The conversation with that prompt, where there is one. The caller's list is not changed.</summary>
         internal static List<ChatMessage> WithSpokenSystemPrompt(List<ChatMessage> history, ISpeechOutputModel? speaker, string? language)
             => SpokenSystemPrompt(history, speaker, language) is { Length: > 0 } prompt ? WithSystemPrompt(history, prompt) : history;
@@ -107,14 +111,22 @@ namespace TensorSharp.Server
         /// <summary>A text reply, spoken as it is written (<see cref="ReplySpeaker.For"/>).</summary>
         private IAsyncEnumerable<ChatStreamUpdate> SpokenTextReplyAsync(Func<CancellationToken, IAsyncEnumerable<ChatStreamUpdate>> textReply,
             ISpeechOutputModel speaker, SpeechReplyOptions speech, string language, double? maxLeadSeconds, CancellationToken cancellationToken)
-            => SpokenTextReplyAsync((_, ct) => textReply(ct), speaker, speech, language, maxLeadSeconds, onSpeech: null, cancellationToken);
+            => SpokenTextReplyAsync((_, ct) => textReply(ct), speaker, speech, language, maxLeadSeconds, isLive: false, onSpeech: null, cancellationToken);
 
         /// <param name="textReply">The text, by a writer that may look at what speaks it.</param>
+        /// <param name="isLive">It is a live conversation's.</param>
         /// <param name="onSpeech">Told of each piece of the speech, as it is passed on.</param>
         private async IAsyncEnumerable<ChatStreamUpdate> SpokenTextReplyAsync(Func<ReplySpeaker, CancellationToken, IAsyncEnumerable<ChatStreamUpdate>> textReply,
-            ISpeechOutputModel speaker, SpeechReplyOptions speech, string language, double? maxLeadSeconds, Action<ChatStreamUpdate> onSpeech,
+            ISpeechOutputModel speaker, SpeechReplyOptions speech, string language, double? maxLeadSeconds, bool isLive, Action<ChatStreamUpdate> onSpeech,
             [EnumeratorCancellation] CancellationToken cancellationToken)
         {
+            ReplySpeaker NewSpeaker(CancellationToken ct)
+            {
+                ReplySpeaker voice = null;
+                return voice = ReplySpeaker.For(speaker, speech, language,
+                    isLive ? (text, options, stop) => SpeechSynthesisStreamAsync(text, options, () => voice.RunsShort, stop) : SpeechSynthesisStreamAsync, ct, maxLeadSeconds);
+            }
+
             // What a driven reply would refuse, refused before anything is generated (the protocols answer it with a 400).
             if (speech.Voice != null && !speaker.IsSpeechVoice(speech.Voice))
                 throw new ArgumentException($"voice '{speech.Voice}' is not one of this model's voices ({string.Join(", ", speaker.SpeechVoices)}; " +
@@ -123,9 +135,7 @@ namespace TensorSharp.Server
                 throw new ArgumentOutOfRangeException(nameof(speech), $"speech temperature {t}: it is 0 (argmax) or more.");
             var clock = Stopwatch.StartNew();
             var stats = new SynthesizedReplyStats();
-            await foreach (ChatStreamUpdate update in SpeakTextReplyAsync(textReply,
-                ct => ReplySpeaker.For(speaker, speech, language, SpeechSynthesisStreamAsync, ct, maxLeadSeconds),
-                stats, onSpeech, cancellationToken).ConfigureAwait(false))
+            await foreach (ChatStreamUpdate update in SpeakTextReplyAsync(textReply, NewSpeaker, stats, onSpeech, cancellationToken).ConfigureAwait(false))
             {
                 if (update.Done)
                 {

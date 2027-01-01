@@ -8,7 +8,7 @@ TensorSharp.Server.Host 提供四种 API 风格、一个兼容 Jev 的判定端�
 - **兼容 OpenAI**（`/v1/chat/completions`、`/v1/responses`、`GET /v1/responses/{id}`、`/v1/models`、`GET /v1/models/{id}`、`/v1/embeddings`、`/v1/audio/speech`、`/v1/audio/voices`、`/v1/realtime`、`/v1/images/generations`、`/v1/images/edits`、`/v1/videos/generations`、`/v1/skills`）
 - **兼容 Anthropic**（`/v1/messages`、`/v1/messages/count_tokens`，以及带 `anthropic-version` 头的请求得到 Anthropic 形状的 `/v1/models`）
 - **兼容 Jev** 的类型化判定（`/v1/systemone`，仅限 DiffusionGemma）
-- **Web UI**（`/api/chat`、`/api/sessions`、`/api/models`、`/api/models/load`、`/api/upload`、`/api/voices`、`/api/skills`、`/api/image-edit`、`/api/image-edit/stream`、`/api/image-generate`、`/api/image-generate/stream`、`/api/video-generate`、`/api/video-generate/stream`）
+- **Web UI**（`/api/chat`、`/api/sessions`、`/api/models`、`/api/models/load`、`/api/upload`、`/api/voices`、`/api/voice/call`、`/api/chat/add`、`/api/skills`、`/api/image-edit`、`/api/image-edit/stream`、`/api/image-generate`、`/api/image-generate/stream`、`/api/video-generate`、`/api/video-generate/stream`）
 - **工具型接口**（`/api/version`、`/api/queue/status`、`/health`）
 - **个人知识库**（`/api/knowledge`，通过 `TS_KNOWLEDGE_DIRECTORY` 启用）
 
@@ -1341,7 +1341,8 @@ asyncio.run(main())
   回复。
 - **消除回声。** 扬声器播放的声音不能再从麦克风传回来，否则模型会听到自己。可以戴耳机，或使用系统的回声消除。
 - 知道语言时**指明语言**：`audio.input.transcription.language`，或 `audio.output.language`（TensorSharp 自己的字段，不会要求转写）。
-  没有指明的会话由服务端从语音中判断。
+  没有指明的会话由服务端从语音中判断。设为 `"audio": {"output": {"language": "auto"}}` 时，每一轮都会告诉模型用它刚听到的语言回答：
+  适合会换语言的用户，或者指令和函数用的是另一种语言的情况。
 
 **会话**（`session.update`；每个字段都可以随时修改，从下一个回复起生效）：
 
@@ -1354,8 +1355,9 @@ asyncio.run(main())
 | `audio.input.turn_detection` | 见下文 |
 | `audio.input.transcription` | `{}` 或 `{"language": ...}`：由已加载的模型把用户的话写下来，与 `model` 写什么无关；`null` 表示不转写 |
 | `audio.output.voice` | 模型的某个音色（见 `GET /v1/models`），也可以是[由录音制作的音色](#用录音制作音色v1audiovoices)：写名称，或 `{"id": ...}` |
-| `audio.output.language`、`.temperature`、`.seed` | TensorSharp 自己的字段：对话的语言，以及语音的采样 |
+| `audio.output.language`、`.temperature`、`.seed` | TensorSharp 自己的字段：对话的语言（语言代码，或 `auto`），以及语音的采样 |
 | `tools`、`tool_choice`、`parallel_tool_calls` | 客户端的函数；`auto`、`none`、`required` 或 `{"type": "function", "name": ...}` |
+| `reasoning.instructions` | TensorSharp 自己的字段：边想边说的模型（Sophon-Realtime v2）在思考时被告知的内容，例如日期或用户的名字。省略时它们得到 `instructions` |
 | `max_output_tokens` | 一个数字，或 `"inf"` |
 | `truncation` | `auto`（默认）或 `disabled`：较早的轮次是否离开模型的视野。Sophon-Realtime 与原项目的服务一样，保留最近 8 轮或 2 分钟的语音；对任何模型，对话占满上下文窗口的 60% 时，较早的一半都会被移除 |
 | `temperature`、`top_p`、`top_k`、`min_p`、`repeat_penalty`、`seed` …… | TensorSharp 自己的字段：文本的采样，与[采样选项](#5-采样选项)相同 |
@@ -1405,7 +1407,7 @@ Sophon-Realtime-4B-Flash 以 `.failed` 回应，代码为 `transcription_not_sup
 - 测试版协议（`OpenAI-Beta: realtime=v1`、`modalities`、`input_audio_format` 等）会被拒绝，并给出字段的新名称。不提供 WebRTC、SIP 与
   `/v1/realtime/client_secrets`。
 - 以 `error` 事件拒绝的内容：已存储的 `prompt`、不为 1 的 `speed`、`idle_timeout_ms`、不是 data URL 的图片，以及函数以外的工具。接受但
-  不起作用、并在服务日志中给出警告的内容：`noise_reduction`、`tracing`、`include`、`reasoning`、图片的 `detail`，以及转写的 `prompt`、
+  不起作用、并在服务日志中给出警告的内容：`noise_reduction`、`tracing`、`include`、`reasoning.effort` 和 `.summary`、图片的 `detail`，以及转写的 `prompt`、
   `keywords`、`languages`、`delay`。
 - 网页可以从服务自己的源或同一台机器连接；其他来源得到 HTTP 403。
 - 与其他路由一样，配置文件中的采样优先于请求中的采样，除非服务以 `--sampling-precedence request` 启动。
@@ -2031,7 +2033,71 @@ data: {"done":true,"tokenCount":41,"elapsed":2.9,"tokPerSec":19.3,"aborted":fals
 `cloning` 不为 `null` 且 **Speak replies** 打开时，两个页面的声音选择旁边都有一个 **＋**。它打开对话框 **Voices from recordings**
 （TensorAgent 的中文界面为 **从录音制作声音**）：在那里录音（最长 12 秒）或选择文件，起一个名称，并确认这是你自己的声音，或者说话人
 允许你使用它。也可以在这个对话框里删除音色。录音时，正在朗读的回复会停止，以免被录进去。浏览器只允许 `localhost` 或 HTTPS 上的页面使用
-麦克风，而 TensorAgent 在 Mac 上的页面没有麦克风；选择文件则没有这些限制。
+麦克风；选择文件则没有这个限制。
+
+### 语音通话
+
+[与聊天中智能体的通话](../docs/voice_calls_zh-cn.md)由页面来完成，用到四个路由：语音是一段
+[`/v1/realtime`](#实时语音对话v1realtime) 实时对话，智能体的工作走 `/api/chat`，另外两个见下文。内置页面的实现在
+[`voice.js`](../TensorSharp.Chat/WebUi/voice.js)。
+
+`/api/models` 说明当前模型能否通话，以及通话时能否让智能体工作：
+
+```json
+"calls": { "available": true, "agent": true, "reason": null }
+```
+
+**`POST /api/voice/call`** 说明如何在一个聊天里进行通话。请求体是该聊天的选择（与 `/api/chat` 的字段相同），以及语音应当知道的用户情况，每个字段都可以省略：
+
+```bash
+curl -X POST http://localhost:5000/api/voice/call \
+  -H "Content-Type: application/json" \
+  -d '{"mcp_servers": ["playwright"], "voice": "chelsie", "now": "2027-01-04T09:30:00-08:00", "language": "zh-CN"}'
+```
+
+| 字段 | |
+|---|---|
+| `skills`、`skills_discovery`、`mcp_servers` | 智能体在这个聊天里有什么可用：语音由此知道能让它做什么 |
+| `voice` | 模型的一个音色 |
+| `now` | 用户的时钟显示的时间；省略时用服务端的时间 |
+| `language` | 页面的语言。语音用它听到的语言回答；这个字段用于看不出语言的内容，例如一个网址 |
+| `messages` | 聊天到目前为止的消息，格式与 `/api/chat` 相同：`role`、`content`，通话添加的消息还有 `call`（见下文） |
+
+回答中有页面需要的一切：
+
+```json
+{
+  "url": "/v1/realtime",
+  "session": { "type": "realtime", "audio": { "input": { "transcription": {} }, "output": { "language": "auto", "voice": "chelsie" } },
+               "instructions": "...", "reasoning": { "instructions": "..." }, "tools": [ "... ask_agent, check_agent, stop_agent ..." ] },
+  "items": [ { "type": "message", "role": "user", "content": [ { "type": "input_text", "text": "(What was said in this chat so far:)\n..." } ] } ],
+  "agent": { "started": "...", "added": "...", "addition": "...", "working": "...", "idle": "...", "stopped": "...", "finished": "...", "failed": "..." },
+  "sees": true
+}
+```
+
+- 以 WebSocket 打开 `url`，在第一个 `session.update` 中发送 `session`，再用 `conversation.item.create` 逐个加入 `items`。它们以记录的形式告诉语音这个聊天里
+  说过什么（最后约 3000 个字母，一个汉字算三个）。如果把聊天的消息当作它自己的话，它会从中学到只说“已经做好了”，却不让任何人去做。
+- 模型调用 `ask_agent` 时，用 `agent.started` 作答，并以用户的名义把请求发给 `/api/chat`，该消息带 `"call": "task"`。通话中说过的话带
+  `"call": "said"`：智能体会把它们当作对话的记录，而不是自己说过的话。
+- 那一轮结束后，把智能体的回答交给语音：自己构造一个 `check_agent` 的 `function_call` 条目，再发送带 `agent.finished`（或 `agent.failed`）的
+  `function_call_output`，然后发送 `response.create`。花括号中的词（例如 `{answer}`）由你填入。
+- 如果模型在语音对话中不调用函数，`agent` 为 `null`，会话中也就没有指令和函数。`sees` 说明它是否接受图片。
+- 不能通话的模型返回 HTTP 409，原因在 `error` 中。
+
+**`POST /api/chat/add`** 向正在进行的一轮补充内容，而不重新开始：
+
+```bash
+curl -X POST http://localhost:5000/api/chat/add \
+  -H "Content-Type: application/json" \
+  -d '{"sessionId": "a3b1c2...", "text": "再加两瓶酱油。"}'
+```
+
+智能体在两步工作之间读到它，读到后返回 `{"read": true}`；如果这一轮在读到之前就结束了，或者没有正在进行的一轮，返回 `{"read": false}`，这时把它作为下一条消息发送。
+`sessionId` 不对应任何聊天时返回 HTTP 404。
+
+一步可能要几分钟，浏览器不会等这么久。在请求中带上你自己的 `id`（每条补充各不相同），20 秒后仍未读到、这一轮也没有结束时返回 `{"read": null}`：再发送同一个请求即可。
+`id` 相同就是同一条补充，智能体只读一次，所以连接中断后也可以重新发送。
 
 ### 文件上传（`/api/upload`）—— 图像、视频、音频、文本、PDF
 

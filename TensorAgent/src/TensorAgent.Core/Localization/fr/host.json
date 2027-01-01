@@ -82,5 +82,6 @@
   "host.license.notRequired": "{model} n’a pas de conditions de licence à accepter.",
   "host.mcp.notFound": "aucun serveur MCP « {id} »",
   "host.mcp.badBody": "Envoyez {\"enabled\": true} ou {\"enabled\": false}",
-  "host.mcp.badServer": "Envoyez {\"server\": {\"command\": ..., \"args\": [...]} ou {\"url\": ...}, \"name\": ..., \"description\": ...}"
+  "host.mcp.badServer": "Envoyez {\"server\": {\"command\": ..., \"args\": [...]} ou {\"url\": ...}, \"name\": ..., \"description\": ...}",
+  "host.call.noModel": "Chargez d’abord un modèle."
 }

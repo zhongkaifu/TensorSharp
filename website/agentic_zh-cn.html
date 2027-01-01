@@ -129,6 +129,11 @@
   <h3 id="computer-use">操作电脑上的程序</h3>
   <p>目录中有一个服务器属于 TensorSharp 自身。使用 <code>--mcp computer</code>，或在 TensorAgent Mac 应用中打开 <strong>☰ → MCP 服务器 → Computer</strong>，模型就能把 Mac 或 X11 桌面上的窗口读成文字、点击、输入、按键和截图。它默认关闭，在 Mac 上还需要你给予权限。它不碰密码与权限对话框、密码管理器、终端和 TensorSharp 自己的窗口。模型以你的权限操作，并且在沙箱之外：开启之前请先读<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/computer_use_zh-cn.md">操作电脑</a>。</p>
 
+  <h2 id="voice-calls">与智能体通话</h2>
+  <p>加载 <a href="models-text_zh-cn.html#sophon-realtime-v2">Sophon-Realtime v2 29B</a> 后，Web UI 和 TensorAgent 会显示电话按钮。你随时可以说话，语音立即回答，也随时可以被打断。你想做的事，它会交给智能体；智能体在同一个聊天里工作，用的是同样的工具：文件和代码、技能、浏览器，或这台电脑上的程序。你可以同时继续说话、问进度、改要求或让它停下。做完后语音会告诉你结果，全部内容也以文字留在聊天里。</p>
+  <pre data-lang="bash"><code>dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/sophon-realtime-v2-29b-q4.json</code></pre>
+  <p>浏览器只允许 <code>localhost</code> 或 HTTPS 页面使用麦克风。如果它听到了自己的声音，请戴耳机。→ <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/voice_calls_zh-cn.md">语音通话</a>（需要什么、有哪些限制，以及自己的页面可以使用的路由）</p>
+
   <h2 id="code-tools">四个代码工具，默认关闭</h2>
   <p><code>--code-exec</code> 会加入一套补丁优先的代码工作面。它不要求安装技能；仅安装或选中技能也不会自动开启它。</p>
   <div class="table-scroll">

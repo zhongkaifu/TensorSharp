@@ -51,5 +51,11 @@ namespace TensorSharp.Runtime.Scheduling
         /// half-written is ever handed back by <see cref="TryOpen"/>.
         /// </summary>
         bool Save(string modelFingerprint, ReadOnlySpan<int> prefixTokens, Action<Stream> writePayload);
+
+        /// <summary>
+        /// How many of <paramref name="tokens"/>' first the longest saved checkpoint of the model is for, 0 where none is for any of them: a request
+        /// that does not know where those before it were kept (<see cref="SequenceState.SavedPrefixTokens"/>) asks for it.
+        /// </summary>
+        int LongestPrefix(string modelFingerprint, ReadOnlySpan<int> tokens) => 0;
     }
 }

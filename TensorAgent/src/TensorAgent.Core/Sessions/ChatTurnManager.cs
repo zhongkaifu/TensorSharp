@@ -35,6 +35,10 @@ public enum ChatTurnState
 public sealed record ChatTurnStatus(string Id, string Key, ChatTurnState State, int FrameCount)
 {
     public bool IsRunning => State == ChatTurnState.Running;
+    /// <summary>The session of the request that began it, which takes what is added to it; a page that came later has another one.</summary>
+    public string? SessionId { get; init; }
+    /// <summary>How long ago it began.</summary>
+    public TimeSpan Age { get; init; }
 }
 
 /// <summary>
@@ -167,19 +171,20 @@ public sealed class ChatTurnManager : IDisposable
     /// <param name="key">The conversation this belongs to, or the session when there is no conversation.</param>
     /// <param name="frames">The generation, started with the TURN's token — never a request's.</param>
     /// <param name="sessionId">The request's session, so cancellation before a terminal frame can still save partial output.</param>
-    public string Start(string key, Func<CancellationToken, IAsyncEnumerable<object>> frames, string? sessionId = null)
-        => StartCore(key, frames, sessionId, preservePrevious: false);
+    /// <param name="asked">What it answers, so the answer is saved behind that.</param>
+    public string Start(string key, Func<CancellationToken, IAsyncEnumerable<object>> frames, string? sessionId = null, AskedMessage? asked = null)
+        => StartCore(key, frames, sessionId, asked, preservePrevious: false);
 
     /// <summary>Interrupt a response, save its partial output, and continue after its producer has unwound.</summary>
-    public string StartSteered(string key, Func<CancellationToken, IAsyncEnumerable<object>> frames, string? sessionId = null)
-        => StartCore(key, frames, sessionId, preservePrevious: true);
+    public string StartSteered(string key, Func<CancellationToken, IAsyncEnumerable<object>> frames, string? sessionId = null, AskedMessage? asked = null)
+        => StartCore(key, frames, sessionId, asked, preservePrevious: true);
 
-    private string StartCore(string key, Func<CancellationToken, IAsyncEnumerable<object>> frames, string? sessionId, bool preservePrevious)
+    private string StartCore(string key, Func<CancellationToken, IAsyncEnumerable<object>> frames, string? sessionId, AskedMessage? asked, bool preservePrevious)
     {
         ArgumentException.ThrowIfNullOrEmpty(key);
         ArgumentNullException.ThrowIfNull(frames);
 
-        var turn = new Turn(Guid.NewGuid().ToString("N"), key) { SerializesPredecessor = preservePrevious };
+        var turn = new Turn(Guid.NewGuid().ToString("N"), key) { SerializesPredecessor = preservePrevious, SessionId = sessionId, Asked = asked };
         Turn? previous;
         lock (_gate)
         {
@@ -217,6 +222,13 @@ public sealed class ChatTurnManager : IDisposable
             EvictExpired();
             return _byKey.TryGetValue(key, out Turn? turn) ? turn.Snapshot() : null;
         }
+    }
+
+    /// <summary>What the turn for a conversation answers, or null.</summary>
+    public AskedMessage? AskedOfKey(string? key)
+    {
+        lock (_gate)
+            return key is not null && _byKey.TryGetValue(key, out Turn? turn) ? turn.Asked : null;
     }
 
     /// <summary>The turn with this id, running or recently finished, or null.</summary>
@@ -446,7 +458,8 @@ public sealed class ChatTurnManager : IDisposable
                     stats,
                     image,
                     knowledgeSources,
-                    spoken);
+                    spoken,
+                    turn.Asked);
             }
             catch (Exception) { /* a lost transcript must not be a crash on a background thread */ }
         }
@@ -646,6 +659,7 @@ public sealed class ChatTurnManager : IDisposable
         private readonly CancellationTokenSource _cancel = new();
         private TaskCompletionSource _changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private ChatTurnState _state = ChatTurnState.Running;
+        private readonly DateTimeOffset _startedAt = DateTimeOffset.UtcNow;
         private DateTimeOffset? _finishedAt;
         private Exception? _rejection;
         private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -660,6 +674,8 @@ public sealed class ChatTurnManager : IDisposable
 
         public string Id { get; } = id;
         public string Key { get; } = key;
+        public string? SessionId { get; init; }
+        public AskedMessage? Asked { get; init; }
         public CancellationToken Token => _cancel.Token;
         public Exception? Rejection { get { lock (Sync) return _rejection; } }
         public bool IsEmpty { get { lock (Sync) return _dropped + _frames.Count == 0; } }
@@ -667,7 +683,7 @@ public sealed class ChatTurnManager : IDisposable
         public ChatTurnStatus Snapshot()
         {
             lock (Sync)
-                return new ChatTurnStatus(Id, Key, _state, _dropped + _frames.Count);
+                return new ChatTurnStatus(Id, Key, _state, _dropped + _frames.Count) { SessionId = SessionId, Age = DateTimeOffset.UtcNow - _startedAt };
         }
 
         /// <summary>True when this actually stopped something that was running.</summary>

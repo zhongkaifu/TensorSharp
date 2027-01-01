@@ -14,6 +14,47 @@ using System.Text.Json;
 namespace TensorAgent.Core.Sessions;
 
 /// <summary>
+/// The message a turn answers, as the transcript has it. On a call more is said while the agent works, so the answer's place is behind this message
+/// rather than at the end; and where the agent has read another one meanwhile (<see cref="ConversationRecorder.Told"/>), behind that.
+/// </summary>
+public sealed class AskedMessage
+{
+    // Messages have no ids: it is known by what it says, and by which of those that say the same it is.
+    private StoredMessage _message;
+    private int _nth;
+
+    internal AskedMessage(IReadOnlyList<StoredMessage> messages, int index) => (_message, _nth) = (messages[index], Nth(messages, index));
+
+    /// <summary>The newest message of a chat request, or null where it has none.</summary>
+    public static AskedMessage? Of(JsonElement body)
+    {
+        try
+        {
+            return ConversationRecorder.MessagesOf(body) is { Count: > 0 } messages ? new AskedMessage(messages, messages.Count - 1) : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    internal void Set(IReadOnlyList<StoredMessage> messages, int index) => (_message, _nth) = (messages[index], Nth(messages, index));
+
+    /// <summary>Where it is in a transcript, or -1.</summary>
+    internal int In(IReadOnlyList<StoredMessage> messages)
+    {
+        for (int i = 0, same = 0; i < messages.Count; i++)
+            if (Same(messages[i], _message) && ++same == _nth)
+                return i;
+        return -1;
+    }
+
+    private static int Nth(IReadOnlyList<StoredMessage> messages, int index) => messages.Take(index + 1).Count(message => Same(message, messages[index]));
+
+    internal static bool Same(StoredMessage a, StoredMessage b) => a.Role == b.Role && a.Call == b.Call && a.Content == b.Content;
+}
+
+/// <summary>
 /// Keeps the saved transcript in step with what the page is doing.
 ///
 /// <para>
@@ -35,6 +76,8 @@ namespace TensorAgent.Core.Sessions;
 public sealed class ConversationRecorder
 {
     private readonly ConversationStore _store;
+    // A turn's end and what is said on a call meanwhile come at any time, and each changes the transcript that it reads.
+    private readonly object _writing = new();
     private readonly ConcurrentDictionary<string, string> _sessionToConversation = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> _acceptedShareIds = new(StringComparer.Ordinal);
     private int _binds;
@@ -137,12 +180,13 @@ public sealed class ConversationRecorder
     /// instead of making one (see <see cref="ImageTurnRecord"/>).</param>
     /// <param name="spoken">A spoken reply's id, WAV and length (its <c>done</c> frame); its
     /// <c>audioUrl</c> is kept without a clip.</param>
+    /// <param name="asked">What it answers, and stands behind; without it, at the end.</param>
     public void Complete(
         string sessionId, string content, string? thinking = null,
         IReadOnlyList<StoredArtifact>? artifacts = null, string? imageUrl = null,
         string? videoUrl = null, string? audioUrl = null, StoredTurnStats? stats = null,
         ImageTurnRecord? image = null, IReadOnlyList<JsonElement>? knowledgeSources = null,
-        SpokenReplyRecord? spoken = null)
+        SpokenReplyRecord? spoken = null, AskedMessage? asked = null)
     {
         // Image/video completion frames carry zero-token placeholder counters. Keep
         // actual LLM counters when a text turn also produced media through a tool.
@@ -154,13 +198,8 @@ public sealed class ConversationRecorder
         try
         {
             string? conversationId = ConversationFor(sessionId);
-            if (conversationId is null || _store.Load(conversationId) is not { } conversation)
+            if (conversationId is null)
                 return;
-
-            // An answer that arrives twice for the same turn replaces the first: a
-            // regenerated reply is a correction, not a second message.
-            if (conversation.Messages.Count > 0 && conversation.Messages[^1].Role == "assistant")
-                conversation.Messages.RemoveAt(conversation.Messages.Count - 1);
 
             var answer = new StoredMessage
             {
@@ -182,8 +221,21 @@ public sealed class ConversationRecorder
             // its id is what lets the next turn reuse the cached prompt across it.
             spoken?.ApplyTo(answer);
             image?.ApplyTo(answer);
-            conversation.Messages.Add(answer);
-            _store.Save(conversation);
+            lock (_writing)
+            {
+                if (_store.Load(conversationId) is not { } conversation)
+                    return;
+                List<StoredMessage> messages = conversation.Messages;
+                int at = (asked?.In(messages) ?? -1) + 1;
+                if (at == 0)
+                    at = messages.Count > 0 && IsAnswer(messages[^1]) ? messages.Count - 1 : messages.Count;
+                // An answer that arrives twice for the same turn replaces the first: a
+                // regenerated reply is a correction, not a second message.
+                if (at < messages.Count && IsAnswer(messages[at]))
+                    messages.RemoveAt(at);
+                messages.Insert(at, answer);
+                _store.Save(conversation);
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
@@ -234,12 +286,15 @@ public sealed class ConversationRecorder
             writer.WriteStartArray();
             if (conversation?.Messages is { Count: > 0 } saved)
             {
-                foreach (StoredMessage message in saved)
+                // Asked for on a call, it may stand in the transcript already (Keep), with more
+                // behind it that it is not to be answered with.
+                int known = AskedMessage.Of(body)?.In(saved) ?? -1;
+                foreach (StoredMessage message in known < 0 ? saved : saved.Take(known))
                     JsonSerializer.Serialize(writer, message, ConversationStore.Json);
                 // Cancellation can happen before the original request's acceptance
                 // hook, with an older conversation already saved. Keep that unsaved
                 // incoming suffix as well as the user's newest guidance.
-                for (int i = saved.Count; i < messages.GetArrayLength() - 1; i++)
+                for (int i = saved.Count; known < 0 && i < messages.GetArrayLength() - 1; i++)
                     messages[i].WriteTo(writer);
             }
             else
@@ -276,16 +331,90 @@ public sealed class ConversationRecorder
     /// <param name="accepted">False for queued guidance persisted before its cancelled producer starts; shared drafts remain pending.</param>
     public void Record(string sessionId, JsonElement body, bool accepted = true)
     {
+        lock (_writing)
+            Write(sessionId, body, accepted, static (saved, sent) =>
+            {
+                // The agent is sent no more than it is to answer. What was said on a call behind that, and is kept already, stays there.
+                int asked = sent.Count == 0 ? -1 : new AskedMessage(sent, sent.Count - 1).In(saved);
+                if (asked >= 0 && saved.Skip(asked + 1).All(message => message.Call is not null))
+                    sent.AddRange(saved.Skip(asked + 1));
+            });
+    }
+
+    /// <summary>
+    /// Keep what was said on a call since the last turn, or while one runs: the page sends its whole transcript, as it does with a turn.
+    /// An answer that has come while this was on its way stays behind what it answers. False: the session has no chat to keep it in.
+    /// </summary>
+    public bool Keep(string sessionId, JsonElement body)
+    {
+        lock (_writing)
+            return Write(sessionId, body, accepted: true, static (saved, sent) =>
+            {
+                int answer = saved.FindLastIndex(IsAnswer);
+                int asked = answer < 1 ? -1 : new AskedMessage(saved, answer - 1).In(sent);
+                if (asked >= 0 && (asked + 1 == sent.Count || !IsAnswer(sent[asked + 1])))
+                    sent.Insert(asked + 1, saved[answer]);
+            });
+    }
+
+    /// <summary>
+    /// The agent has read one more message in the turn that it was in already: it stands behind what that was answering, and the answer is one to both.
+    /// Written down here because the page that sent it may show another chat by now.
+    /// </summary>
+    public void Told(string sessionId, JsonElement message, AskedMessage? asked)
+    {
+        try
+        {
+            if (asked is null || ConversationFor(sessionId) is not { } conversationId || message.Deserialize<StoredMessage>(ConversationStore.Json) is not { } told)
+                return;
+            lock (_writing)
+            {
+                if (_store.Load(conversationId) is not { Messages: { } messages } conversation || asked.In(messages) is not (>= 0 and int at)
+                    || AskedMessage.Same(messages[at], told)) // (A repeated request.)
+                    return;
+                if (messages.FindIndex(at + 1, waiting => AskedMessage.Same(waiting, told)) is >= 0 and int waited)
+                    messages.RemoveAt(waited);
+                messages.Insert(at + 1, told);
+                asked.Set(messages, at + 1);
+                _store.Save(conversation);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            // As in Record.
+        }
+    }
+
+    /// <summary>Which of a chat's messages a turn is still to answer; null where the answer is there, or none of them is the turn's.</summary>
+    public int? Unanswered(IReadOnlyList<StoredMessage> messages, AskedMessage? asked)
+    {
+        lock (_writing)
+            return asked?.In(messages) is >= 0 and int at && (at + 1 == messages.Count || !IsAnswer(messages[at + 1])) ? at : null;
+    }
+
+    /// <summary>An answer of the chat's agent, not something the voice of a call said.</summary>
+    private static bool IsAnswer(StoredMessage message) => message.Role == "assistant" && message.Call is null;
+
+    /// <summary>The messages of a chat request, or null where it has none.</summary>
+    internal static List<StoredMessage>? MessagesOf(JsonElement body)
+        => body.ValueKind == JsonValueKind.Object && body.TryGetProperty("messages", out JsonElement messages) && messages.ValueKind == JsonValueKind.Array
+            ? messages.EnumerateArray().Select(message => message.Deserialize<StoredMessage>(ConversationStore.Json)).OfType<StoredMessage>().ToList()
+            : null;
+
+    /// <summary>Under <see cref="_writing"/>. False: there is no conversation to write it into.</summary>
+    /// <param name="merge">Given the messages that the transcript has, and those that it is to have from now on.</param>
+    private bool Write(string sessionId, JsonElement body, bool accepted, Action<List<StoredMessage>, List<StoredMessage>> merge)
+    {
         try
         {
             string? conversationId = ConversationFor(sessionId);
             if (conversationId is null)
-                return;
+                return false;
             Conversation? conversation = _store.Load(conversationId);
             if (conversation is null)
-                return;
+                return false;
 
-            if (body.TryGetProperty("messages", out JsonElement messages) && messages.ValueKind == JsonValueKind.Array)
+            if (MessagesOf(body) is { } sent)
             {
                 // What each picture was made from is written down when the picture is (see
                 // Complete), and the next image turn plans from it. The page copies it into
@@ -299,18 +428,14 @@ public sealed class ConversationRecorder
                     if (known.ImageUrl is { Length: > 0 } url && ImageTurnRecord.MadeFrom(known) is { } record)
                         madeFrom[url] = record;
                 }
-                var replacement = new List<StoredMessage>(messages.GetArrayLength());
-                foreach (JsonElement message in messages.EnumerateArray())
+                foreach (StoredMessage stored in sent)
                 {
-                    if (message.Deserialize<StoredMessage>(ConversationStore.Json) is { } stored)
-                    {
-                        if (stored.ImagePlan is null && stored.ImageUrl is { Length: > 0 } picture
-                            && madeFrom.TryGetValue(picture, out ImageTurnRecord? record))
-                            record.ApplyTo(stored);
-                        replacement.Add(stored);
-                    }
+                    if (stored.ImagePlan is null && stored.ImageUrl is { Length: > 0 } picture
+                        && madeFrom.TryGetValue(picture, out ImageTurnRecord? record))
+                        record.ApplyTo(stored);
                 }
-                conversation.Messages = replacement;
+                merge(conversation.Messages, sent);
+                conversation.Messages = sent;
             }
             if (body.TryGetProperty("model", out JsonElement model) && model.GetString() is { Length: > 0 } name)
                 conversation.ModelId = name;
@@ -353,10 +478,12 @@ public sealed class ConversationRecorder
                 foreach (JsonElement item in shared.EnumerateArray())
                     if (item.ValueKind == JsonValueKind.String && item.GetString() is { Length: > 0 } shareId)
                         _acceptedShareIds.TryAdd(shareId, 0);
+            return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
-            // See the summary: a lost transcript must not cost the user their answer.
+            // See Record: a lost transcript must not cost the user their answer.
+            return false;
         }
     }
 }

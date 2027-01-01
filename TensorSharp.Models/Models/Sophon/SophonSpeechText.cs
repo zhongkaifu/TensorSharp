@@ -8,6 +8,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
+using TensorSharp.Models.Audio;
 
 namespace TensorSharp.Models.Sophon
 {
@@ -30,7 +31,7 @@ namespace TensorSharp.Models.Sophon
     /// (<see cref="SophonSegments"/>), so a long text is cut, and a passage (<see cref="EndPassage"/>: nothing follows for a while) ends one too.
     /// <para>
     /// The rules are the project's (its thinker-to-talker step and segmenter). They look at the text only, never at how much of
-    /// it has been spoken, so a reply is spoken the same however fast its text comes.
+    /// it has been spoken, so a reply is spoken the same however fast its text comes: but for <see cref="EndBeforeAside"/>, where it would stand still.
     /// </para>
     /// Not thread safe: the speaker's worker owns it.
     /// </summary>
@@ -49,6 +50,7 @@ namespace TensorSharp.Models.Sophon
         private readonly Func<string, List<int>> _encode;
         private readonly Func<List<int>, string> _decode;
         private readonly SophonSegments _segments;
+        private readonly SpokenNumbers _numbers;
         private readonly Dictionary<int, string> _pieces = new();
         private readonly List<Passage> _passages = new() { new Passage() };
         private readonly List<int> _tokens = new();
@@ -66,11 +68,13 @@ namespace TensorSharp.Models.Sophon
             public int Spoken;
         }
 
-        public SophonSpeechText(Func<string, List<int>> encode, Func<List<int>, string> decode, SophonSegments segments = null)
+        /// <param name="language">The language the text is meant to be in, or null.</param>
+        public SophonSpeechText(Func<string, List<int>> encode, Func<List<int>, string> decode, SophonSegments segments = null, string language = null)
         {
             _encode = encode;
             _decode = decode;
             _segments = segments ?? SophonSegments.Flash;
+            _numbers = new SpokenNumbers(language);
         }
 
         /// <summary>The segment's tokens that no later text can change.</summary>
@@ -117,9 +121,17 @@ namespace TensorSharp.Models.Sophon
             kept = kept.EndsWith(text, StringComparison.Ordinal) ? kept[..^text.Length] : "";
             last.Text.Clear().Append(kept);
             _changed = true;
-            if (_passages.Count > 1 || _tokens.Count == 0) return;
+            if (_passages.Count > 1) return;
+            if (SegmentEnded || _tokens.Count == 0)
+            {
+                // Between two segments: the text goes on behind the last one, or anew where that had taken more than is kept.
+                if (Words(kept, final: true).Length >= last.Spoken) return;
+                last.Text.Clear();
+                last.Spoken = 0;
+                return;
+            }
             List<int> ids = TokensOf(last, out _);
-            if (ids.Count > _tokens.Count) return;
+            if (ids.Count > _tokens.Count || HoldsNumber(kept)) return;
             last.Text.Clear();
             last.Spoken = 0;
             SegmentEnded = true;
@@ -152,6 +164,23 @@ namespace TensorSharp.Models.Sophon
             if (_complete) SegmentEnded = true;
         }
 
+        /// <summary>
+        /// The talker has nothing left to say: where that is because an aside, code or a table is being written, which it does not say, the words before that are a
+        /// segment, spoken to their end. Else the voice would break off within the last of them ("apples ($1.20 each) and pears").
+        /// </summary>
+        public void EndBeforeAside()
+        {
+            if (SegmentEnded || _tokens.Count == 0 || _passages.Count != 1 || _passages[0].Ended) return;
+            Passage passage = _passages[0];
+            string text = passage.Text.ToString();
+            if (Speakable(text + "a", final: false).Length > Speakable(text, final: false).Length || HoldsNumber(text)) return;
+            List<int> ids = TokensOf(passage, out _);
+            while (ids.Count > _tokens.Count && string.IsNullOrWhiteSpace(Piece(ids[^1]))) ids.RemoveAt(ids.Count - 1);
+            for (int i = _tokens.Count; i < ids.Count; i++) _tokens.Add(ids[i]);
+            passage.Spoken += _decode(ids).Length;
+            SegmentEnded = true;
+        }
+
         /// <summary>Go on to the segment after the one that ended.</summary>
         public void NextSegment()
         {
@@ -164,7 +193,7 @@ namespace TensorSharp.Models.Sophon
         /// <summary>The tokens of what is still to be spoken of <paramref name="passage"/>, those handed out first.</summary>
         private List<int> TokensOf(Passage passage, out string speakable)
         {
-            speakable = passage.Speakable ?? BpeTokenizer.NormalizeNfc(Speakable(passage.Text.ToString(), passage.Ended));
+            speakable = passage.Speakable ?? Words(passage.Text.ToString(), passage.Ended);
             if (passage.Ended) passage.Speakable = speakable;
             int from = Math.Min(passage.Spoken, speakable.Length);
             while (from < speakable.Length && char.IsWhiteSpace(speakable[from])) from++;
@@ -179,6 +208,20 @@ namespace TensorSharp.Models.Sophon
             ids = new List<int>(_tokens);
             if (speakable.Length > spoken) ids.AddRange(_encode(speakable[spoken..]));
             return ids;
+        }
+
+        /// <summary>
+        /// What the talker is given of <paramref name="text"/>: its speakable part with the numbers in words (<see cref="SpokenNumbers"/>). After digits it often
+        /// talks on: "15减7等于8。" got 7 to 10 s of more speech in a quarter of its voices, "12 minus 5 plus 8 is 15." in one of sixteen; none of 560 did with the same numbers
+        /// in words.
+        /// </summary>
+        private string Words(string text, bool final) => BpeTokenizer.NormalizeNfc(_numbers.Read(Speakable(text, final), final));
+
+        /// <summary>The text ends with a number that waits for what follows it.</summary>
+        private bool HoldsNumber(string text)
+        {
+            _numbers.Read(Speakable(text, final: false), final: false, out bool holds);
+            return holds;
         }
 
         private static bool HasSomethingToSay(string text) => text.Any(char.IsLetterOrDigit);
@@ -280,6 +323,18 @@ namespace TensorSharp.Models.Sophon
                     if (at < 0) break;
                     rest = rest[at..];
                 }
+                if (rest[0] == '*')
+                {
+                    int marks = rest.IndexOfAnyExcept('*') is > 0 and var n ? n : rest.Length;
+                    ReadOnlySpan<char> behind = rest[marks..];
+                    if (marks == 1 && behind.Trim(' ').IsEmpty && !final) break;
+                    // 12 * 4 and 12*4 are sums.
+                    bool spaced = said.Length > 1 && said[^1] == ' ';
+                    if (marks == 1 && said.Length > (spaced ? 1 : 0) && char.IsAsciiDigit(said[spaced ? ^2 : ^1]) && (spaced ? behind is [' ', >= '0' and <= '9', ..] : behind is [>= '0' and <= '9', ..]))
+                        Say("×", said, open);
+                    rest = behind;
+                    continue;
+                }
                 char close = rest[0] switch { '[' => ']', '<' => '>', '(' => ')', '（' => '）', '【' => '】', _ => '\0' };
                 int end = close == '\0' ? -1 : rest[..Math.Min(rest.Length, LongestTag + 1)].IndexOf(close);
                 if (end < 0)
@@ -293,11 +348,22 @@ namespace TensorSharp.Models.Sophon
                     rest = rest[1..];
                     continue;
                 }
+                if (IsAreaCode(rest[1..end]))
+                {
+                    // (415) 555-2671 is 415-555-2671.
+                    ReadOnlySpan<char> number = rest[(end + 1)..].TrimStart(' ');
+                    if (number.IsEmpty && !final) break;
+                    if (!number.IsEmpty && char.IsAsciiDigit(number[0])) Say(string.Concat(rest[1..end], "-"), said, open);
+                    rest = number.IsEmpty || !char.IsAsciiDigit(number[0]) ? rest[(end + 1)..] : number;
+                    continue;
+                }
                 if (rest[0] is '[' or '<') Tag(rest[..(end + 1)].ToString(), said, open);
                 rest = rest[(end + 1)..];
             }
             return Closed(said, open, final);
         }
+
+        private static bool IsAreaCode(ReadOnlySpan<char> aside) => !aside.ContainsAnyExceptInRange('0', '9') && (aside.Length == 3 || aside.Length == 4 && aside[0] == '0');
 
         private static readonly System.Buffers.SearchValues<char> s_marks = System.Buffers.SearchValues.Create("[<(（【*#`");
 

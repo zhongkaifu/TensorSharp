@@ -268,6 +268,9 @@ namespace TensorSharp.Runtime.Scheduling
         // admission log line.
         private Func<string?>? _prefixCacheDeclineReason;
 
+        /// <summary>So many tokens computed again although a cached prompt has them are worth a word in the log.</summary>
+        private const int LostPrefixTokens = 32;
+
         /// <summary>Wire the executor's reuse diagnostics so admission can explain a
         /// turn that reused nothing. Optional: without it the admission line still
         /// reports what was reused.</summary>
@@ -401,8 +404,10 @@ namespace TensorSharp.Runtime.Scheduling
                 throw ex;
             }
 
-            var node = _waiting.AddLast(seq);
-            _waitingIndex[seq.RequestId] = node;
+            // Ahead of those it outranks: one of them that there is no room for holds up all behind it.
+            LinkedListNode<SequenceState>? before = _waiting.Last;
+            while (before != null && before.Value.Priority < seq.Priority) before = before.Previous;
+            _waitingIndex[seq.RequestId] = before == null ? _waiting.AddFirst(seq) : _waiting.AddAfter(before, seq);
             seq.Status = SequenceStatus.Waiting;
         }
 
@@ -441,7 +446,7 @@ namespace TensorSharp.Runtime.Scheduling
             // own solo step (SoloPrefillStep) may go past the batched-token budget;
             // a request that arrives meanwhile waits for that one step. A waiter the
             // adapter-epoch gate (TryAdmit) holds back is no contender this step.
-            bool noContention = (_running.Count + CountEpochWaiting(limit: 2)) <= 1;
+            bool noContention = !StepsAreShort && (_running.Count + CountEpochWaiting(limit: 2)) <= 1;
             int soloPrefillCap = Math.Min(
                 _cfg.SoloPrefillChunkSize, _cfg.MaxNumBatchedTokens);
 
@@ -470,6 +475,12 @@ namespace TensorSharp.Runtime.Scheduling
 
             // -------------------------------------------------------------- What the step carries.
             if (decodeSnapshot.Count == 0) _anAnswerLacksRoom = false;
+            // An urgent answer that goes on has the step to itself and its like. (Where one has no room, the others have to end to give it theirs.)
+            _urgent = int.MinValue;
+            bool othersMayWait = _stepsWithoutOthers < MostStepsWithoutOthers;
+            if (!_anAnswerLacksRoom)
+                foreach (var seq in decodeSnapshot)
+                    if (seq.IsUrgent) _urgent = Math.Max(_urgent, seq.Priority);
             List<PromptWork> prompts = OrderPrompts(prefillSnapshot, noContention);
             int[] dealt = DealPromptTokens(prompts, decodeSnapshot, noContention, out bool answersRun);
 
@@ -481,15 +492,26 @@ namespace TensorSharp.Runtime.Scheduling
                 // enough prefills exhaust MaxNumBatchedTokens before a later decoder
                 // is visited. Decode work is tiny and unlocks true token-batched
                 // model paths.
+                int least = int.MinValue;
+                bool othersWait = othersMayWait && prompts.Count > 0 && prompts[0].Priority < _urgent;
                 foreach (var seq in decodeSnapshot)
                 {
                     if (tokenBudget <= 0) break;
                     // A prior allocation attempt may have preempted a later entry
                     // from this snapshot to recover KV blocks.
                     if (!_running.ContainsKey(seq.RequestId)) continue;
+                    // (Rank order: the urgent one was visited before those that wait for it.)
+                    if (seq.Priority < least)
+                    {
+                        othersWait = true;
+                        continue;
+                    }
+                    int carried = output.ScheduledWork.Count;
                     TryScheduleRunningSequence(
                         seq, want: 1, isPrefill: false, output, ref tokenBudget);
+                    if (othersMayWait && output.ScheduledWork.Count > carried && seq.Priority == _urgent) least = _urgent;
                 }
+                _stepsWithoutOthers = othersWait ? _stepsWithoutOthers + 1 : 0;
                 PlanPrompts(prompts, dealt, noContention, soloPrefillCap, output, ref tokenBudget);
             }
             foreach (ScheduledSequenceWork planned in output.ScheduledWork)
@@ -812,6 +834,18 @@ namespace TensorSharp.Runtime.Scheduling
         // step costs what 125 more rows do), short enough that a reader hardly sees an answer stop.
         internal const double PromptStepMilliseconds = 350, AnswersPart = 0.5;
 
+        // While somebody speaks with the model (KeepsStepsShort): what they say waits for the step that runs, and an answer that outranks the
+        // prompts has most of the time. With steps and turns as above, a spoken answer that is thought about while it is given was three times
+        // as slow beside the prompts of others, and paused for words 1.5 s on average (Sophon-Realtime v2 on an A40). Others' prompts go on
+        // at a ninth of their speed meanwhile, for the seconds that it takes to write one.
+        internal const double LivePromptStepMilliseconds = 200, OutrankingAnswersPart = 8;
+
+        // The priority of the answer whose next token somebody waits for (SequenceState.IsUrgent), so that nothing it outranks goes on, or the
+        // least number. After so many steps in a row that others waited for, one carries everybody: where a voice hardly keeps up with its
+        // listener, as on a laptop, they would have stood still for as long as it speaks.
+        private int _urgent = int.MinValue, _stepsWithoutOthers;
+        internal const int MostStepsWithoutOthers = 64;
+
         // The part for answers that began before an even share would have ended their prompts. It is the time of the prompts that
         // wait, so it is small, and yet a short answer ends in it. With a token beside each of their steps instead, the first of four
         // 16K-token prompts on that machine had six tokens to answer at 5.4 s and ended at 10.5.
@@ -910,10 +944,11 @@ namespace TensorSharp.Runtime.Scheduling
         private bool LastStepEndedAPrompt
             => _lastPrompts.Exists(prompt => prompt.Sequence.NumComputedTokens >= prompt.Sequence.PrefillTarget);
 
-        /// <summary>The running answers wait for the step planned last, and nothing it computed was read, for no prompt ended in it: the
-        /// device may still be at work on it when it returns (direct CUDA's and MLX's kernels are queued). The answers' own time
-        /// begins when the device is done.</summary>
-        internal bool AnswersWaitForTheDevice => _answersWaited && !LastStepEndedAPrompt;
+        /// <summary>The step planned last carried prompts, and nothing it computed was read, for none of them ended in it: the device may still be at
+        /// work on it when it returns (kernels are queued). Where running answers waited for it their own time begins when the device is
+        /// done, and somebody who speaks with the model (<see cref="KeepsStepsShort"/>) waits for one step at most, not for all that a long
+        /// prompt has queued: 2.4 s on an A40.</summary>
+        internal bool StepIsWaitedFor => (_answersWaited || KeepsStepsShort && _lastPrompts.Count > 0) && !LastStepEndedAPrompt;
 
         /// <summary>The step <paramref name="output"/> planned last has run, in <paramref name="milliseconds"/>. A step of prompts that
         /// ended none, and that no answer waited for, says little alone: it may have returned with its work queued. Its rows and its
@@ -947,7 +982,7 @@ namespace TensorSharp.Runtime.Scheduling
             _openSteps++;
             _openRows += tokens;
             _openTime += milliseconds;
-            if (!_answersWaited && !LastStepEndedAPrompt)
+            if (!StepIsWaitedFor && !LastStepEndedAPrompt)
             {
                 _openPrompt = _lastPrompts[^1].Sequence;
                 return;
@@ -967,13 +1002,22 @@ namespace TensorSharp.Runtime.Scheduling
         /// <summary>The tokens of a step of prompts that the running answers wait for.</summary>
         private int PromptStepTokens()
         {
-            double rows = _promptStepCost.RowsIn(PromptStepMilliseconds);
+            double rows = _promptStepCost.RowsIn(KeepsStepsShort ? LivePromptStepMilliseconds : PromptStepMilliseconds);
             int most = MostPromptTokens;
+            // (A chunk takes more than half a second on a laptop, longer than a voice is ahead of its listener.)
+            int unit = KeepsStepsShort ? 128 : 256, least = KeepsStepsShort ? Math.Min(_cfg.MaxPrefillChunkSize, unit) : _cfg.MaxPrefillChunkSize;
             // A size keeps its compiled graphs: another one only where it is well off.
-            if (_promptStepTokens == 0 || _promptStepTokens > most || rows < 0.75 * _promptStepTokens || rows > 1.25 * _promptStepTokens)
-                _promptStepTokens = (int)Math.Clamp(Math.Round(Math.Min(rows, most) / 256) * 256, Math.Min(_cfg.MaxPrefillChunkSize, most), most);
+            if (_promptStepTokens < Math.Min(least, most) || _promptStepTokens > most || rows < 0.75 * _promptStepTokens || rows > 1.25 * _promptStepTokens)
+                _promptStepTokens = (int)Math.Clamp(Math.Round(Math.Min(rows, most) / unit) * unit, Math.Min(least, most), most);
             return _promptStepTokens;
         }
+
+        /// <summary>Whether somebody is in a live conversation with the model, and may finish speaking at any time: the reply then waits for the step
+        /// that runs. No step of prompts is longer than one that answers wait for then (<see cref="PromptStepTokens"/>), not even a lone one's: a
+        /// whole one takes seconds.</summary>
+        internal bool KeepsStepsShort { get; set; }
+
+        private bool StepsAreShort => KeepsStepsShort && PromptsTakeTurns;
 
         /// <summary>
         /// The tokens each of <paramref name="prompts"/> (<see cref="OrderPrompts"/>) takes of the next step, and whether the running
@@ -992,6 +1036,8 @@ namespace TensorSharp.Runtime.Scheduling
         /// (<see cref="SchedulerConfig.MaxPrefillChunkSize"/>) goes beside them instead of waiting for its turn. Where the sizes
         /// are chosen, every step carries the answers, and a chunk for each prompt an even share would still be computing.</item>
         /// <item>A step of prompts alone may end before the last of those it could end (<see cref="EndedEarly"/>).</item>
+        /// <item>It carries prompts of one priority. While somebody waits for the next words of an answer that outranks them all
+        /// (<see cref="SequenceState.IsUrgent"/>) none goes on but in one step of many (<see cref="MostStepsWithoutOthers"/>).</item>
         /// </list>
         /// A model that may run one sequence of a step alone gets a part of every prompt in every step (<see cref="InEqualParts"/>).
         /// </summary>
@@ -1010,14 +1056,24 @@ namespace TensorSharp.Runtime.Scheduling
                 _evenStepLeft = 0;
                 return [prompts[0].Tokens];
             }
+            if (_urgent > prompts[0].Priority)
+                return _stepsWithoutOthers < MostStepsWithoutOthers ? new int[prompts.Count] : InOrder(prompts, PromptStepTokens());
             if (_stepsAreShared?.Invoke() == false) return InEqualParts(prompts, answers.Count > 0);
+            // Those that go first do not wait for the rows of others in their step.
+            int others = prompts.FindIndex(prompt => prompt.Priority < prompts[0].Priority);
+            if (others > 0)
+            {
+                int[] first = DealPromptTokens(prompts.GetRange(0, others), answers, alone: false, out answersRun);
+                Array.Resize(ref first, prompts.Count);
+                return first;
+            }
 
             long besideAnswers = 0;
             foreach (EvenShare share in _evenShares) besideAnswers += Math.Min(_cfg.MaxPrefillChunkSize, share.Left);
             besideAnswers = Math.Max(besideAnswers, Math.Min(_cfg.MaxPrefillChunkSize, prompts[0].Tokens));
             // The even share's next step. An answer that began here before its prompt would have ended there holds nothing, unless
             // its request outranks the prompts.
-            if (answers.Exists(answer => answer.Priority > prompts[0].Priority)) _evenStepLeft = 0;
+            if (StepsAreShort || answers.Exists(answer => answer.Priority > prompts[0].Priority)) _evenStepLeft = 0;
             else if (_evenStepLeft <= besideAnswers)
                 _evenStepLeft = answers.TrueForAll(answer => _evenShares.Exists(share => ReferenceEquals(share.Sequence, answer) && share.Left > 0))
                     ? MostPromptTokens : 0;
@@ -1025,7 +1081,8 @@ namespace TensorSharp.Runtime.Scheduling
             if (CanonicalPrefillChunk > 0)
                 return InOrder(prompts, answers.Count > 0 && _cfg.MixedStepPrefillBudget > 0 ? _cfg.MixedStepPrefillBudget : _cfg.MaxNumBatchedTokens);
             if (answers.Count == 0)
-                return EndedEarly(prompts, ToTheirEnds(prompts, SequenceRoundRows) is { } ending && ending[0] > 0 ? ending : InOrder(prompts, MostPromptTokens));
+                return EndedEarly(prompts, ToTheirEnds(prompts, SequenceRoundRows) is { } ending && ending[0] > 0 ? ending
+                    : InOrder(prompts, StepsAreShort ? PromptStepTokens() : MostPromptTokens));
             long evenStep = Math.Min(Math.Max(_evenStepLeft, besideAnswers), MostPromptTokens);
             if (!PromptsTakeTurns)
                 return InOrder(prompts, _cfg.MixedStepPrefillBudget > 0 ? Math.Min(evenStep, _cfg.MixedStepPrefillBudget) : evenStep);
@@ -1033,7 +1090,7 @@ namespace TensorSharp.Runtime.Scheduling
             answersRun = false;
             _answersWaited = true;
             if (_evenStepLeft > 0) return EndedEarly(prompts, InOrder(prompts, evenStep));
-            _answersPart = AnswersPart;
+            _answersPart = answers.Exists(answer => answer.Priority > prompts[0].Priority) ? OutrankingAnswersPart : AnswersPart;
             return EndedEarly(prompts, InOrder(prompts, PromptStepTokens()));
         }
 
@@ -1120,7 +1177,7 @@ namespace TensorSharp.Runtime.Scheduling
         {
             var dealt = new int[prompts.Count];
             if (!prompts.Exists(prompt => prompt.Tokens <= most)) return dealt;
-            for (int i = 0, left = MostPromptTokens; i < dealt.Length; i++)
+            for (int i = 0, left = StepsAreShort ? PromptStepTokens() : MostPromptTokens; i < dealt.Length; i++)
                 if (prompts[i].Tokens <= Math.Min(most, left)) left -= dealt[i] = prompts[i].Tokens;
             return dealt;
         }
@@ -1300,6 +1357,8 @@ namespace TensorSharp.Runtime.Scheduling
                 string? why = seq.PrefixCacheReusedTokens == 0 ? _prefixCacheDeclineReason?.Invoke() : null;
                 string? source = seq.PrefixCacheReusedTokens > 0 ? _radixCache.LastSource : null;
                 RecordPrefixLookup(seq.PrefixCacheReusedTokens, seq.PromptTokens.Count, source, why);
+                if (source != null && _radixCache.LastCommonTokens >= seq.PrefixCacheReusedTokens + LostPrefixTokens)
+                    why = $"it agrees with a cached prompt for {_radixCache.LastCommonTokens} tokens, but no state was kept there";
                 _logger.LogInformation(
                     "Radix prompt reuse for {EngineRequestId}: {Reused}/{PromptTokens} tokens{Source}; {Prefill} token(s) to prefill{Why}.",
                     seq.RequestId, seq.PrefixCacheReusedTokens, seq.PromptTokens.Count,
@@ -1869,12 +1928,13 @@ namespace TensorSharp.Runtime.Scheduling
             // includes the wait to be re-admitted and the re-prefill.
             victim.PreemptionCount++;
 
-            // Re-park before the requests that have not run, so the victim resumes
-            // soon - we don't want preemption to permanently demote a request - and
+            // Re-park before the requests of its priority that have not run, so the victim
+            // resumes soon - we don't want preemption to permanently demote a request - and
             // in order of arrival among those sent back like it: several the device had
             // no slot for in one step had come back last to first.
             LinkedListNode<SequenceState>? next = _waiting.First;
-            while (next != null && next.Value.PreemptionCount > 0 && next.Value.Sn < victim.Sn) next = next.Next;
+            while (next != null && (next.Value.Priority > victim.Priority
+                || next.Value.Priority == victim.Priority && next.Value.PreemptionCount > 0 && next.Value.Sn < victim.Sn)) next = next.Next;
             _waitingIndex[victim.RequestId] = next == null ? _waiting.AddLast(victim) : _waiting.AddBefore(next, victim);
         }
 

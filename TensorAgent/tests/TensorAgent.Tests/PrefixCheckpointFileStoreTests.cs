@@ -49,6 +49,29 @@ public sealed class PrefixCheckpointFileStoreTests : IDisposable
     }
 
     [Fact]
+    public void TheLongestSavedPrefixOfAPromptIsFound()
+    {
+        var store = new PrefixCheckpointFileStore(_dir, weightsIdentity: "weights");
+        Assert.Equal(0, store.LongestPrefix(Model, Prefix));   // no folder yet
+        foreach (int length in new[] { 100, 300, 400 })
+            Assert.True(store.Save(Model, Prefix.AsSpan(0, length), s => s.Write(new byte[64])));
+        int[] other = Prefix[..450];
+        other[200]++;
+        Assert.True(store.Save(Model, other, s => s.Write(new byte[64])));
+
+        Assert.Equal(400, store.LongestPrefix(Model, Prefix));
+        Assert.Equal(400, store.LongestPrefix(Model, Prefix.AsSpan(0, 400)));
+        Assert.Equal(300, store.LongestPrefix(Model, Prefix.AsSpan(0, 399)));
+        Assert.Equal(0, store.LongestPrefix(Model, Prefix.AsSpan(0, 99)));
+        Assert.Equal(0, store.LongestPrefix(Model + "|different", Prefix));
+        Assert.Equal(0, new PrefixCheckpointFileStore(_dir, weightsIdentity: "others").LongestPrefix(Model, Prefix));
+
+        // One that cannot be read is none.
+        File.WriteAllBytes(store.PathFor(Model, Prefix.AsSpan(0, 400)), [1, 2, 3]);
+        Assert.Equal(300, store.LongestPrefix(Model, Prefix));
+    }
+
+    [Fact]
     public void TheWeightsIdentityNamesEveryFileTheModelWasLoadedFrom()
     {
         Directory.CreateDirectory(_dir);

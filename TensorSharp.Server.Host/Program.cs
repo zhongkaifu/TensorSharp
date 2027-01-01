@@ -1002,6 +1002,19 @@ if (hostingOptions.WebUiEnabled && !hostingOptions.EmbeddingsEnabled && hostingO
             warmupSessions.TryRemove(session.Id);
             workspaceManager?.Release(session.Id);
         }
+
+        // And what voice calls begin with, on a model that holds them.
+        long callsBegan = System.Diagnostics.Stopwatch.GetTimestamp();
+        try
+        {
+            if (warmupAdapter.Chat.PrepareCallsAsync(CancellationToken.None).GetAwaiter().GetResult())
+                startupLogger.LogInformation(LogEventIds.HostConfiguration, "Voice calls: what they begin with was read in {Seconds:F1} s",
+                    System.Diagnostics.Stopwatch.GetElapsedTime(callsBegan).TotalSeconds);
+        }
+        catch (Exception ex)
+        {
+            startupLogger.LogWarning(ex, "Voice calls: what they begin with could not be read; the first call reads it");
+        }
     }
 }
 

@@ -38,7 +38,7 @@ namespace TensorSharp.Models
                 ? PageFamilyCapabilities(FamilyClass.R, TruncationKind.None, pagesNeedStateAtEnd: true, reuseAcrossMediaSpan: true)
                 : PageFamilyCapabilities(FamilyClass.P, _anyRecurrent ? TruncationKind.ModelDecides : TruncationKind.Any, reuseAcrossMediaSpan: true);
             if (!SupportsRetainedFusedCache) return pages;
-            bool copies = SupportsPrefixCheckpoints;
+            bool copies = SupportsPrefixCheckpoints, thinksAloud = this is TensorSharp.Models.Audio.ISpokenThoughtModel { SpokenThought: not null };
             return pages with
             {
                 NamespaceFingerprint = CheckpointNamespace,
@@ -48,6 +48,9 @@ namespace TensorSharp.Models
                 MinRetainTokens = 32,
                 RewindCapTokens = rewinds ? int.MaxValue : pages.RewindCapTokens,
                 Persistable = copies && SupportsRetainedCacheSerialization,
+                // The requests that speak, that think and that call functions, and one of a conversation nothing is known of yet.
+                LivePublicStates = thinksAloud ? 4 : 0,
+                LiveStates = thinksAloud ? 3 : 0,
             };
         }
 

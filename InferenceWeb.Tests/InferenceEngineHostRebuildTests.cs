@@ -74,6 +74,25 @@ public sealed class InferenceEngineHostRebuildTests : IDisposable
         Assert.Equal(1, created[1].PrefixCacheAttachments);
     }
 
+    /// <summary>A live conversation goes on over a change of the model: the next engine is to keep its steps short too, until the last one has ended.</summary>
+    [Fact]
+    public void EveryEngineKnowsThatSomebodyIsInConversation()
+    {
+        using var lifecycle = new ModelLifecycleService(NullLogger.Instance, (path, backend, tp, draft) => new SnapshotFakeModel(path, "shape"));
+        using var host = new InferenceEngineHost(lifecycle, NullLogger.Instance) { SchedulerConfigOverride = SmallConfig() };
+        IDisposable first = host.BeginConversation(), second = host.BeginConversation();
+        lifecycle.LoadModel(WriteMinimalGguf("a.gguf"), null, "cpu");
+        Assert.True(host.TryGetEngine().IsInConversation);
+        first.Dispose();
+        first.Dispose();
+        lifecycle.LoadModel(WriteMinimalGguf("b.gguf"), null, "cpu");
+        Assert.True(host.TryGetEngine().IsInConversation);
+        second.Dispose();
+        Assert.False(host.TryGetEngine().IsInConversation);
+        using (host.BeginConversation()) Assert.True(host.TryGetEngine().IsInConversation);
+        Assert.False(host.TryGetEngine().IsInConversation);
+    }
+
     [Fact]
     public void DifferentFingerprint_SameModelObject_StillRebuilds()
     {

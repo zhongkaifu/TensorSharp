@@ -102,6 +102,13 @@ body { display: flex; flex-direction: column; }
   border: 1px solid var(--border);
 }
 #new:active { background: var(--accent-soft); }
+#call {
+  flex: 0 0 auto; display: grid; place-items: center;
+  width: 34px; height: 34px; padding: 0; border-radius: 50%;
+  background: #22a06b; color: #fff; border: 0;
+}
+#call:active { opacity: .7; }
+#call svg { width: 18px; height: 18px; }
 
 /* ---- the conversation ---------------------------------------------------- */
 #chat {
@@ -168,6 +175,12 @@ body { display: flex; flex-direction: column; }
 .bubble .spoken-reply { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }
 .bubble .spoken-reply audio { flex: 1 1 100%; margin: 0; }
 .bubble .speech-download { display: inline-flex; align-items: center; min-height: 42px; }
+/* What was said on a call, and what its voice asked the agent for. */
+.turn.call-said .bubble > div, .turn.call-task .bubble > div { display: inline; }
+.turn.call-said .bubble::before { content: '\1F4DE'; margin-right: 6px; font-size: 11px; opacity: .7; }
+.turn.call-task .bubble { padding: 6px 12px; border: 1px dashed var(--border); background: none; color: var(--muted); font-size: 13px; }
+#callbar:not(:empty) { margin-bottom: 8px; }
+.on-call #abc, .on-call #hold { display: none; }
 .turn-note { max-width: 100%; margin-top: 4px; padding: 0 2px; font-size: 12px; line-height: 1.5; color: var(--muted); font-style: italic; }
 #speechbar { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
 #speechbar .switch { min-height: 44px; font-size: 13px; }
@@ -807,6 +820,8 @@ button.mini.quiet { background: transparent; color: var(--muted); }
   <button id="menu" type="button" data-i18n-title="markup.bar.menu" title="Menu">☰</button>
   <span id="busy" data-i18n-title="markup.bar.activity" title="Generation activity"></span>
   <button id="model" class="empty" type="button"><span data-i18n="markup.bar.noModel">No model yet</span><span class="sub"></span></button>
+  <!-- Shown only while the loaded model can be called (it hears and speaks). -->
+  <button id="call" type="button" style="display:none"></button>
   <button id="new" type="button" data-i18n="markup.bar.new">New</button>
 </div>
 
@@ -823,6 +838,7 @@ button.mini.quiet { background: transparent; color: var(--muted); }
 </div>
 
 <div id="composer">
+  <div id="callbar"></div>
   <button id="composer-loras" type="button" style="display:none" aria-controls="lora-sheet" aria-haspopup="dialog"><span data-i18n="markup.model.loras">LoRA plug-ins</span><span id="composer-loras-hint"></span><span aria-hidden="true">›</span></button>
   <!-- Shown only while the loaded model can speak its replies (LFM3-Omni with its projector). -->
   <div id="speechbar" style="display:none">

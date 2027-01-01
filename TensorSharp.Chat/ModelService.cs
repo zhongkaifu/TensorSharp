@@ -661,7 +661,8 @@ namespace TensorSharp.Server
         /// <summary>Dispose a session whose conversation nobody can take up again (a live one), with what the engine keeps for its next turn.</summary>
         internal void EndConversation(ChatSession session)
         {
-            _engineHost.EndConversation(session.ResolveCacheScope(null));
+            foreach (string scope in new[] { session.ResolveCacheScope(null), session.ResolveCacheScopeOf(ChatSession.SpeakingLine),
+                session.ResolveCacheScopeOf(ChatSession.ThinkingLine) }) _engineHost.EndConversation(scope);
             session.Dispose();
         }
 
@@ -1016,11 +1017,15 @@ namespace TensorSharp.Server
             JudgeSpokenTurnAsync(ChatSession session, List<ChatMessage> conversation, string clipPath, CancellationToken cancellationToken)
             => _generation.JudgeSpokenTurnAsync(session, conversation, clipPath, cancellationToken);
 
+        /// <summary>Somebody begins a live conversation with the model, which others' work then never holds up for long
+        /// (<see cref="InferenceEngineHost.BeginConversation"/>). Disposed at its end.</summary>
+        internal IDisposable BeginConversation() => _engineHost.BeginConversation();
+
         /// <summary>Have the loaded model read what <paramref name="session"/>'s next live reply will begin with
         /// (<see cref="ChatGenerationPipeline.ReadAheadAsync"/>).</summary>
         internal virtual System.Threading.Tasks.Task ReadAheadAsync(ChatSession session, TensorSharp.Server.Realtime.RealtimeReplyRequest conversation,
-                CancellationToken cancellationToken)
-            => _generation.ReadAheadAsync(session, conversation, cancellationToken);
+                CancellationToken cancellationToken, TensorSharp.Server.Realtime.RealtimeReplyRequest another = null)
+            => _generation.ReadAheadAsync(session, conversation, cancellationToken, another);
 
         /// <summary>The language (a code) that is spoken in <paramref name="clipPath"/>, or null: nothing tells it for certain
         /// (<see cref="ChatGenerationPipeline.LanguageOfSpeechAsync"/>).</summary>

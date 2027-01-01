@@ -37,6 +37,10 @@ public static class WebUiEndpoints
             (HttpRequest req, WebUiAdapter adapter) => adapter.AddVoiceAsync(req));
         endpoints.MapDelete("/api/voices/{name}",
             (HttpRequest req, string name, WebUiAdapter adapter) => adapter.RemoveVoice(req, name));
+        endpoints.MapPost("/api/chat/add",
+            (HttpRequest req, WebUiAdapter adapter) => adapter.AddToTurnAsync(req));
+        endpoints.MapPost("/api/voice/call",
+            (HttpRequest req, WebUiAdapter adapter) => adapter.DescribeCallAsync(req));
         endpoints.MapPost("/api/chat",
             (HttpContext ctx, WebUiAdapter adapter) => adapter.ChatStreamAsync(ctx));
         return endpoints;

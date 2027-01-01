@@ -1,0 +1,22 @@
+{
+  "call.start": "Mit dem Agenten sprechen wie am Telefon",
+  "call.title": "Sprachanruf",
+  "call.leave": "Auflegen",
+  "call.connecting": "Verbindung wird hergestellt…",
+  "call.reconnecting": "Die Verbindung ist abgebrochen. Neuer Versuch…",
+  "call.listening": "Sprich, wann du möchtest",
+  "call.hearing": "Hört zu…",
+  "call.muted": "Dein Mikrofon ist aus",
+  "call.thinking": "Denkt nach…",
+  "call.speaking": "Spricht. Du kannst unterbrechen",
+  "call.failed": "Die Stimme konnte nicht antworten. Bitte sag es noch einmal.",
+  "call.working": "Agent: {doing}",
+  "call.mute": "Mikrofon ausschalten",
+  "call.unmute": "Mikrofon einschalten",
+  "call.spoken": "(gesprochen)",
+  "call.lost": "Die Verbindung ist abgebrochen.",
+  "call.ended": "Der Anruf ist beendet: {error}",
+  "call.noMicrophone": "Diese App gibt ihren Seiten kein Mikrofon. Öffne diese Seite zum Anrufen in einem Browser.",
+  "call.task": "Agent:",
+  "call.pictureFailed": "Das Bild konnte im Anruf nicht gezeigt werden: {error}"
+}

@@ -10,6 +10,7 @@
 
 using System.Diagnostics;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using TensorAgent.Core.Catalog;
@@ -35,6 +36,7 @@ using TensorSharp.Runtime;
 using TensorSharp.Runtime.Scheduling;
 using TensorSharp.Server;
 using TensorSharp.Server.Hosting;
+using TensorSharp.Server.Realtime;
 using TensorSharp.Runtime.Speculative;
 using TensorAgent.Sharing;
 
@@ -147,6 +149,8 @@ public sealed class AgentAppHost : IDisposable
             Path.Combine(Paths.CacheRoot, "prefix-cache"),
             id => !ModelCatalog.IsRetired(id),
             HostLog);
+        // And what was said in a call during which the app was quit.
+        RealtimeSession.SweepOrphans(HostLog);
         // The downloads belong to the APP, not to the model list: a five-gigabyte
         // transfer must not end because the user went back to the chat. See
         // ModelDownloadManager.
@@ -335,6 +339,7 @@ public sealed class AgentAppHost : IDisposable
             WebUiChatService.DefaultArtifactUriPrefix,
             skillRouter: TensorAgentSkillRouter.Route);
         Chat.Knowledge = Knowledge;
+        PrepareCalls = Chat.PrepareCallsAsync;
         Studio = new TensorSharp.Studio.StudioService(Path.Combine(Paths.DataRoot, "studio-projects"),
             new TensorSharp.Chat.Studio.NativeStudioGenerationAdapter(ModelService, Chat, async ct =>
             {
@@ -435,6 +440,7 @@ public sealed class AgentAppHost : IDisposable
             {
                 StopMemoryTrace();
                 LogMemory("after the turn");
+                FinishReadingForCalls();
             }
         };
 
@@ -454,6 +460,9 @@ public sealed class AgentAppHost : IDisposable
         // GatedChatFrames.
         Server.MapWebUi(Chat, Options.UploadDirectory, SkillsService, Recorder, chatFrames: GatedChatFrames, turns: Turns,
             prepareImage: PrepareImageTurn, prepareVideo: PrepareVideoTurn);
+        LiveConversations = new RealtimeWebSocket(ModelService, Options, _loggerFactory.CreateLogger("TensorAgent.Calls"),
+            _ => ModelService.IsLoaded ? null : Loc.T("host.call.noModel"));
+        Server.MapCalls(this);
         // Without this the model's "here is your PDF" link 404s: the runner emits
         // /api/code/artifacts/... and nothing served it. See MapCodeArtifacts.
         Server.MapCodeArtifacts(Artifacts);
@@ -1102,6 +1111,20 @@ public sealed class AgentAppHost : IDisposable
     /// </summary>
     internal Func<JsonElement, CancellationToken, IAsyncEnumerable<object>>? WarmUpFrames { get; set; }
 
+    /// <summary>Has the model read what voice calls begin with. A test stands in for a model.</summary>
+    internal Func<CancellationToken, Task<bool>> PrepareCalls { get; set; }
+
+    /// <summary>That is still to do since the last warm-up: a message or a call came first, and stopped it. The next call, and with what is kept on disk
+    /// the first one after the next start, would do without.</summary>
+    private volatile bool _callsUnread;
+
+    /// <summary>Nothing uses the engine any more: what was stopped for its sake goes on.</summary>
+    private void FinishReadingForCalls()
+    {
+        if (_callsUnread && !Turns.IsBusy && !IsOnACall && ModelService.IsLoaded && ModelLoad != ModelLoadState.Loading)
+            StartWarmingThePrefixCache(ModelLoad == ModelLoadState.Loaded ? Volatile.Read(ref _loadGeneration) : null, finishesLoadOf: null, callsOnly: true);
+    }
+
     /// <summary>
     /// Whether the shared-prompt warm-up request completed successfully. This does not
     /// guarantee a retained payload: model capability and cache budgets still apply.
@@ -1150,8 +1173,9 @@ public sealed class AgentAppHost : IDisposable
     /// load has begun by the time it would generate. Null: no such check.</param>
     /// <param name="finishesLoadOf">The model whose in-progress load record this warm-up
     /// clears when it is over, however it ends.</param>
+    /// <param name="callsOnly">The chat's prompt has been read: only what calls begin with is still to do.</param>
     /// <returns>Whether a warm-up was started (and will clear that record itself).</returns>
-    private bool StartWarmingThePrefixCache(int? loadGeneration, string? finishesLoadOf)
+    private bool StartWarmingThePrefixCache(int? loadGeneration, string? finishesLoadOf, bool callsOnly = false)
     {
         if (!(ModelService.EngineHost.SchedulerConfigOverride ?? SchedulerConfig.FromEnvironment()).EnablePrefixCaching)
         {
@@ -1170,9 +1194,10 @@ public sealed class AgentAppHost : IDisposable
         // answered is all cost and no benefit, and on a model that cannot take two
         // requests at once it is a corrupted answer. The turn repopulates the cache
         // itself on its way through.
-        if (Turns.IsBusy)
+        if (Turns.IsBusy || IsOnACall)
         {
-            HostLog.LogInformation("not warming the prefix cache: a turn is already using the engine");
+            HostLog.LogInformation("not warming the prefix cache: a {User} is already using the engine", IsOnACall ? "call" : "turn");
+            _callsUnread = true;
             return false;
         }
 
@@ -1183,8 +1208,12 @@ public sealed class AgentAppHost : IDisposable
             _warmup = source = new CancellationTokenSource();
             // A fresh model means a cache with nothing in it -- whatever was true a
             // moment ago is not true now.
-            PrefixCacheIsWarm = false;
-            PrefixCacheWarmupsStarted++;
+            if (!callsOnly)
+            {
+                PrefixCacheIsWarm = false;
+                PrefixCacheWarmupsStarted++;
+            }
+            _callsUnread = true;
         }
 
         // The TOKEN, captured now: the source is disposed the moment a turn stops
@@ -1208,9 +1237,9 @@ public sealed class AgentAppHost : IDisposable
 
                 // Checked again on the other side of the waits, because a turn can start
                 // during them.
-                if (Turns.IsBusy)
+                if (Turns.IsBusy || IsOnACall)
                 {
-                    HostLog.LogInformation("dropping the prefix-cache warm-up: a turn started while it was waiting");
+                    HostLog.LogInformation("dropping the prefix-cache warm-up: a {User} started while it was waiting", IsOnACall ? "call" : "turn");
                     return;
                 }
                 // And a load: the user can pick another model during the settling delay.
@@ -1228,6 +1257,11 @@ public sealed class AgentAppHost : IDisposable
                 // here, in case the app left (and the record was cleared) while it waited.
                 if (finishesLoadOf is not null)
                     MarkModelLoadStarted(finishesLoadOf);
+                if (callsOnly)
+                {
+                    await PrepareForCallsAsync(token).ConfigureAwait(false);
+                    return;
+                }
 
                 // WITH A SESSION, and that is the difference between warming the right
                 // prompt and warming a different one. A request that carries no session
@@ -1279,6 +1313,8 @@ public sealed class AgentAppHost : IDisposable
                 HostLog.LogInformation("{Line}", line);
                 Console.WriteLine("TensorAgent: warm-up: " + line);
                 LogMemory("after the warm-up");
+                // A voice call begins with other words than a chat does.
+                await PrepareForCallsAsync(token).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -1311,6 +1347,19 @@ public sealed class AgentAppHost : IDisposable
                 _warmupTask = running;
         }
         return true;
+    }
+
+    private async Task PrepareForCallsAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (await PrepareCalls(cancellationToken).ConfigureAwait(false))
+                HostLog.LogInformation("what voice calls begin with was read");
+        }
+        finally
+        {
+            _callsUnread = cancellationToken.IsCancellationRequested;
+        }
     }
 
     /// <summary>
@@ -1394,6 +1443,71 @@ public sealed class AgentAppHost : IDisposable
     }
 
     private ILogger HostLog => _loggerFactory.CreateLogger("TensorAgent.Host");
+
+    // ---- calls ---------------------------------------------------------------------
+
+    /// <summary>The device's microphone and loudspeaker, where the app's web view gives its page none, or null.</summary>
+    public ICallDevice? CallDevice { get; set; }
+
+    /// <summary>Where the page reaches <see cref="CallDevice"/>, or null.</summary>
+    public string? SoundAddress => CallDevice == null ? null : "/api/agent/sound?token=" + Server.Token;
+
+    /// <summary>The page's calls: live spoken conversations with the loaded model.</summary>
+    internal RealtimeWebSocket LiveConversations { get; }
+
+    private int _calls;
+
+    /// <summary>A call is open. Nothing opportunistic uses the engine beside one, as beside a turn.</summary>
+    public bool IsOnACall => Volatile.Read(ref _calls) > 0;
+
+    /// <summary>Raised when a call has begun (true), and when none is open any more. The platform keeps the display on for as long: nobody touches a
+    /// device that they talk to, and a phone that locks takes the GPU away.</summary>
+    public event Action<bool>? CallsChanged;
+
+    /// <summary>A call has begun; it ends when what this returns is disposed.</summary>
+    internal IDisposable BeginCall()
+    {
+        if (Interlocked.Increment(ref _calls) == 1)
+            TellCalls(true);
+        return new EndOfCall(this);
+    }
+
+    private void TellCalls(bool any)
+    {
+        try { CallsChanged?.Invoke(any); }
+        catch (Exception ex) { HostLog.LogWarning(ex, "a listener to the calls failed"); }
+        if (!any)
+            FinishReadingForCalls();
+    }
+
+    private sealed class EndOfCall(AgentAppHost host) : IDisposable
+    {
+        private AgentAppHost? _host = host;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _host, null) is { } host && Interlocked.Decrement(ref host._calls) == 0)
+                host.TellCalls(false);
+        }
+    }
+
+    /// <summary>
+    /// What a call waits for before it begins, which is what a turn waits for (see <see cref="GatedChatFrames"/>): a model that is
+    /// still loading, an engine that has to be rebuilt, and a warm-up of the prefix cache.
+    /// </summary>
+    internal async Task PrepareForACallAsync(CancellationToken cancellationToken)
+    {
+        await WaitWhileAModelLoadsAsync(cancellationToken).ConfigureAwait(false);
+        await StopWarmingThePrefixCacheAndWaitAsync().ConfigureAwait(false);
+        // (A reply that fails in a call is told to its page and nobody else: whoever calls again finds out why.)
+        if (HasDeadBackend())
+            NoteEngineMayBePoisoned("the GPU backend failed during an earlier call");
+        if (!EngineNeedsReload)
+            return;
+        await WaitForTheAppToBeInFrontAsync(cancellationToken).ConfigureAwait(false);
+        await Task.Run(() => RecoverEngineIfNeeded(warmAfterwards: false), cancellationToken).ConfigureAwait(false);
+        await StopWarmingThePrefixCacheAndWaitAsync().ConfigureAwait(false);
+    }
 
     // ---- running the model only when the app is allowed to -------------------------
 
@@ -1620,7 +1734,7 @@ public sealed class AgentAppHost : IDisposable
             }
             else
             {
-                attemptBody = body;
+                attemptBody = AsTheSameTurn(body);
                 written.Clear();
                 carriedOn = string.Empty;
                 yield return new
@@ -1731,12 +1845,14 @@ public sealed class AgentAppHost : IDisposable
             foreach (JsonProperty property in body.EnumerateObject())
             {
                 if (string.Equals(property.Name, "messages", StringComparison.Ordinal)
-                    || string.Equals(property.Name, ResumedTurnMarker, StringComparison.Ordinal))
+                    || string.Equals(property.Name, ResumedTurnMarker, StringComparison.Ordinal)
+                    || string.Equals(property.Name, WebUiChatService.SameTurn, StringComparison.Ordinal))
                     continue;
                 property.WriteTo(writer);
             }
 
             writer.WriteBoolean(ResumedTurnMarker, true);
+            writer.WriteBoolean(WebUiChatService.SameTurn, true);
             writer.WritePropertyName("messages");
             writer.WriteStartArray();
             if (body.TryGetProperty("messages", out JsonElement messages)
@@ -1763,6 +1879,14 @@ public sealed class AgentAppHost : IDisposable
         }
 
         return JsonDocument.Parse(buffer.ToArray()).RootElement.Clone();
+    }
+
+    /// <summary>The request of a turn that begins again from the top: its agent has read what the user added to it.</summary>
+    private static JsonElement AsTheSameTurn(JsonElement body)
+    {
+        JsonObject request = JsonObject.Create(body)!;
+        request[WebUiChatService.SameTurn] = true;
+        return JsonSerializer.SerializeToElement(request);
     }
 
     /// <summary>
@@ -2014,6 +2138,9 @@ public sealed class AgentAppHost : IDisposable
         TimeSpan.FromSeconds(15),
         TimeSpan.FromSeconds(60),
     ];
+
+    /// <summary>Whether the GPU backend takes no more work until it is made again. A test stands in for a device that died.</summary>
+    internal Func<bool> HasDeadBackend { get; set; } = GgmlBasicOps.HasBackendFailure;
 
     private void NoteEngineMayBePoisoned(string cause)
     {

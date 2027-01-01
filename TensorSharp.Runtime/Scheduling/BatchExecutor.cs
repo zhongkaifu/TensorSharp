@@ -2416,13 +2416,14 @@ namespace TensorSharp.Runtime.Scheduling
         internal Action<SequenceState>? PromptFinished { get; set; }
 
         /// <summary>
-        /// Invoked on the engine's thread, inside a unified step, for each plain decode token the step has drawn and
-        /// committed, before it forwards the token, so that it is streamed then, and one that ends its request ends the
-        /// request's stream (InferenceEngine sets it: <see cref="SequenceState.TokensStreamedAhead"/>,
-        /// <see cref="SequenceState.StreamEndedAhead"/>). Null: tokens are streamed with the results of the step that
-        /// forwards them.
+        /// Invoked on the engine's thread, inside a step, for each decode token the step has drawn, before it forwards the token,
+        /// so that it is streamed then, and one that ends its request ends the request's stream (InferenceEngine sets it:
+        /// <see cref="SequenceState.TokensStreamedAhead"/>, <see cref="SequenceState.StreamEndedAhead"/>): the sequence, the
+        /// token, and how many tokens its reply has with it. A plain step has committed the token by then; a step that verifies
+        /// drafts commits the one before them when the verify has succeeded, and the plain step after one that declined takes
+        /// the same draw. Null: tokens are streamed with the results of the step that forwards them.
         /// </summary>
-        internal Action<SequenceState, int>? PlainDecodeTokenDrawn { get; set; }
+        internal Action<SequenceState, int, int>? DecodeTokenDrawn { get; set; }
 
         /// <summary>One forward of the prepared requests not in <paramref name="skip"/>: their prompt chunks and decode tokens
         /// (a request with pending media embeddings through the model's media path), each request's result into
@@ -2564,7 +2565,7 @@ namespace TensorSharp.Runtime.Scheduling
                         seq.AppendOutputToken(token);
                         // A token that ends its request still runs its forward below (a later turn adopts the state it
                         // leaves), but nothing reads its logits: the request's stream ends now, not after that forward.
-                        PlainDecodeTokenDrawn?.Invoke(seq, token);
+                        DecodeTokenDrawn?.Invoke(seq, token, seq.OutputTokens.Count);
                         batch.Add((work, new[] { token }, start, token, null, null));
                     }
                 }
@@ -2611,7 +2612,7 @@ namespace TensorSharp.Runtime.Scheduling
             }
             // A request whose rows did not all run: what ran completes (a prompt chunk's leading rows), the rest is taken
             // again at a later step - a decode row keeps the token it drew, which its client may have by now
-            // (PlainDecodeTokenDrawn): it is not drawn again.
+            // (DecodeTokenDrawn): it is not drawn again.
             bool Deferred(int i)
             {
                 if (ran == null || ran[i] >= tokens[i].Length) return false;
@@ -3645,6 +3646,9 @@ namespace TensorSharp.Runtime.Scheduling
             bool IsStop(int token) => EndsSequence(_model.Tokenizer, seq, token);
             if (IsStop(sampledToken))
                 kMax = 0;
+            // Words that somebody hears as they come: a draft that fails keeps the next one from them.
+            if (seq.IsUrgent)
+                kMax = 0;
             // The sampled token can itself complete a repetition loop. The engine then
             // stops at it and truncates every accepted draft from the sequence - but a
             // bound holder that cannot be truncated (Qwen 3.5) would keep those rows,
@@ -4211,12 +4215,13 @@ namespace TensorSharp.Runtime.Scheduling
                 ctx.Exec.ResetStepDraftTokens();
                 bool governorAllows = solo ? ctx.Exec.BeginSoloBatchStep() : batchAllows;
                 // Same window caps as the solo step: the token budget after the anchor,
-                // the blocks the scheduler reserved, no window from a stop token, and
-                // none from a token the repetition guard is about to stop at.
+                // the blocks the scheduler reserved, no window from a stop token, none
+                // for words that somebody waits for, and none from a token the repetition
+                // guard is about to stop at.
                 int kMax = Math.Min(window - 1, Math.Min(
                     seq.MaxNewTokens - seq.OutputTokens.Count - 1,
                     seq.BlockTable.FreeSlotsInCurrentBlocks - 1));
-                blocked[i] = IsStop(seq, anchors[i]);
+                blocked[i] = IsStop(seq, anchors[i]) || seq.IsUrgent;
                 if (!blocked[i] && kMax > 0 && stopRepetition && (seq.SamplingConfig?.StopRepetition ?? true))
                 {
                     seq.OutputTokens.Add(anchors[i]);
@@ -4229,6 +4234,9 @@ namespace TensorSharp.Runtime.Scheduling
                 drafts[i] = new List<int>(window);
                 kMaxes[i] = governorAllows ? kMax : 0;
                 blocked[i] |= kMax <= 0;
+                // Whatever becomes of its drafts, this is the reply's next token. Streamed with the step's results it came a step
+                // late: 62 ms of a 27B model on a Mac, whose voice then stood still between the first words of its reply.
+                DecodeTokenDrawn?.Invoke(seq, anchors[i], seq.OutputTokens.Count + 1);
             }
 
             // The window the trunk runs for a sequence's rows (anchor and drafts): exactly them, or its row class; past the
@@ -5197,9 +5205,12 @@ namespace TensorSharp.Runtime.Scheduling
             {
                 try
                 {
+                    // (A live conversation goes on from what its user has heard of a reply that was cut short, or from a longer turn of theirs. A state
+                    // that cannot be cut to that serves nobody, and it would take the place of one that does.)
                     bool cleanFinish = seq.Status is SequenceStatus.FinishedStopped or SequenceStatus.FinishedLengthCapped
                         || (seq.Status == SequenceStatus.FinishedAborted && seq.Error == null
-                            && seq.NumComputedTokens >= seq.NumTotalTokens);
+                            && seq.NumComputedTokens >= seq.NumTotalTokens
+                            && !(seq.IsLive && RadixCache.Tree.Caps.Truncation == TruncationKind.None));
                     bool primary = _liveCacheValid && ReferenceEquals(_liveCacheSeq, seq)
                         && !(_model is IBatchedPagedModel holder && holder.HasFusedSequenceCache(requestId));
                     bool retained = cleanFinish && RadixCache.RetainFinished(seq, primary);

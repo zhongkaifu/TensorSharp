@@ -61,7 +61,7 @@
 	<key>NSCameraUsageDescription</key>
 	<string>TensorAgent uses the camera to take pictures you want the on-device model to look at.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>TensorAgent uses the microphone to dictate messages and to attach audio for the on-device model.</string>
+	<string>TensorAgent uses the microphone for calls with the on-device model, to dictate messages and to attach audio.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>TensorAgent reads photos and videos you choose to attach to a conversation.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>

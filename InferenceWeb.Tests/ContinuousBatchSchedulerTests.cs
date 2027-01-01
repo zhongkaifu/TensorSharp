@@ -421,6 +421,175 @@ public class ContinuousBatchSchedulerTests
         Assert.InRange(answers / (answers + prompts), 0.28, 0.36);
     }
 
+    /// <summary>Somebody in a live conversation may finish speaking at any time, and the reply waits for the step that runs then. A lone prompt's
+    /// steps are as short as beside an answer; once the conversation is over they are whole again.</summary>
+    [Fact]
+    public void Scheduler_NoStepIsLongWhileSomebodyIsInConversation()
+    {
+        var sched = new ContinuousBatchScheduler(TurnsConfig(), NewPool(8192), NullLogger.Instance) { KeepsStepsShort = true };
+        // Nothing has told what a step costs yet.
+        sched.Submit(NewSequence("first", promptLen: 40, maxNew: 1));
+        TimedStep(sched, 38, 0.305, 20);
+        Assert.True(sched.Abort("first"));
+        var both = new[] { NewSequence("a", promptLen: 6_000, maxNew: 1), NewSequence("b", promptLen: 6_000, maxNew: 1) };
+        foreach (SequenceState prompt in both) sched.Submit(prompt);
+        // To their last tokens.
+        for (int step = 0; Array.Exists(both, prompt => prompt.NumComputedTokens < 6_000); step++)
+        {
+            Assert.True(step < 100, "the prompts do not end");
+            Assert.InRange(TimedStep(sched, 38, 0.305, 20).Milliseconds, 1, 1.3 * ContinuousBatchScheduler.LivePromptStepMilliseconds);
+        }
+        foreach (SequenceState prompt in both) sched.Abort(prompt.RequestId);
+        sched.KeepsStepsShort = false;
+        sched.Submit(NewSequence("c", promptLen: 6_000, maxNew: 1));
+        sched.Submit(NewSequence("d", promptLen: 6_000, maxNew: 1));
+        Assert.InRange(TimedStep(sched, 38, 0.305, 20).Milliseconds, 1_000, 1_400);
+    }
+
+    /// <summary>So they are on a laptop, where the smallest step of other times takes more than half a second.</summary>
+    [Fact]
+    public void Scheduler_StepsAreSmallerThanAChunkWhereAChunkIsLong()
+    {
+        const double Fixed = 85, PerRow = 1.8;
+        var sched = new ContinuousBatchScheduler(TurnsConfig(), NewPool(8192), NullLogger.Instance) { KeepsStepsShort = true };
+        foreach (int tokens in new[] { 40, 120 })
+        {
+            sched.Submit(NewSequence("first" + tokens, promptLen: tokens, maxNew: 1));
+            TimedStep(sched, Fixed, PerRow, 62);
+            Assert.True(sched.Abort("first" + tokens));
+        }
+        var prompt = NewSequence("a", promptLen: 1_500, maxNew: 1);
+        sched.Submit(prompt);
+        for (int step = 0; prompt.NumComputedTokens < 1_500; step++)
+        {
+            Assert.True(step < 40, "the prompt does not end");
+            Assert.InRange(TimedStep(sched, Fixed, PerRow, 62).Milliseconds, 1, 1.6 * ContinuousBatchScheduler.LivePromptStepMilliseconds);
+        }
+        // Once the conversation is over a step beside an answer is a chunk again.
+        sched.KeepsStepsShort = false;
+        sched.Submit(NewSequence("b", promptLen: 3_000, maxNew: 1));
+        TimedStep(sched, Fixed, PerRow, 62);
+        while (PromptWorkOf(TimedStep(sched, Fixed, PerRow, 62).Step) is not { Length: > 0 }) { }
+        Assert.InRange(Enumerable.Range(0, 40).Select(_ => TimedStep(sched, Fixed, PerRow, 62)).Where(step => PromptWorkOf(step.Step).Length > 0).Max(step => step.Milliseconds), 500, 3_000);
+    }
+
+    /// <summary>The words a voice begins to speak with are waited for: no other prompt goes on until they are there, and then the two take turns.</summary>
+    [Fact]
+    public void Scheduler_NoPromptHoldsUpTheFirstWordsOfAnUrgentAnswer()
+    {
+        var sched = new ContinuousBatchScheduler(TurnsConfig(), NewPool(8192), NullLogger.Instance) { KeepsStepsShort = true };
+        sched.Submit(NewSequence("first", promptLen: 40, maxNew: 1));
+        TimedStep(sched, 38, 0.305, 20);
+        Assert.True(sched.Abort("first"));
+        var prompt = NewSequence("long", promptLen: 12_000, maxNew: 4);
+        sched.Submit(prompt);
+        TimedStep(sched, 38, 0.305, 20);
+        var voice = new SequenceState("voice", Enumerable.Range(0, 30).ToList(), 512, BlockSize, SamplingConfig.Greedy) { Priority = 1, UrgentTokens = 24 };
+        sched.Submit(voice);
+        int before = prompt.NumComputedTokens;
+        Assert.Equal(new[] { ("voice", 30) }, PromptWorkOf(TimedStep(sched, 38, 0.305, 20).Step));
+        while (voice.OutputTokens.Count < 24) Assert.Empty(PromptWorkOf(TimedStep(sched, 38, 0.305, 20).Step));
+        Assert.Equal(before, prompt.NumComputedTokens);
+        // Then they take turns, of which the voice has most: the prompt has a ninth of the time.
+        double prompts = 0, answers = 0;
+        while (voice.OutputTokens.Count < 480)
+        {
+            var (step, ms) = TimedStep(sched, 38, 0.305, 20);
+            if (PromptWorkOf(step) is not { Length: > 0 } work) answers += ms;
+            else
+            {
+                Assert.Equal("long", Assert.Single(work).Id);
+                Assert.InRange(ms, 1, 1.3 * ContinuousBatchScheduler.LivePromptStepMilliseconds);
+                prompts += ms;
+            }
+        }
+        Assert.InRange(prompts / (answers + prompts), 0.09, 0.14);
+        // An ordinary answer waits its turn as ever.
+        Assert.False(NewSequence("other", promptLen: 4, maxNew: 4).IsUrgent);
+    }
+
+    /// <summary>So are the next ones of a voice that is about to have nothing left to say.</summary>
+    [Fact]
+    public void Scheduler_NoPromptGoesOnWhileAVoiceRunsShort()
+    {
+        bool runsShort = false;
+        var sched = new ContinuousBatchScheduler(TurnsConfig(), NewPool(8192), NullLogger.Instance) { KeepsStepsShort = true };
+        var voice = new SequenceState("voice", Enumerable.Range(0, 30).ToList(), 512, BlockSize, SamplingConfig.Greedy) { Priority = 1, IsWaitedFor = () => runsShort };
+        sched.Submit(voice);
+        TimedStep(sched, 38, 0.305, 20);
+        var prompt = NewSequence("long", promptLen: 12_000, maxNew: 4);
+        sched.Submit(prompt);
+        int Prompts(int steps) => Enumerable.Range(0, steps).Count(_ => PromptWorkOf(TimedStep(sched, 38, 0.305, 20).Step).Length > 0);
+        Assert.InRange(Prompts(100), 1, 20);
+        runsShort = true;
+        Assert.Equal(0, Prompts(ContinuousBatchScheduler.MostStepsWithoutOthers));
+        // It does not stand still for good.
+        Assert.Equal(1, Prompts(1));
+        Assert.Equal(1, Prompts(ContinuousBatchScheduler.MostStepsWithoutOthers + 2));
+        runsShort = false;
+        Assert.InRange(Prompts(100), 1, 20);
+        // It holds up nothing of its own rank.
+        runsShort = true;
+        sched.Submit(new SequenceState("other", Enumerable.Range(0, 30).ToList(), 4, BlockSize, SamplingConfig.Greedy) { Priority = 1 });
+        Assert.Equal(1, Prompts(20));
+    }
+
+    /// <summary>Neither does an answer that it outranks: a step that carries two takes longer than one, on a laptop by half.</summary>
+    [Fact]
+    public void Scheduler_AnswersWaitWhileAVoiceRunsShort()
+    {
+        bool runsShort = false;
+        var sched = new ContinuousBatchScheduler(TurnsConfig(), NewPool(8192), NullLogger.Instance) { KeepsStepsShort = true };
+        SequenceState agent = NewSequence("agent", promptLen: 40, maxNew: 400), voice = new("voice", Enumerable.Range(0, 30).ToList(), 400, BlockSize,
+            SamplingConfig.Greedy) { Priority = 1, IsWaitedFor = () => runsShort }, beside = new("beside", Enumerable.Range(0, 30).ToList(), 400, BlockSize,
+            SamplingConfig.Greedy) { Priority = 1 };
+        sched.Submit(agent);
+        TimedStep(sched, 38, 0.305, 20);
+        sched.Submit(voice);
+        sched.Submit(beside);
+        while (beside.OutputTokens.Count < 2) TimedStep(sched, 38, 0.305, 20);
+        (int Agent, int Voice, int Beside) Written(int steps)
+        {
+            var before = (agent.OutputTokens.Count, voice.OutputTokens.Count, beside.OutputTokens.Count);
+            for (int i = 0; i < steps; i++) TimedStep(sched, 38, 0.305, 20);
+            return (agent.OutputTokens.Count - before.Item1, voice.OutputTokens.Count - before.Item2, beside.OutputTokens.Count - before.Item3);
+        }
+        Assert.Equal((10, 10, 10), Written(10));
+        runsShort = true;
+        Assert.Equal((0, 10, 10), Written(10));
+        // Not for good, and with a prompt that waits, too, both go on.
+        const int Most = ContinuousBatchScheduler.MostStepsWithoutOthers;
+        Assert.Equal((1, Most, Most), Written(Most));
+        SequenceState prompt = NewSequence("long", promptLen: 12_000, maxNew: 4);
+        sched.Submit(prompt);
+        Assert.Equal((1, Most + 2, Most + 2), Written(Most + 2));
+        Assert.InRange(prompt.NumComputedTokens, 1, 1_000);
+        Assert.True(sched.Abort("long"));
+        runsShort = false;
+        Assert.Equal((10, 10, 10), Written(10));
+        // With its end the others go on.
+        runsShort = true;
+        Assert.True(sched.Abort("voice"));
+        Assert.Equal((10, 0, 10), Written(10));
+    }
+
+    /// <summary>Those who outrank others do not queue behind them: one there is no room for holds up all that come after it.</summary>
+    [Fact]
+    public void Scheduler_AWaiterWithoutRoomHoldsUpNobodyWhoOutranksIt()
+    {
+        var sched = new ContinuousBatchScheduler(TurnsConfig(), NewPool(4 * 1024 / BlockSize), NullLogger.Instance);
+        SequenceState Voice(string id, int priority) => new(id, Enumerable.Range(0, 30).ToList(), 4, BlockSize, SamplingConfig.Greedy) { Priority = priority };
+        sched.Submit(NewSequence("text", promptLen: 2_500, maxNew: 1_000));
+        TimedStep(sched, 38, 0.305, 20);
+        sched.Submit(NewSequence("large", promptLen: 2_500, maxNew: 4));
+        sched.Submit(Voice("ahead", 1));
+        sched.Submit(Voice("voice", 2));
+        sched.Submit(Voice("ahead2", 1));
+        Assert.Equal(new[] { ("voice", 30) }, PromptWorkOf(TimedStep(sched, 38, 0.305, 20).Step));
+        Assert.Equal(new[] { ("ahead", 30), ("ahead2", 30) }, PromptWorkOf(TimedStep(sched, 38, 0.305, 20).Step));
+        Assert.Equal(1, sched.WaitingCount);
+    }
+
     /// <summary>Where a step's fixed cost is the most of its time (experts streamed from host memory), a short step would hold the
     /// answer up as long as a full one and compute a fraction of it: the prompt gets full steps.</summary>
     [Fact]

@@ -4,6 +4,7 @@
 // This file is part of TensorSharp.
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
+#nullable enable
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -12,14 +13,13 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using TensorSharp.Server.Hosting;
-using TensorSharp.Server.Realtime;
 
-namespace TensorSharp.Server.ProtocolAdapters;
+namespace TensorSharp.Server.Realtime;
 
 /// <summary>
 /// OpenAI's Realtime protocol, in the shapes of its general availability, over a <see cref="RealtimeSession"/>. TensorSharp's
 /// additions to a session: the text's sampling (<c>temperature</c>, <c>top_p</c>, ... as in a chat completion), and under
-/// <c>audio.output</c> the conversation's <c>language</c> and the speech's <c>temperature</c> and <c>seed</c>.
+/// <c>audio.output</c> the conversation's <c>language</c> (a code, or "auto": the one the user speaks) and the speech's <c>temperature</c> and <c>seed</c>.
 /// </summary>
 internal sealed partial class OpenAIRealtimeProtocol
 {
@@ -205,6 +205,7 @@ internal sealed partial class OpenAIRealtimeProtocol
             parallel_tool_calls = options.CallsInParallel,
             max_output_tokens = MaxOutputTokens(options.MaxOutputTokens),
             truncation = options.ForgetsOldTurns ? "auto" : "disabled",
+            reasoning = options.ReasoningInstructions is { } told ? new { instructions = told } : null, user_time = options.UserTime,
             tracing = (object?)null, prompt = (object?)null, include = (object?)null,
             audio = new { input, output = Output(options.OutputEncoding, options.Voice ?? _model.Voices.FirstOrDefault(), options) },
         };
@@ -227,7 +228,7 @@ internal sealed partial class OpenAIRealtimeProtocol
 
     private object? Output(RealtimeAudioEncoding encoding, string? voice, RealtimeSessionOptions options) => voice == null ? null : new
     {
-        format = Format(encoding), voice, speed = 1.0, language = options.Language, temperature = options.SpeechTemperature, seed = options.SpeechSeed,
+        format = Format(encoding), voice, speed = 1.0, language = options.FollowsUser ? UsersLanguage : options.Language, temperature = options.SpeechTemperature, seed = options.SpeechSeed,
     };
 
     private static object Format(RealtimeAudioEncoding encoding) => encoding switch

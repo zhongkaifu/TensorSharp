@@ -88,7 +88,7 @@ public sealed class OpenAIRealtimeProtocolTests
         Assert.Equal("session.created", created.GetProperty("type").GetString());
         Same("""
             {"type":"realtime","object":"realtime.session","model":"scripted","output_modalities":["audio"],"instructions":"","tools":[],"tool_choice":"auto",
-             "parallel_tool_calls":true,"max_output_tokens":"inf","truncation":"auto","tracing":null,"prompt":null,"include":null,
+             "parallel_tool_calls":true,"max_output_tokens":"inf","truncation":"auto","reasoning":null,"user_time":null,"tracing":null,"prompt":null,"include":null,
              "audio":{"input":{"format":{"type":"audio/pcm","rate":24000},"transcription":null,"noise_reduction":null,
                                "turn_detection":{"type":"server_vad","threshold":0.5,"prefix_padding_ms":300,"silence_duration_ms":500,"idle_timeout_ms":null,"create_response":true,"interrupt_response":true}},
                       "output":{"format":{"type":"audio/pcm","rate":24000},"voice":"one","speed":1,"language":null,"temperature":null,"seed":null}}}
@@ -115,7 +115,7 @@ public sealed class OpenAIRealtimeProtocolTests
         JsonElement session = await client.Update("""
             {"type":"realtime","model":"scripted","instructions":"Be brief.","output_modalities":["audio"],"max_output_tokens":128,"truncation":"disabled","parallel_tool_calls":false,
              "tools":[{"type":"function","name":"weather","description":"The weather of a city.","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}],
-             "tool_choice":{"type":"function","name":"weather"},
+             "tool_choice":{"type":"function","name":"weather"},"reasoning":{"effort":"low","instructions":"It is noon."},"user_time":"2026-12-31T12:00:00-08:00",
              "audio":{"input":{"format":{"type":"audio/pcmu"},"transcription":{"model":"whisper-1","language":"zh","prompt":"names"},
                                "turn_detection":{"type":"server_vad","threshold":0.7,"prefix_padding_ms":100,"silence_duration_ms":700,"create_response":false,"interrupt_response":false}},
                       "output":{"format":{"type":"audio/pcma"},"voice":"Two","speed":1.0,"language":"zh","temperature":0.5,"seed":7}}}
@@ -123,7 +123,7 @@ public sealed class OpenAIRealtimeProtocolTests
         Same("""
             {"type":"realtime","object":"realtime.session","model":"scripted","output_modalities":["audio"],"instructions":"Be brief.",
              "tools":[{"type":"function","name":"weather","description":"The weather of a city.","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}],
-             "tool_choice":{"type":"function","name":"weather"},"parallel_tool_calls":false,"max_output_tokens":128,"truncation":"disabled","tracing":null,"prompt":null,"include":null,
+             "tool_choice":{"type":"function","name":"weather"},"parallel_tool_calls":false,"max_output_tokens":128,"truncation":"disabled","reasoning":{"instructions":"It is noon."},"user_time":"2026-12-31T12:00:00-08:00","tracing":null,"prompt":null,"include":null,
              "audio":{"input":{"format":{"type":"audio/pcmu"},"transcription":{"model":"scripted","language":"zh","prompt":null},"noise_reduction":null,
                                "turn_detection":{"type":"server_vad","threshold":0.7,"prefix_padding_ms":100,"silence_duration_ms":700,"idle_timeout_ms":null,"create_response":false,"interrupt_response":false}},
                       "output":{"format":{"type":"audio/pcma"},"voice":"two","speed":1,"language":"zh","temperature":0.5,"seed":7}}}
@@ -133,6 +133,12 @@ public sealed class OpenAIRealtimeProtocolTests
         session = await client.Update("""{"type":"realtime","tools":null,"tool_choice":"none","audio":{"output":{"voice":"one"}},"max_output_tokens":"inf"}""");
         Assert.Equal(("Be brief.", 0, "none", "inf"), (session.GetProperty("instructions").GetString(), session.GetProperty("tools").GetArrayLength(),
             session.GetProperty("tool_choice").GetString(), session.GetProperty("max_output_tokens").GetString()));
+        Assert.Equal("It is noon.", (await client.Update("""{"reasoning":{"effort":"high"}}""")).GetProperty("reasoning").GetProperty("instructions").GetString());
+        client.Send("""{"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"Hello!"}]}}""");
+        client.Send("""{"type":"response.create"}""");
+        Assert.Equal("It is noon.", (await client.Model.NextReply()).Request.ReasoningInstructions);
+        foreach (string none in new[] { "null", """{"instructions":null}""" })
+            Assert.Equal(JsonValueKind.Null, (await client.Update($$"""{"reasoning":{{none}}}""")).GetProperty("reasoning").ValueKind);
         JsonElement audio = session.GetProperty("audio");
         Assert.Equal(("one", "audio/pcma"), (audio.GetProperty("output").GetProperty("voice").GetString(), audio.GetProperty("output").GetProperty("format").GetProperty("type").GetString()));
         Assert.Equal(700, audio.GetProperty("input").GetProperty("turn_detection").GetProperty("silence_duration_ms").GetInt32());
@@ -142,6 +148,13 @@ public sealed class OpenAIRealtimeProtocolTests
         audio = session.GetProperty("audio");
         Assert.Equal((JsonValueKind.Null, JsonValueKind.Null), (audio.GetProperty("input").GetProperty("transcription").GetProperty("language").ValueKind,
             audio.GetProperty("output").GetProperty("language").ValueKind));
+
+        // "auto" is the one the user speaks, until another is named.
+        foreach ((string given, string told) in new[] { ("Auto", "auto"), ("zh", "zh"), ("auto", "auto"), ("", null) })
+        {
+            session = await client.Update("{\"type\":\"realtime\",\"audio\":{\"output\":{\"language\":\"" + given + "\"}}}");
+            Assert.Equal(told, session.GetProperty("audio").GetProperty("output").GetProperty("language").GetString());
+        }
     }
 
     [Theory]
@@ -279,6 +292,11 @@ public sealed class OpenAIRealtimeProtocolTests
     [InlineData("""{"model":"gpt-realtime"}""", "invalid_value", "model")]
     [InlineData("""{"instructions":7}""", "invalid_value", "instructions")]
     [InlineData("""{"instructions":"\ud800"}""", "invalid_value", "instructions")]
+    [InlineData("""{"reasoning":{"instructions":7}}""", "invalid_value", "reasoning.instructions")]
+    [InlineData("""{"reasoning":"low"}""", "invalid_value", "reasoning")]
+    [InlineData("""{"user_time":"noon"}""", "invalid_value", "user_time")]
+    [InlineData("""{"user_time":"9999-12-31T23:59:59Z"}""", "invalid_value", "user_time")]
+    [InlineData("""{"user_time":7}""", "invalid_value", "user_time")]
     [InlineData("""{"output_modalities":[]}""", "invalid_type", "output_modalities")]
     [InlineData("""{"output_modalities":["video"]}""", "invalid_value", "output_modalities[0]")]
     [InlineData("""{"modalities":["audio","text"]}""", "unknown_parameter", "modalities")]
@@ -548,8 +566,8 @@ public sealed class OpenAIRealtimeProtocolTests
     {
         var model = new ScriptedRealtimeModel();
         OpenAIRealtimeProtocol protocol = Protocol(model);
-        var adapter = new OpenAIRealtimeAdapter(null, EmbeddingEndpointTests.Options(embeddings: false), NullLoggerFactory.Instance);
-        return (adapter.TalkAsync(here, new RealtimeSession(model, protocol.Defaults(false), NullLogger.Instance), protocol, CancellationToken.None), model);
+        var conversations = new RealtimeWebSocket(null, EmbeddingEndpointTests.Options(embeddings: false), NullLogger.Instance, _ => null);
+        return (conversations.TalkAsync(here, new RealtimeSession(model, protocol.Defaults(false), NullLogger.Instance), protocol, CancellationToken.None), model);
     }
 
     [Fact]

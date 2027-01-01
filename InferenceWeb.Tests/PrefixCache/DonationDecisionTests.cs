@@ -136,6 +136,9 @@ public class DonationDecisionTests
         Assert.Equal(MaterializeMode.DonateEndState, Tk.Plan(t, Tk.Req(key, s, p: 8) with { KeptPrefix = 39 }).Mode);
         Assert.False(t.DonationConditionsHold(x, 40, primary: false, waiting: null, keptPrefix: 40));
         Assert.True(t.DonationConditionsHold(x, 40, primary: false, waiting: null, keptPrefix: 39));
+        // A family that cannot copy its states: the request takes it, rather than begin at the beginning.
+        (t, _, x, _) = Setup(EndStateSupport.DonateOnly);
+        Assert.Equal(MaterializeMode.DonateEndState, t.DonationDecision(x, 40, primary: false, waiting: null, keptPrefix: 40));
     }
 
     [Fact]

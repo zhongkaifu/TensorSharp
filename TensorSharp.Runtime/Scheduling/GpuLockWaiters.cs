@@ -42,6 +42,8 @@ namespace TensorSharp.Runtime.Scheduling
             public int StepDue;
             public long StepBegunAt;
             public long StepTicks;
+            // The same of the last one that computed something.
+            public long WorkTicks;
         }
 
         /// <summary>Registers the calling thread as waiting for <paramref name="gpuLock"/>; pair
@@ -118,14 +120,19 @@ namespace TensorSharp.Runtime.Scheduling
         public static void StepEnded(object gpuLock)
         {
             Counts counts = s_waiters.GetValue(gpuLock, _ => new Counts());
-            Volatile.Write(ref counts.StepTicks, Stopwatch.GetTimestamp() - Volatile.Read(ref counts.StepBegunAt));
+            long ticks = Stopwatch.GetTimestamp() - Volatile.Read(ref counts.StepBegunAt);
+            Volatile.Write(ref counts.StepTicks, ticks);
+            // (An answer whose end was known already ends in one that computes nothing.)
+            if (Stopwatch.GetElapsedTime(0, ticks) >= s_leastStep) Volatile.Write(ref counts.WorkTicks, ticks);
         }
 
-        /// <summary>How long the engine worker's last step on <paramref name="gpuLock"/> took. A thread with rounds of its own that takes as long
-        /// for a turn shares the device evenly with it.</summary>
+        private static readonly TimeSpan s_leastStep = TimeSpan.FromMilliseconds(1);
+
+        /// <summary>How long the engine worker's last step on <paramref name="gpuLock"/> that computed something took. A thread with rounds of its own that
+        /// takes as long for a turn shares the device evenly with it.</summary>
         public static TimeSpan LastStep(object gpuLock)
             => gpuLock != null && s_waiters.TryGetValue(gpuLock, out var counts)
-                ? Stopwatch.GetElapsedTime(0, Volatile.Read(ref counts.StepTicks)) : TimeSpan.Zero;
+                ? Stopwatch.GetElapsedTime(0, Volatile.Read(ref counts.WorkTicks)) : TimeSpan.Zero;
 
         /// <summary>Whether the engine worker is at work on <paramref name="gpuLock"/>: a step is due, or the last one ended less
         /// than <paramref name="within"/> ago. A thread with rounds of its own asks before it does work that can wait.</summary>

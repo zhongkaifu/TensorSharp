@@ -7,6 +7,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using TensorSharp.Runtime.Paged;
 
 namespace TensorSharp.Runtime.Scheduling.PrefixCache;
@@ -60,6 +61,7 @@ internal sealed class PrefixTreeOptions
     public int PublicMax { get; init; } = 4;                           // TS_PREFIX_CHECKPOINTS_MAX
     public int ScopedEndStateLeavesMax { get; init; } = 4;             // TS_RETAINED_FUSED_CACHE_MAX; 0 = unlimited
     public int StatesForOthersMax { get; init; }                       // states other prompts start from that stay beside those (EnforceScopedCount)
+    public int LiveStatesMax { get; init; }                            // ... and lines of live conversations whose states stay (CollectLive)
     public bool BatchedPagedEnabled { get; init; }
     public int MinCloneTokens { get; init; }                           // DEC-13; 0 = always clone
     public bool BranchSnapshots { get; init; }                         // tell where a prompt leaves what was computed before (BranchPosition)
@@ -890,11 +892,11 @@ internal sealed class PrefixTree
     /// <summary>Conditions (a)-(h). For a PrimaryResident, (e) reads <c>Caps.PrimaryResident</c>. (f) is waived
     /// where holding to it keeps nothing worth keeping (<see cref="SlackWaived"/>), and (g), that a conversation's state is taken by
     /// its own next turn alone and only copied for another's, where the primary goes at the next step whoever has it. (h) keeps a state
-    /// the request's caller starts others from (<see cref="SequenceState.KeptPrefixTokens"/>).</summary>
+    /// the request's caller starts others from (<see cref="SequenceState.KeptPrefixTokens"/>), if the request can have a copy.</summary>
     internal bool DonationConditionsHold(RadixNode x, int length, bool primary, IWaitingPlanView? waiting, int requestScope = -1,
         int keptPrefix = 0)
     {
-        if (x.Depth <= keptPrefix) return false;                                              // (h)
+        if (x.Depth <= keptPrefix && (primary ? PrimarySurvivesDecline : Caps.EndState == EndStateSupport.CopyAndDonate)) return false;   // (h)
         if (x.Children.Count != 0) return false;                                              // (a)
         if (x.LockRef != 0 || x.StateLockRef != 0 || x.PinRef != 0) return false;             // (b)
         if (x.ScopeIx == 0) return false;                                                     // (c)
@@ -1762,13 +1764,17 @@ internal sealed class PrefixTree
     /// recently used ones that other prompts start from (<see cref="CollectForOthers"/>). The state behind a document is made before
     /// anyone asks about it again, so by tier it goes before every state that a conversation goes on from. Where as many
     /// conversations as the cap allows had been served in the last minutes, it went as soon as it was kept, and each question about
-    /// the document computed all of it.</summary>
+    /// the document computed all of it. Beside them stays too what the next requests of a live conversation start from
+    /// (<see cref="PrefixTreeOptions.LiveStatesMax"/>, <see cref="CollectLive"/>): with room for two states, a call whose requests go on from three
+    /// read 100-200 tokens of its conversation again whenever its user had spoken, and answered a second later than without the cap. Where only the newest
+    /// of each stayed, it read 560 tokens again when its user had spoken into a reply, and answered after 2.4-2.8 seconds.</summary>
     private bool EnforceScopedCount()
     {
         int max = _options.ScopedEndStateLeavesMax;
         if (max <= 0 || _scopedEndStates <= max) return true;
         _beside.Clear();
         CollectForOthers(_options.StatesForOthersMax, _beside);
+        CollectLive(_beside);
         _beside.RemoveAll(n => n.EndState is null or { Kind: EndStateKind.PrimaryResident });   // (the cap does not count them)
         bool ok = EnforceCount(() => _scopedEndStates - _beside.Count > max,
                                n => n.ScopeIx != 0 && n.EndState!.Kind != EndStateKind.PrimaryResident && !_beside.Contains(n));
@@ -1918,16 +1924,27 @@ internal sealed class PrefixTree
         }
     }
 
+    /// <summary>Adds what the next requests of live conversations start from to <paramref name="into"/>, for the
+    /// <see cref="PrefixTreeOptions.LiveStatesMax"/> most recently used scopes of theirs (<see cref="AddConversation"/>): the newest state, and the one
+    /// before it, for a user who speaks into a reply has not heard the end of what the newest one holds.</summary>
+    internal void CollectLive(List<RadixNode> into)
+    {
+        if (_options.LiveStatesMax <= 0) return;
+        foreach (ScopeRecord scope in Scopes.LiveRecords().Where(scope => scope is { IsSpoken: true, Retired: false, NewestLeaf.EndState: not null })
+            .OrderByDescending(scope => scope.LastUseTick).Take(_options.LiveStatesMax))
+            AddConversation(scope.NewestLeaf!, into);
+    }
+
     /// <summary>Adds what the conversation that ends at <paramref name="leaf"/> continues from to <paramref name="into"/>: the
     /// leaf's state, which the next turn extends, and the nearest one before it that is the conversation's own (the end of the
     /// last prompt), which the next turn goes back to where the chat template drops the last answer's reasoning.</summary>
     internal static void AddConversation(RadixNode leaf, List<RadixNode> into)
     {
-        into.Add(leaf);
+        if (!into.Contains(leaf)) into.Add(leaf);
         for (RadixNode? n = leaf.Parent; n is { IsRoot: false } && n.ScopeIx != 0; n = n.Parent)
             if (n.EndState is not null)
             {
-                into.Add(n);
+                if (!into.Contains(n)) into.Add(n);
                 return;
             }
     }

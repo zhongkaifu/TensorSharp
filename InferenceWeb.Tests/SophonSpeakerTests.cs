@@ -255,6 +255,137 @@ public sealed class SophonSpeakerTests : IClassFixture<SophonSyntheticCompanion>
         }
     }
 
+    /// <summary>What is written while a reply has its turn is said in it: the end of the text comes with a step's end, and the next may be a long one.</summary>
+    [Fact]
+    public async Task ATurnGoesOnWithWhatIsWrittenMeanwhile()
+    {
+        using Qwen3Model model = Load(BackendType.Cpu);
+        await Listen(Say(model, 2, frames: 4));
+        ISpokenText speech = null;
+        int first = 0, made = 0;
+        using var begins = new ManualResetEventSlim();
+        void Step(Action within = null)
+        {
+            GpuLockWaiters.StepDue(model.GpuComputeLock);
+            lock (model.GpuComputeLock)
+            {
+                GpuLockWaiters.StepBegun(model.GpuComputeLock);
+                within?.Invoke();
+                Thread.Sleep(400);
+                GpuLockWaiters.StepEnded(model.GpuComputeLock);
+            }
+        }
+        var engine = new Thread(() =>
+        {
+            Step();
+            Step(() =>
+            {
+                begins.Set();
+                Assert.True(SpinWait.SpinUntil(() => GpuLockWaiters.Count(model.GpuComputeLock) == 1, TimeSpan.FromSeconds(30)));
+            });
+            // The speaker has its turn, with what it knew of the text when it asked for it.
+            SpinWait.SpinUntil(() => GpuLockWaiters.Count(model.GpuComputeLock) == 0, TimeSpan.FromSeconds(10));
+            speech.Complete();
+            first = speech.Frames.Count;
+            Step(() => made = speech.Frames.Count);
+        });
+        engine.Start();
+        begins.Wait(TimeSpan.FromMinutes(1));
+        speech = Start(model, 1, frames: 9);
+        speech.Append("Hello.");
+        await Listen(speech);
+        engine.Join();
+        Assert.True(first < speech.Frames.Count);
+        Assert.Equal(speech.Frames.Count, made);
+    }
+
+    /// <summary>A reply shares the device evenly with the engine, and has more of it while the next step would keep its listener waiting. Without an
+    /// engine at work every turn is one round.</summary>
+    [Theory]
+    [InlineData(150, 200, 1)]
+    [InlineData(200, 200, 1)]
+    [InlineData(201, 200, 0.4)]
+    [InlineData(600, 200, 0.4)]
+    [InlineData(601, 200, 0)]
+    [InlineData(1, 0, 0)]
+    public void AReplyThatHasLittleLeftToHearHasALongerTurn(int end, int step, double lead)
+        => Assert.Equal(lead, SophonSpeaker.LeadWorthATurn(TimeSpan.FromMilliseconds(end), TimeSpan.FromMilliseconds(step)));
+
+    [Theory]
+    [InlineData(62, 25, true)]
+    [InlineData(33, 10, false)]
+    [InlineData(150, 10, true)]
+    // (The engine is at rest: the text is written.)
+    [InlineData(0, 100, false)]
+    public void AReplyFallsBehindItsListenerWhereAStepAndAFrameTakeLongerThanTheFrame(int step, int frame, bool falls)
+        => Assert.Equal(falls, SophonSpeaker.FallsBehind(TimeSpan.FromMilliseconds(step), TimeSpan.FromMilliseconds(frame)));
+
+    /// <summary>The less its listener has left to hear, the more; what begins is not known to be late yet.</summary>
+    [Theory]
+    [InlineData(0, false, 2)]
+    [InlineData(0, true, 3)]
+    [InlineData(0.04, true, 3)]
+    [InlineData(0.05, true, 2)]
+    [InlineData(0.12, true, 1)]
+    [InlineData(0.3, true, 0)]
+    public void SuchAReplyIsDrawnOutTheMoreTheLessIsLeftToHear(double lead, bool hasSpoken, int places)
+        => Assert.Equal(places, SophonSpeaker.DrawnOutIn(lead, hasSpoken));
+
+    /// <summary>Such a reply is drawn out: its voice keeps its pitch and has no click, silence stays silence, and what has no period is left as it is.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void SpeechIsDrawnOutWithoutAChangeOfItsPitch(int places)
+    {
+        const int Rate = 24000, Frame = 1920;
+        static double Jump(List<float> pcm) => pcm.Zip(pcm.Skip(1), (a, b) => Math.Abs(a - b)).Max();
+        // (How alike a sound and the same one a while later are.)
+        static double Alike(List<float> pcm, int lag)
+        {
+            double both = 0, one = 0, later = 0;
+            for (int i = 0; i + lag < pcm.Count; i++)
+            {
+                both += pcm[i] * pcm[i + lag];
+                one += pcm[i] * pcm[i];
+                later += pcm[i + lag] * pcm[i + lag];
+            }
+            return both / Math.Sqrt(one * later);
+        }
+        foreach (double pitch in new[] { 85.0, 125, 210, 330 })
+        {
+            List<float> voice = Enumerable.Range(0, 2 * Frame).Select(i => 2 * Math.PI * pitch * i / Rate)
+                .Select(x => (float)(0.2 * Math.Sin(x) + 0.1 * Math.Sin(2 * x + 1) + 0.05 * Math.Sin(3 * x + 2))).ToList(), drawn = voice.ToList();
+            SophonSpeaker.DrawOut(drawn, places);
+            _output.WriteLine($"{places} x {pitch} Hz: {voice.Count} -> {drawn.Count} samples, alike {Alike(drawn, (int)Math.Round(Rate / pitch)):F4}, jump {Jump(voice):F4} -> {Jump(drawn):F4}");
+            // Two frames, each with 5 to 12.5 ms more in each place.
+            Assert.InRange(drawn.Count - voice.Count, 2 * places * Rate / 200, 2 * places * Rate / 80);
+            Assert.InRange(Alike(drawn, (int)Math.Round(Rate / pitch)), 0.98, 1.0001);
+            Assert.InRange(Jump(drawn), 0, 1.1 * Jump(voice));
+            Assert.Equal((voice[0], voice[^1]), (drawn[0], drawn[^1]));
+        }
+
+        var silence = new List<float>(new float[Frame]);
+        SophonSpeaker.DrawOut(silence, places);
+        Assert.Equal(new float[Frame + places * Rate / 80], silence);
+
+        var noise = new Random(1);
+        List<float> hiss = Enumerable.Range(0, Frame).Select(_ => (float)(noise.NextDouble() - 0.5)).ToList(), same = hiss.ToList();
+        SophonSpeaker.DrawOut(same, places);
+        Assert.Equal(hiss, same);
+        SophonSpeaker.DrawOut(same = new List<float>(new float[Frame]), 0);
+        Assert.Equal(Frame, same.Count);
+        // A word that begins in it: only the voice comes twice.
+        List<float> word = hiss[..960].Concat(Enumerable.Range(0, 960).Select(i => (float)(0.3 * Math.Sin(2 * Math.PI * 200 * i / Rate)))).ToList();
+        SophonSpeaker.DrawOut(word);
+        Assert.Equal(hiss[..960], word[..960]);
+        Assert.InRange(word.Count - Frame, Rate / 200, Rate / 80);
+
+        var nothing = new List<float>();
+        SophonSpeaker.DrawOut(nothing);
+        Assert.Empty(nothing);
+    }
+
     /// <summary>The frames made once no more come for a while.</summary>
     private static async Task<int> Still(ISpokenText speech)
     {
@@ -313,6 +444,19 @@ public sealed class SophonSpeakerTests : IClassFixture<SophonSyntheticCompanion>
         Assert.Equal(1, failed);
         Assert.Equal(0, model.Sophon.Speaker.RoomRefusals);
         Assert.Equal(alone[1], (await Listen(Say(model, 1))).Codes);
+    }
+
+    /// <summary>A cache of four bits is the thinker's alone: over one, the voice draws its words out.</summary>
+    [Theory]
+    [InlineData(KvCacheDtype.Q4_0, KvCacheDtype.F16)]
+    [InlineData(KvCacheDtype.Q8_0, KvCacheDtype.Q8_0)]
+    [InlineData(KvCacheDtype.F16, KvCacheDtype.F16)]
+    public void TheVoiceKeepsNoCacheOfFourBits(KvCacheDtype asked, KvCacheDtype kept)
+    {
+        SophonCompanion companion = SophonCompanion.Locate(_files.Ear);
+        using IDisposable flow = KvCacheDtypeConfig.ForCurrentFlowInTests(asked);
+        using var talker = new SophonTalkerModel(companion.TalkerPath, companion.OpenTalker(), BackendType.Cpu, asQ8: false);
+        Assert.Equal(kept, talker.KvCacheDtype);
     }
 
     /// <summary>The device has memory for two contexts' prompts at a time: the other replies wait for theirs, and all are spoken.

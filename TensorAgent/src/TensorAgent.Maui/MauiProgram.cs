@@ -95,6 +95,11 @@ public static class MauiProgram
         // reading about happen, so warnings and errors are ALSO written to a file that
         // comes back off the phone afterwards. See DurableErrorLog.
         builder.Logging.AddConsole();
+#if DEBUG
+        // (The page driver's measurements: MainPage.RunPageDriverAsync.)
+        if (Environment.GetEnvironmentVariable("TENSORAGENT_PAGE_DRIVER") is { Length: > 0 })
+            builder.Logging.SetMinimumLevel(LogLevel.Debug);
+#endif
         builder.Logging.AddProvider(new Core.Hosting.DurableErrorLog(
             Hosting.LoopbackWebHost.DeviceLogsDirectory()));
         builder.Services.AddSingleton(sp => new LoopbackWebHost(

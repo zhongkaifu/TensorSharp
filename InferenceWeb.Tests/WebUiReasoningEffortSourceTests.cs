@@ -57,7 +57,7 @@ public class WebUiReasoningEffortSourceTests
     public void ATurnNamesALevelOnlyWhenItDiffersFromTheModelsDefault()
     {
         string html = ReadWebUi();
-        string request = Between(html, "async function requestAssistantResponse()", "function revertFrom(");
+        string request = Between(html, "async function requestAssistantResponse(", "function revertFrom(");
         Assert.Contains("const effort = reasoningOn ? effortRequestField() : null;", request, StringComparison.Ordinal);
         Assert.Contains("if (effort) chatPayload.reasoning_effort = effort;", request, StringComparison.Ordinal);
         // The default level is sent as nothing, so the prompt is byte-for-byte the one a request without a level
