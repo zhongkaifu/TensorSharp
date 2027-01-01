@@ -49,7 +49,7 @@ namespace TensorSharp.Models.Sophon
         private const int Headroom = 3;
 
         /// <summary>A segment ends by itself this many frames a token (and some) after its start, at the latest.</summary>
-        private const int FramesPerToken = 12, SpareFrames = 60;
+        private const int FramesPerToken = 6, SpareFrames = 40;
 
         /// <summary>A segment that has read its text and is silent for this long is over. Now and then the talker does not find
         /// the end and goes on in silence, for 16 s in one of 72 replies of the project's own server; the longest pause between
@@ -141,6 +141,9 @@ namespace TensorSharp.Models.Sophon
             /// <summary>The language asked for, or null (the text's).</summary>
             public string Language { get; init; }
 
+            /// <summary>The conversation's so far, or null: a number that is all of a reply is said in it.</summary>
+            public string LikelyLanguage { get; init; }
+
             public float Temperature { get; init; } = SophonCodes.DefaultTemperature;
 
             public int Seed { get; init; }
@@ -226,7 +229,7 @@ namespace TensorSharp.Models.Sophon
             {
                 _speaker = speaker;
                 Style = style;
-                Text = new SophonSpeechText(t => speaker._tokenizer.Encode(t, addSpecial: false), speaker._tokenizer.Decode, speaker._segmentLengths);
+                Text = new SophonSpeechText(t => speaker._tokenizer.Encode(t, addSpecial: false), speaker._tokenizer.Decode, speaker._segmentLengths, SophonCodes.LanguageCode(style.Language ?? style.LikelyLanguage));
                 Sampler = new TokenSampler(SophonCodes.Sampling(style.Temperature, style.Seed));
                 Noise = new Random(style.Seed);
                 Hidden = new float[speaker._talker.Config.HiddenSize];

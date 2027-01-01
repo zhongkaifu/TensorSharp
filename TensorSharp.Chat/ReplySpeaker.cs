@@ -49,7 +49,8 @@ namespace TensorSharp.Server
             if (model.SpeechReplyPathFor(language) == SpeechReplyPath.Streamed)
                 return new ReplySpeaker(model.SpeakText(new SpeechReplyOptions
                 {
-                    Voice = speech.Voice, Language = language, Seed = speech.Seed, Temperature = speech.Temperature, MaxLeadSeconds = maxLeadSeconds,
+                    Voice = speech.Voice, Language = language, LikelyLanguage = speech.LikelyLanguage, Seed = speech.Seed, Temperature = speech.Temperature,
+                    MaxLeadSeconds = maxLeadSeconds,
                 }), cancellationToken);
             return new ReplySpeaker((piece, index, ct) => synthesize(piece, new SpeechSynthesisOptions
             {

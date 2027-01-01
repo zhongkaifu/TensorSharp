@@ -60,6 +60,10 @@ namespace TensorSharp.Models.Audio
         /// <summary>The speech's language code, or null.</summary>
         public string? Language { get; init; }
 
+        /// <summary>For <see cref="ISpeechOutputModel.SpeakText"/>: the language the conversation has been in, or null. It decides only where neither
+        /// <see cref="Language"/> nor the words do ("15.").</summary>
+        public string? LikelyLanguage { get; init; }
+
         /// <summary>The speech sampler's seed, or null for a random one.</summary>
         public uint? Seed { get; init; }
 

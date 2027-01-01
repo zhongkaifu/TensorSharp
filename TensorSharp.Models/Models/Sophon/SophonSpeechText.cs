@@ -8,6 +8,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
+using TensorSharp.Models.Audio;
 
 namespace TensorSharp.Models.Sophon
 {
@@ -49,6 +50,7 @@ namespace TensorSharp.Models.Sophon
         private readonly Func<string, List<int>> _encode;
         private readonly Func<List<int>, string> _decode;
         private readonly SophonSegments _segments;
+        private readonly SpokenNumbers _numbers;
         private readonly Dictionary<int, string> _pieces = new();
         private readonly List<Passage> _passages = new() { new Passage() };
         private readonly List<int> _tokens = new();
@@ -66,11 +68,13 @@ namespace TensorSharp.Models.Sophon
             public int Spoken;
         }
 
-        public SophonSpeechText(Func<string, List<int>> encode, Func<List<int>, string> decode, SophonSegments segments = null)
+        /// <param name="language">The language the text is meant to be in, or null.</param>
+        public SophonSpeechText(Func<string, List<int>> encode, Func<List<int>, string> decode, SophonSegments segments = null, string language = null)
         {
             _encode = encode;
             _decode = decode;
             _segments = segments ?? SophonSegments.Flash;
+            _numbers = new SpokenNumbers(language);
         }
 
         /// <summary>The segment's tokens that no later text can change.</summary>
@@ -121,13 +125,13 @@ namespace TensorSharp.Models.Sophon
             if (SegmentEnded || _tokens.Count == 0)
             {
                 // Between two segments: the text goes on behind the last one, or anew where that had taken more than is kept.
-                if (BpeTokenizer.NormalizeNfc(Speakable(kept, final: false)).Length >= last.Spoken) return;
+                if (Words(kept, final: true).Length >= last.Spoken) return;
                 last.Text.Clear();
                 last.Spoken = 0;
                 return;
             }
             List<int> ids = TokensOf(last, out _);
-            if (ids.Count > _tokens.Count) return;
+            if (ids.Count > _tokens.Count || HoldsNumber(kept)) return;
             last.Text.Clear();
             last.Spoken = 0;
             SegmentEnded = true;
@@ -169,7 +173,7 @@ namespace TensorSharp.Models.Sophon
             if (SegmentEnded || _tokens.Count == 0 || _passages.Count != 1 || _passages[0].Ended) return;
             Passage passage = _passages[0];
             string text = passage.Text.ToString();
-            if (Speakable(text + "a", final: false).Length > Speakable(text, final: false).Length) return;
+            if (Speakable(text + "a", final: false).Length > Speakable(text, final: false).Length || HoldsNumber(text)) return;
             List<int> ids = TokensOf(passage, out _);
             while (ids.Count > _tokens.Count && string.IsNullOrWhiteSpace(Piece(ids[^1]))) ids.RemoveAt(ids.Count - 1);
             for (int i = _tokens.Count; i < ids.Count; i++) _tokens.Add(ids[i]);
@@ -189,7 +193,7 @@ namespace TensorSharp.Models.Sophon
         /// <summary>The tokens of what is still to be spoken of <paramref name="passage"/>, those handed out first.</summary>
         private List<int> TokensOf(Passage passage, out string speakable)
         {
-            speakable = passage.Speakable ?? BpeTokenizer.NormalizeNfc(Speakable(passage.Text.ToString(), passage.Ended));
+            speakable = passage.Speakable ?? Words(passage.Text.ToString(), passage.Ended);
             if (passage.Ended) passage.Speakable = speakable;
             int from = Math.Min(passage.Spoken, speakable.Length);
             while (from < speakable.Length && char.IsWhiteSpace(speakable[from])) from++;
@@ -204,6 +208,20 @@ namespace TensorSharp.Models.Sophon
             ids = new List<int>(_tokens);
             if (speakable.Length > spoken) ids.AddRange(_encode(speakable[spoken..]));
             return ids;
+        }
+
+        /// <summary>
+        /// What the talker is given of <paramref name="text"/>: its speakable part with the numbers in words (<see cref="SpokenNumbers"/>). After digits it often
+        /// talks on: "15减7等于8。" got 7 to 10 s of more speech in a quarter of its voices, "12 minus 5 plus 8 is 15." in one of sixteen; none of 560 did with the same numbers
+        /// in words.
+        /// </summary>
+        private string Words(string text, bool final) => BpeTokenizer.NormalizeNfc(_numbers.Read(Speakable(text, final), final));
+
+        /// <summary>The text ends with a number that waits for what follows it.</summary>
+        private bool HoldsNumber(string text)
+        {
+            _numbers.Read(Speakable(text, final: false), final: false, out bool holds);
+            return holds;
         }
 
         private static bool HasSomethingToSay(string text) => text.Any(char.IsLetterOrDigit);

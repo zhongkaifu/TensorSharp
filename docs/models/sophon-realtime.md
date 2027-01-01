@@ -216,6 +216,9 @@ The model has no engine of its own:
 - `SophonSpeaker` works in rounds. A round takes every reply that has text one 80 ms frame further: a step of the
   talker, the predictor's 15 codes, the codec. While the thinker writes, its steps and the rounds take turns on the
   device, so a reply is spoken while it is written, and several conversations share each round.
+- The talker gets the numbers of Chinese and English texts in words (`SpokenNumbers`); what the client reads keeps its
+  digits. After digits the talker sometimes goes on past its last word, for up to 15 s: v2's in 64 of 720 readings of
+  nine short sums, and in 1 of 2,240 once the numbers were words.
 - The server builds the programs of the ear and the talker once it has been idle for 2 s after its port opened, so
   the first conversation need not wait for them.
 

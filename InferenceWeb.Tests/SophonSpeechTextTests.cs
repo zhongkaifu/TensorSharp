@@ -106,9 +106,9 @@ public sealed class SophonSpeechTextTests
         // 25 s of speech are past in the twelfth sentence.
         string[] segments = Segments(string.Concat(Enumerable.Repeat(Sentence, 30)));
         Assert.Equal(new[] { 12 * 11, 12 * 11, 6 * 11 }, segments.Select(s => s.Length));
-        // English words take 0.4 s: the 63rd is at 25.2 s. "3.5" ends no sentence.
-        string words = string.Join(' ', Enumerable.Repeat("word", 64)) + " is 3.5 now. And this follows.";
-        Assert.Equal(new[] { words[..(words.IndexOf("now.", StringComparison.Ordinal) + 4)], "And this follows." }, Segments(words));
+        // Words take 0.4 s: the 63rd is at 25.2 s. "3.5" ends no sentence. (German numbers are not put into words.)
+        string words = string.Join(' ', Enumerable.Repeat("Wort", 64)) + " ist 3.5 nun. Und dies folgt.";
+        Assert.Equal(new[] { words[..(words.IndexOf("nun.", StringComparison.Ordinal) + 4)], "Und dies folgt." }, Segments(words));
     }
 
     [Fact]
@@ -130,8 +130,8 @@ public sealed class SophonSpeechTextTests
         string clause = "这是一个很长的句子，";
         Assert.Equal(new[] { 150, 50 }, Segments(string.Concat(Enumerable.Repeat(clause, 20)), segments: SophonSegments.V2).Select(s => s.Length));
         // "1,000" and "3.5" end nothing; a comma with a space after it does.
-        string words = new string('a', 149) + " 1,000 or 3.5 of them, and no more.";
-        Assert.Equal(new[] { words[..(words.IndexOf("them,", StringComparison.Ordinal) + 5)], "and no more." }, Segments(words, segments: SophonSegments.V2));
+        string words = new string('a', 149) + " 1,000 oder 3.5 davon, und nicht mehr.";
+        Assert.Equal(new[] { words[..(words.IndexOf("davon,", StringComparison.Ordinal) + 6)], "und nicht mehr." }, Segments(words, segments: SophonSegments.V2));
         // Without any end near, twice as far.
         Assert.Equal(new[] { 300, 100 }, Segments(new string('天', 400), segments: SophonSegments.V2).Select(s => s.Length));
 
@@ -199,6 +199,34 @@ public sealed class SophonSpeechTextTests
         speech.Update();
         Assert.Equal("晴天。", Decode(speech.Tokens.ToList()));
         Assert.True(speech.Finished);
+    }
+
+    /// <summary>The talker gets numbers in words, each once it is known to be whole. Waiting for that is no reason to end the words before it, and text that is
+    /// taken back behind it takes nothing of it away.</summary>
+    [Fact]
+    public void NumbersComeInWords()
+    {
+        var speech = new SophonSpeechText(Encode, Decode);
+        speech.Append("一共是15");
+        speech.Update();
+        Assert.Equal("一共", Decode(speech.Tokens.ToList()));
+        speech.EndBeforeAside();
+        Assert.False(speech.SegmentEnded);
+        speech.Append(",6");
+        speech.Append("96元。");
+        speech.Append("不对");
+        speech.Update();
+        Assert.Equal("一共是一万五千六百九十六元。不", Decode(speech.Tokens.ToList()));
+
+        speech = new SophonSpeechText(Encode, Decode);
+        speech.Append("一共是15");
+        speech.Append("，不对");
+        speech.Retract("，不对");
+        speech.Append("个。");
+        speech.Complete();
+        speech.Update();
+        Assert.Equal("一共是十五个。", Decode(speech.Tokens.ToList()));
+        Assert.Equal(new[] { "It costs one thousand two hundred thirty-four now." }, Segments("It costs 1,234 now.", () => 1));
     }
 
     /// <summary>The voice has nothing left to say while something is written that it does not: the words before that are said to their end, and the text goes on

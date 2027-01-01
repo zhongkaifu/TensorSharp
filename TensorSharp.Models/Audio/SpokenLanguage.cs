@@ -35,6 +35,15 @@ namespace TensorSharp.Models.Audio
             "any", "every", "old", "one", "two", "today", "tomorrow",
         };
 
+        // Common words of those five that are none in English.
+        private static readonly HashSet<string> s_others = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "der", "das", "und", "ist", "nicht", "ein", "eine", "einen", "ich", "sie", "wir", "mit", "zu", "auf", "es", "gibt", "sind", "haben", "kann", "wie", "oder",
+            "auch", "noch", "uhr", "le", "la", "les", "un", "une", "est", "et", "il", "elle", "vous", "nous", "je", "du", "des", "que", "qui", "dans", "avec", "pas", "sont",
+            "ce", "cette", "de", "el", "los", "las", "por", "para", "con", "una", "del", "hay", "tiene", "como", "muy", "os", "um", "uma", "em", "tem", "ele", "ela", "lo",
+            "gli", "di", "che", "sono", "della", "ci", "ho", "si", "non", "nel", "questo",
+        };
+
         [GeneratedRegex(@"[A-Za-zÀ-ɏ]+")]
         private static partial Regex LatinWord();
 
@@ -58,6 +67,12 @@ namespace TensorSharp.Models.Audio
             return Lfm3SpeechPrompt.LanguageOfText(text)
                 ?? (EnglishI().IsMatch(text) || LatinWord().Matches(text).Any(word => s_english.Contains(word.Value)) ? "en" : null);
         }
+
+        /// <summary>Whether <paramref name="text"/>, in Latin letters, is in another language than English for all it tells: one with accents, or with a common word of
+        /// German, French, Spanish, Italian or Portuguese. An English word in it counts for more.</summary>
+        public static bool IsAnother(string text)
+            => Of(text) != "en" && (text.Any(c => c is >= 'À' and <= 'ɏ' and not ('×' or '÷'))
+                || LatinWord().Matches(text).Any(word => s_others.Contains(word.Value) && word.ValueSpan.ContainsAnyInRange('a', 'z')));
 
         /// <summary>Of what somebody said, the newest first, the first words that tell their language, else the first of all, or null.</summary>
         public static string Telling(IEnumerable<string> said)

@@ -186,6 +186,7 @@ namespace TensorSharp.Models.Sophon
             {
                 Voice = language => cloned ?? VoiceVector(voice, language),
                 Language = options.Language,
+                LikelyLanguage = options.LikelyLanguage,
                 Temperature = temperature,
                 Seed = options.Seed is uint seed ? (int)(seed & int.MaxValue) : RandomNumberGenerator.GetInt32(int.MaxValue),
                 MaxLeadSeconds = options.MaxLeadSeconds,

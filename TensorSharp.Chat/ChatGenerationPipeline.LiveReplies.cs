@@ -87,7 +87,8 @@ namespace TensorSharp.Server
                     ?? $"The loaded model ({model.Config.Architecture}) has no speech output.");
             var speech = new SpeechReplyOptions
             {
-                Voice = request.Voice, Language = request.Language, Seed = request.SpeechSeed, Temperature = request.SpeechTemperature,
+                Voice = request.Voice, Language = request.Language, LikelyLanguage = request.LikelyLanguage, Seed = request.SpeechSeed,
+                Temperature = request.SpeechTemperature,
             };
             if (thought != null || mayThink)
                 return ThoughtfulReplyStreamAsync(session, request, maxTokens, model, policy, speaker, speech, mayThink ? Words : null, cancellationToken);
