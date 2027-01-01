@@ -517,6 +517,41 @@
     });
   }
 
+  /**
+   * How far the agent is in a turn, as it would say it itself. The page gives it each frame of the turn (/api/chat): take(frame). A voice that read the agent's
+   * thoughts instead took for done what those only meant to do.
+   */
+  function progress() {
+    const thinks = 'thinking about the next step, and nothing is running', steps = [];
+    let detail = '', doing = thinks, text = 0;
+    const named = (tool, what) => String(tool || 'a tool').replace(/^mcp__/, '').replace(/_+/g, ' ') + (what ? ': ' + (what.length > 100 ? what.slice(0, 100) + ' …' : what) : '');
+    return {
+      take(f) {
+        const phase = f.tool_progress;
+        text = f.token ? text + f.token.length : 0;
+        if (phase === 'running') {
+          const s = Math.round(f.seconds || 0);
+          detail = f.detail || detail;
+          doing = `running this, for ${s < 100 ? s + ' seconds' : Math.round(s / 60) + ' minutes'} so far, and waiting for it to end: ${named(f.tool, detail)}`;
+        } else if (phase === 'writing') doing = 'preparing the next step, which has not begun: ' + named(f.tool);
+        else if (phase || f.thinking) doing = thinks;
+        // A few words may be a note before the next step.
+        else if (f.token) doing = text > 150 ? 'writing my answer: I have all that I need for it' : thinks;
+        // (/root is the agent itself: others may work for it.)
+        if (f.skill_step && (!f.agent_id || f.agent_id === '/root')) {
+          const line = named(f.skill_step, detail || f.detail) + (f.ok === false ? ' (failed)' : ''), last = steps[steps.length - 1];
+          if (last && last.line === line) last.times++; else steps.push({ line, times: 1 });
+          detail = '';
+        }
+        if (phase && phase !== 'running') detail = '';
+      },
+      told() {
+        const last = steps.slice(-10).map(({ line, times }) => times > 1 ? `${line} (${times} times)` : line);
+        return { done: (steps.length > last.length ? '…; ' : '') + (last.join('; ') || 'nothing yet'), now: doing };
+      }
+    };
+  }
+
   let calling = null;
 
   /**
@@ -527,14 +562,15 @@
    *   choices()             what /api/voice/call is to know: the chat's skills and MCP servers, and the voice
    *   history()             the chat's messages, [{ role, content, call }]
    *   caption(role)         begins a message of the call; its set(text, whole) is called as the words come, last with none if there were none
-   *   working()             the turn that the agent is in, whoever began it, or null: { asked, request, since, session, finished }: the message it answers, that in
-   *                         words, when it began (Date.now()), its chat's session, and what it comes to: a promise of { answer }, { error } or { stopped }
+   *   working()             the turn that the agent is in, whoever began it, or null: { asked, request, since, session, progress, finished }: the message it
+   *                         answers, that in words, when it began (Date.now()), its chat's session, how far it is (progress), and what it comes to: a promise of
+   *                         { answer }, { error } or { stopped }
    *   show(request, message)  what the agent is asked for stands in the chat from now on: as a new message, or as `message`, which say() was given. Returns it, or
    *                         null if the chat is gone
    *   ask(message)          has the agent answer such a message, now that it is free
    *   told(turn, message)   ... or it has read it in the turn it was in: the answer of that is one to it too
    *   stop()                stops the agent
-   *   doing(), notes()      what the agent is doing, in words; what it has written while it thought about it, or '' once it writes its answer
+   *   doing()               what the agent is doing, as the chat shows it
    *   unheard(messages)     nobody has answered these, which say() was given: they are messages to the agent like any other
    *   note(text)            tells the user something about the call
    *   changed(on, error)    the call has begun, or ended: because of an error, or null
@@ -733,7 +769,7 @@
 
     // ---- the agent
 
-    const doing = () => fill(texts.working, { seconds: Math.round(now() - agent.began), doing: page.doing() || agent.turn.request, notes: page.notes().trim().slice(-600) || '(none)' });
+    const doing = () => fill(texts.working, agent.turn.progress.told());
 
     /** A function's call and its result, as if the voice had made it: that is how it learns what happens outside of the call. */
     function called(name, given, output) {
@@ -909,5 +945,5 @@
     return calling;
   }
 
-  window.TensorSharpVoice = Object.freeze({ voices, call, icon });
+  window.TensorSharpVoice = Object.freeze({ voices, call, progress, icon });
 })();

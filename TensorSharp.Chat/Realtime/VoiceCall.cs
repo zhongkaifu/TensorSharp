@@ -201,7 +201,7 @@ namespace TensorSharp.Server.Realtime
         private static partial Regex Spaces();
 
         /// <summary>What the texts below have the page put in.</summary>
-        private const string Answer = "{answer}", Seconds = "{seconds}", Doing = "{doing}", Notes = "{notes}", Request = "{request}", Words = "{words}";
+        private const string Answer = "{answer}", Done = "{done}", Now = "{now}", Request = "{request}", Words = "{words}";
 
         /// <summary>What the results of the voice's functions are, and what the agent at work is told (<c>addition</c>). The page puts in what stands
         /// in braces.</summary>
@@ -211,11 +211,9 @@ namespace TensorSharp.Server.Realtime
             started = "The agent has begun. Its answer will come later. Go on talking with the user meanwhile.",
             added = "The agent was at work and has been told. Its answer will come later. Go on talking with the user meanwhile.",
             working = $"""
-                The agent is still working, for {Seconds} seconds now, and has no result yet. What it is doing: {Doing}. The end of its notes to itself:
+                The agent is still at work and says: "I am not finished. So far I have done this: {Done}. Now I am {Now}."
 
-                {Notes}
-
-                Tell the user in one very short sentence what it is doing, and nothing of what it has found: that is not certain yet. You will be told when it has finished: do not call {Check} for that.
+                Pass that on to the user in one very short sentence, and add nothing to it. You will be told when it has finished.
                 """,
             idle = "The agent is not working on anything.",
             stopped = "The agent has stopped. What it had written is in the chat.",

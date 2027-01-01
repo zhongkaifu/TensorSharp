@@ -9,7 +9,7 @@ import vm from 'node:vm';
 const source = readFileSync(new URL('../../TensorSharp.Chat/WebUi/voice.js', import.meta.url), 'utf8');
 
 const TEXTS = {
-  addition: '{request} (in their words: {words})', started: 'STARTED', added: 'ADDED', working: 'WORKING {seconds} s on {doing}: {notes}',
+  addition: '{request} (in their words: {words})', started: 'STARTED', added: 'ADDED', working: 'WORKING {now} AFTER {done}',
   idle: 'IDLE', stopped: 'STOPPED', finished: 'FINISHED {answer}', failed: 'FAILED {answer}',
 };
 
@@ -69,7 +69,7 @@ function phone({ app = false, listens = () => null, connects = () => true, sees 
     /** The agent begins a turn, and ends it. */
     begins(message) {
       if (!history.includes(message)) history.push(message);
-      const turn = it.turn = { asked: message, request: message.content, since: clock.now, session: 'chat-1' };
+      const turn = it.turn = { asked: message, request: message.content, since: clock.now, session: 'chat-1', progress: context.window.TensorSharpVoice.progress() };
       turn.finished = new Promise(resolve => { turn.end = async outcome => { if (it.turn === turn) it.turn = null; resolve(outcome); await settle(); }; });
       return turn;
     },
@@ -146,7 +146,7 @@ function phone({ app = false, listens = () => null, connects = () => true, sees 
       history.push(message);
       return { set(text, whole) { message.content = text; if (whole && !text) history.splice(history.indexOf(message), 1); } };
     },
-    working: () => it.turn, doing: () => '', notes: () => '',
+    working: () => it.turn, doing: () => '',
     show(request, message) {
       if (message) message.call = 'task'; else history.push(message = { role: 'user', content: request, call: 'task' });
       return message;
@@ -184,7 +184,7 @@ test('a turn that runs when the call begins is its agent: the voice knows of it,
   assert.equal(ui.work, 'Agent: Compare the flights to Rome');
 
   await ui.calls('check_agent');
-  assert.match(ui.outputs.at(-1), /^WORKING 30 s on Compare the flights to Rome/);
+  assert.equal(ui.outputs.at(-1), 'WORKING thinking about the next step, and nothing is running AFTER nothing yet');
   await ui.calls('ask_agent', { request: 'Trains as well' });
   assert.equal(ui.outputs.at(-1), 'ADDED');
   assert.equal(ui.added.length, 1);
@@ -199,6 +199,29 @@ test('a turn that runs when the call begins is its agent: the voice knows of it,
   assert.equal(ui.said.at(-1).type, 'response.create');
   await ui.calls('check_agent');
   assert.equal(ui.outputs.at(-1), 'IDLE');
+});
+
+test('the voice is told what the agent has done and is doing, and not what it thinks or only writes: it takes that for done', async () => {
+  const ui = phone(), turn = ui.begins({ role: 'user', content: 'Count to 300 in a script' });
+  await ui.starts();
+  const told = async (...frames) => { frames.forEach(turn.progress.take); await ui.calls('check_agent'); return ui.outputs.at(-1).slice('WORKING '.length); };
+  const ended = (tool, step = {}) => [{ skill_step: tool, agent_id: '/root', ok: true, ...step }, { tool_progress: 'finished', tool }];
+  const thinks = 'thinking about the next step, and nothing is running', writes = 'preparing the next step, which has not begun: ';
+  assert.equal(await told({ thinking: 'I write count.py. The script is written. Now I run it.' }), `${thinks} AFTER nothing yet`);
+  assert.equal(await told({ tool_progress: 'writing', tool: 'write_file', text: '{"path":"count.py"' }), `${writes}write file AFTER nothing yet`);
+  assert.equal(await told({ tool_progress: 'running', tool: 'write_file', detail: 'count.py', seconds: 0 }, ...ended('write_file')), `${thinks} AFTER write file: count.py`);
+  const counts = { tool_progress: 'running', tool: 'shell', detail: 'python count.py', seconds: 0 };
+  assert.equal(await told(counts, { ...counts, detail: null, seconds: 17.8 }), 'running this, for 18 seconds so far, and waiting for it to end: shell: python count.py AFTER write file: count.py');
+  assert.match(await told({ ...counts, detail: null, seconds: 290 }), /^running this, for 5 minutes so far/);
+  assert.equal(await told({ skill_step: 'read_file', agent_id: '/root/helper', ok: true }, ...ended('shell', { ok: false })), `${thinks} AFTER write file: count.py; shell: python count.py (failed)`);
+  const clicks = { tool_progress: 'running', tool: 'mcp__computer__click', detail: null };
+  assert.match(await told(clicks, ...ended('mcp__computer__click'), clicks, ...ended('mcp__computer__click')), /\(failed\); computer click \(2 times\)$/, 'the last command is not theirs');
+  assert.match(await told({ token: "I'll count them now." }), /^thinking/, 'it may be a note before the next step');
+  assert.match(await told(...Array(40).fill({ token: ' more' })), /^writing my answer/);
+  for (let i = 0; i < 30; i++) ended('read_file', { detail: `${i}.txt` }).forEach(turn.progress.take);
+  const steps = (await told()).split(' AFTER ')[1].split('; ');
+  assert.deepEqual([steps.length, steps[0], steps[1], steps.at(-1)], [11, '…', 'read file: 20.txt', 'read file: 29.txt']);
+  assert.ok((await told({ tool_progress: 'running', tool: 'skills_run', detail: 'x'.repeat(5000) })).length < 600);
 });
 
 test('what an earlier call has asked for is told to the voice as such, and it can stop it', async () => {

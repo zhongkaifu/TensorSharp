@@ -2080,6 +2080,10 @@ curl -X POST http://localhost:5000/api/voice/call \
   说过什么（最后约 3000 个字母，一个汉字算三个）。如果把聊天的消息当作它自己的话，它会从中学到只说“已经做好了”，却不让任何人去做。
 - 模型调用 `ask_agent` 时，用 `agent.started` 作答，并以用户的名义把请求发给 `/api/chat`，该消息带 `"call": "task"`。通话中说过的话带
   `"call": "said"`：智能体会把它们当作对话的记录，而不是自己说过的话。
+- 智能体工作期间，用 `agent.working` 回答 `check_agent`。`{done}` 是它已经做过的事，即它那一轮的各个 `skill_step` 帧，例如
+  `write file: count.py; shell: python count.py`，还没有时写 `nothing yet`。`{now}` 是它正在做什么：正在运行某个工具、已经运行了多久（`tool_progress` 的
+  `running` 帧），正在准备尚未开始的下一步（`writing`），正在思考、没有任何东西在运行，或者正在写回答。不要把智能体的 `thinking` 交给语音：
+  那样语音会把智能体打算做的事说成已经做好了。`/voice.js` 中的 `TensorSharpVoice.progress()` 可以从这些帧得到这两项。
 - 那一轮结束后，把智能体的回答交给语音：自己构造一个 `check_agent` 的 `function_call` 条目，再发送带 `agent.finished`（或 `agent.failed`）的
   `function_call_output`，然后发送 `response.create`。花括号中的词（例如 `{answer}`）由你填入。
 - 如果模型在语音对话中不调用函数，`agent` 为 `null`，会话中也就没有指令和函数。`sees` 说明它是否接受图片。

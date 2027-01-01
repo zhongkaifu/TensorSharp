@@ -1278,12 +1278,12 @@
   var here = { drafts: [] };
 
   /**
-   * The turn the agent is in, or null, as a call follows it: { asked, request, session, since, finished } (voice.js). It is the
+   * The turn the agent is in, or null, as a call follows it: { asked, request, session, since, progress, finished } (voice.js). It is the
    * same one until the agent has ended it, also while this page has lost the connection to it.
    */
   var agentTurn = null;
   function newTurn(asked, session, since) {
-    var turn = { asked: asked, request: asked ? displayText(asked.content) : '', session: session, since: since };
+    var turn = { asked: asked, request: asked ? displayText(asked.content) : '', session: session, since: since, progress: window.TensorSharpVoice.progress() };
     turn.finished = new Promise(function (resolve) { turn.end = resolve; });
     return turn;
   }
@@ -1438,11 +1438,6 @@
       // (The next message is a new one, not guidance for the turn that was stopped.)
       stop: function () { stop(); state.interrupted = false; },
       doing: function () { return activityLabel.textContent; },
-      // (No label: it writes its answer.)
-      notes: function () {
-        var thoughts = activityLabel.textContent && state.liveView && state.liveView.turn.querySelector('.think .body');
-        return thoughts ? thoughts.textContent : '';
-      },
       unheard: function (messages) {
         var left = away();
         messages.forEach(function (message) { markCall(message, null); });
@@ -2893,6 +2888,7 @@
    */
   function liveView() {
     var live = state.liveView;
+    if (agentTurn) agentTurn.progress = window.TensorSharpVoice.progress();
     if (live && live.turn.parentNode) {
       live.bubble.innerHTML = '';
       live.answerSoFar = '';
@@ -3332,6 +3328,7 @@
         if (!restartsSaid[restartKey]) { restartsSaid[restartKey] = true; notice(String(f.restart)); }
         progress(typeof f.replace === 'string' ? t('page.activity.startingAgain') : t('page.activity.carryingOn'));
       }
+      if (agentTurn) agentTurn.progress.take(f);
       // Before trace(): the host's record of the call arrives just ahead of the
       // tool's `finished`, and it is what makes that line name a skill instead of
       // a category.

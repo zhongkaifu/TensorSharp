@@ -26,6 +26,7 @@ public sealed partial class WebUiPageTests
         document.getElementById('text').value = '';
         var phone = { said: [], unheard: [], hungUp: 0 };
         window.TensorSharpVoice = {
+          progress: window.TensorSharpVoice.progress,
           icon: function (button) { button.appendChild(document.createElement('span')); },
           voices: function () {},
           call: function (page) {
@@ -203,6 +204,33 @@ public sealed partial class WebUiPageTests
         string hello = reopened ? """["user","said","Hello?"],""" : "";
         Assert.Equal("""[["user",null,"When is the train?"],["assistant",null,"At ten."],""" + hello + """["assistant","said","I am looking."]]""", result.GetProperty("history").GetRawText());
         Assert.Equal(["|When is the train?", "|At ten.", .. reopened ? ["call-said|Hello?"] : Array.Empty<string>(), "call-said|I am looking."], Strings(result, "shown"));
+    }
+
+    /// <summary>The call knows which steps the agent has taken, and each once: who comes back to a turn gets all of its frames again.</summary>
+    [WebJavaScriptFact]
+    public void ACallKnowsTheStepsThatTheAgentHasTaken()
+    {
+        JsonElement result = Run(CalledModel + $$"""
+            var written = [{ tool_progress: 'writing', tool: 'write_file', text: '{' }, { tool_progress: 'running', tool: 'write_file', detail: 'count.py' },
+                           { skill_step: 'write_file', agent_id: '/root', ok: true }, { tool_progress: 'finished', tool: 'write_file' }];
+            var run = [{ tool_progress: 'running', tool: 'shell', detail: 'python count.py' }, { skill_step: 'read_file', agent_id: '/root/helper', ok: true },
+                       { skill_step: 'shell', agent_id: '/root', ok: false }, { tool_progress: 'finished', tool: 'shell' }];
+            R['/api/chat'] = { __status: 200, headers: { {{TurnHeader}} }, body: { __sse: written, __then: 'hang' } };
+            R['/api/agent/turns'] = { turn: { id: 't1', running: true } };
+            R['/api/agent/turns/t1'] = { __sse: written.concat(run, [{ token: 'It failed.' }, { done: true, truncated: false }]) };
+            """, """
+            window.TensorAgent.__testing.streamTrustMs(50);
+            window.TensorAgent.__testing.watchdogMs(60);
+            pickUp();
+            var over = ask('Count to 300 in a script.'), turn = phone.page.working(), early;
+            return settle(5).then(function () { early = turn.progress.told().done; return over; }).then(function (outcome) {
+              return { early: early, done: turn.progress.told().done, outcome: outcome, attaches: __page.requests('/api/agent/turns/t1').length };
+            });
+            """);
+        Assert.Equal("write file: count.py", result.GetProperty("early").GetString());
+        Assert.Equal(1, result.GetProperty("attaches").GetInt32());
+        Assert.Equal("write file: count.py; shell: python count.py (failed)", result.GetProperty("done").GetString());
+        Assert.Equal("""{"answer":"It failed."}""", result.GetProperty("outcome").GetRawText());
     }
 
     /// <summary>What the agent has read while it worked stands before its answer; what it has not is its next task, which is not lost when the call ends before.</summary>
