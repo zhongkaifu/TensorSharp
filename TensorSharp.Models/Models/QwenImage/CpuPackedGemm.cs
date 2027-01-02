@@ -29,6 +29,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 using TensorSharp.Cpu;
+using TensorSharp.Runtime;
 
 namespace TensorSharp.Models.QwenImage
 {
@@ -542,8 +543,7 @@ namespace TensorSharp.Models.QwenImage
             x0a.Store(c0); x0b.Store(c0 + 8); x1a.Store(c1); x1b.Store(c1 + 8); x2a.Store(c2); x2b.Store(c2 + 8);
         }
 
-        // Portable (SSE / AdvSimd). MultiplyAddEstimate is a fused FMA where the hardware has
-        // one and a separate multiply + add otherwise.
+        // Portable (SSE / AdvSimd): a fused FMA where the hardware has one and a separate multiply + add otherwise.
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         private static void Kernel4x8(float* a, float* b, int kc, float* c, long ldc)
         {
@@ -556,13 +556,13 @@ namespace TensorSharp.Models.QwenImage
             {
                 Vector128<float> b0 = Vector128.Load(b), b1 = Vector128.Load(b + 4);
                 Vector128<float> av = Vector128.Create(a[0]);
-                x0a = Vector128.MultiplyAddEstimate(av, b0, x0a); x0b = Vector128.MultiplyAddEstimate(av, b1, x0b);
+                x0a = Fused.MultiplyAdd(av, b0, x0a); x0b = Fused.MultiplyAdd(av, b1, x0b);
                 av = Vector128.Create(a[1]);
-                x1a = Vector128.MultiplyAddEstimate(av, b0, x1a); x1b = Vector128.MultiplyAddEstimate(av, b1, x1b);
+                x1a = Fused.MultiplyAdd(av, b0, x1a); x1b = Fused.MultiplyAdd(av, b1, x1b);
                 av = Vector128.Create(a[2]);
-                x2a = Vector128.MultiplyAddEstimate(av, b0, x2a); x2b = Vector128.MultiplyAddEstimate(av, b1, x2b);
+                x2a = Fused.MultiplyAdd(av, b0, x2a); x2b = Fused.MultiplyAdd(av, b1, x2b);
                 av = Vector128.Create(a[3]);
-                x3a = Vector128.MultiplyAddEstimate(av, b0, x3a); x3b = Vector128.MultiplyAddEstimate(av, b1, x3b);
+                x3a = Fused.MultiplyAdd(av, b0, x3a); x3b = Fused.MultiplyAdd(av, b1, x3b);
                 a += 4; b += 8;
             }
             x0a.Store(c0); x0b.Store(c0 + 4); x1a.Store(c1); x1b.Store(c1 + 4);
