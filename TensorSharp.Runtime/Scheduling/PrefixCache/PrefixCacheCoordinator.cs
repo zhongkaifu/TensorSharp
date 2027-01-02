@@ -1738,7 +1738,7 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
 
     private void StartSave(UnsavedCheckpoint checkpoint)
     {
-        if (!AsyncCheckpointSaves || checkpoint.EstimatedBytes > Array.MaxLength)
+        if (!SavesInBackground || checkpoint.EstimatedBytes > Array.MaxLength)
         {
             SaveInline(checkpoint);
             return;
@@ -1797,6 +1797,7 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
     // Background checkpoint file writes, in submission order. Only on hosts with
     // memory to spare for one serialized checkpoint per pending write.
     private System.Threading.Tasks.Task _pendingSave = System.Threading.Tasks.Task.CompletedTask;
+    internal bool SavesInBackground { get; set; } = AsyncCheckpointSaves;
     private static readonly bool AsyncCheckpointSaves =
         Environment.GetEnvironmentVariable("TS_PREFIX_ASYNC_SAVE") != "0"
         && GC.GetGCMemoryInfo().TotalAvailableMemoryBytes >= (32L << 30);

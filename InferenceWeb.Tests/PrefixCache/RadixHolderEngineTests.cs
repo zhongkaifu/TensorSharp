@@ -323,11 +323,13 @@ public partial class RadixHolderEngineTests
     }
 
     /// <summary>A host prepares several things that live conversations begin with on a machine that is short of memory: each goes for the next, and has its file
-    /// by then, whether the writing had begun (<paramref name="begun"/>) or not: the engine writes while no request runs. The conversations start from them.</summary>
+    /// by then, whether the writing had begun (<paramref name="begun"/>) or not: the engine writes while no request runs, piece by piece, or all at once where the
+    /// machine has no memory for a copy (<paramref name="atOnce"/>). The conversations start from them.</summary>
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task WhatLiveConversationsBeginWith_IsSavedBeforeItGoesForMemory(bool begun)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task WhatLiveConversationsBeginWith_IsSavedBeforeItGoesForMemory(bool begun, bool atOnce)
     {
         const int Common = 320, Shared = 340, Kinds = 3;
         SequenceState Read(string id, int kind, int time, int saved = 0) => new(id, Tokens(1, 95 + kind).Concat(Instructions(Common, time).Skip(1)).ToList(), 1, 8,
@@ -336,6 +338,7 @@ public partial class RadixHolderEngineTests
         var model = OracleFakes.R(8);
         var gate = new ComputeGate();
         using var engine = new InferenceEngine(model, Configuration()) { PrefixCheckpointStore = store, ComputeGate = gate };
+        engine.ExecutorForTests.RadixCache!.SavesInBackground = !atOnce;
         model.HostMemoryDeficitBytes = long.MaxValue / 4;
         SequenceState[] prepared = Enumerable.Range(0, Kinds).Select(kind => Read("prepared" + kind, kind, 101, saved: Common)).ToArray();
         if (begun)
