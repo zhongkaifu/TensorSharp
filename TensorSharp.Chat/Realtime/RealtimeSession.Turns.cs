@@ -31,6 +31,10 @@ namespace TensorSharp.Server.Realtime
         /// thing less to wait for.</summary>
         internal const double LanguageSpeech = 1.2;
 
+        /// <summary>While the user speaks, what they have said is written down after so many seconds of it, and then again after every so many more: less often where that
+        /// takes longer than two thirds of them.</summary>
+        internal const double WritesFirst = 1.0, WritesEvery = 0.6;
+
         /// <summary>The user goes on this soon after their turn seemed over: it was not, and the reply to its first part is void.</summary>
         private const double MergeWithin = 2.0;
 
@@ -45,10 +49,21 @@ namespace TensorSharp.Server.Realtime
         /// has told nothing more for so long.</summary>
         internal static readonly TimeSpan BeforeOptions = TimeSpan.FromSeconds(0.5), AfterOptions = TimeSpan.FromSeconds(0.1);
 
-        /// <summary>What the user said is written down once the reply is this many seconds of speech ahead of its listener, or has gone on for so long. A machine
-        /// that speaks little faster than they listen cannot do both during the reply's first words: they were heard with gaps.</summary>
+        /// <summary>What the user said is written down once the reply is this many seconds of speech ahead of its listener. A machine that speaks little faster than they
+        /// listen cannot do both: the voice would stand still within a word.</summary>
         internal const double WellAhead = 1.0;
-        internal static readonly TimeSpan WritesWithin = TimeSpan.FromSeconds(2.5);
+
+        /// <summary>... The little that is left of what was written down while they spoke, and a turn of no more seconds than that, with less.</summary>
+        internal const double LittleAhead = 0.4, LittleToWrite = 4.0;
+
+        /// <summary>Where the voice pauses by itself, as it does between two clauses, nobody hears that it stands still for so much longer.</summary>
+        internal const double Pausing = 0.08, Unheard = 0.3;
+
+        /// <summary>The voice never gets that far ahead where the device is slow: so long after its first sound nothing is waited for any more, and after half of that a
+        /// pause is enough for all of the turn. Nor is anything once the voice has stood still for a while: the model thinks, or works. Where no words are written while the user
+        /// speaks, the client has none yet, and waits half as long.</summary>
+        internal static readonly TimeSpan WritesWithin = TimeSpan.FromSeconds(5), StandsStill = TimeSpan.FromSeconds(0.5);
+        private TimeSpan Within => _model.WritesAlong ? WritesWithin : WritesWithin / 2;
 
         /// <summary>From the user's first sound to the moment it is known for speech, with the audio on its way to them.</summary>
         private const double Reaction = 0.25;
@@ -100,11 +115,37 @@ namespace TensorSharp.Server.Realtime
         // The conversation that the model was last asked to read ahead, and what stops it; and what puts off the next time (null: nothing is to be read).
         private string _read;
         private CancellationTokenSource _reading, _soon;
-        private readonly Queue<(Entry Question, RealtimeTranscription Options)> _toTranscribe = new();
+        private readonly List<(Entry Question, RealtimeTranscription Options)> _toTranscribe = new();
+
+        /// <summary>The user's words in a turn.</summary>
+        private sealed class Transcript
+        {
+            /// <summary>What was written down last, and the clip of that, where nothing else needs it.</summary>
+            public ISpokenWords Last;
+
+            public string Part;
+
+            public bool IsWriting;
+
+            /// <summary>How much of the turn that is, and how much more of it there is to be before it is done again (in seconds).</summary>
+            public int Until;
+
+            public double WritesAfter = WritesFirst;
+
+            /// <summary>The turn is over, and it has been written down to its end.</summary>
+            public bool Ends;
+
+            /// <summary>What the client was told of them, and that this was all.</summary>
+            public string Told = "";
+
+            public bool IsTold;
+        }
 
         /// <summary>What the user is saying.</summary>
         private sealed class Turn
         {
+            public Transcript Transcript { get; } = new();
+
             public string ItemId { get; } = NewId("item");
 
             /// <summary>The reply to what turned out to be this turn's first part, and that part.</summary>
@@ -213,6 +254,7 @@ namespace TensorSharp.Server.Realtime
                         break;
                 }
                 if (frame is SpeechFrame.Speech or SpeechFrame.Resumed && _turn is { Language: null } && _detector.SpeechSeconds >= LanguageSpeech) AskLanguage(_turn);
+                if (frame is SpeechFrame.Speech or SpeechFrame.Resumed && _turn != null) WriteAlong(_turn);
                 if (_turn != null && _framed > Samples(LongestTurn)) EndTurn();
             }
         }
@@ -560,6 +602,7 @@ namespace TensorSharp.Server.Realtime
                 Sound = turn.Before == null ? clip : WriteClip(Buffered(0, _framed), Rate),
                 Seconds = samples.Length / (double)Rate,
                 Language = turn.Language,
+                Transcript = turn.Transcript,
                 Time = turn.Time,
             };
         }
@@ -644,7 +687,8 @@ namespace TensorSharp.Server.Realtime
             _entries.Add(question);
             Emit(new RealtimeItemAdded(previous, question.Item));
             Emit(new RealtimeItemDone(previous, question.Item));
-            if (_options.Transcription is { } options) _toTranscribe.Enqueue((question, options));
+            if (_options.Transcription is { } options) _toTranscribe.Add((question, options));
+            else Unwanted(question.Transcript);
         }
 
         private void Commit()
@@ -694,6 +738,7 @@ namespace TensorSharp.Server.Realtime
             _detector.EndTurn();
             if (_turn == null) return;
             StopAsking(_turn);
+            Unwanted(_turn.Transcript);
             if (_turn.Merges is { } reply) SetAside(reply, false);
             _turn = null;
         }
@@ -731,28 +776,137 @@ namespace TensorSharp.Server.Realtime
 
         // ---- the user's words, where the client wants them
 
-        private void TranscribeWaiting()
+        /// <summary>Write down what the user has said so far, while they go on and nobody waits for the model: the client shows it as they speak.</summary>
+        private void WriteAlong(Turn turn)
         {
-            while (_toTranscribe.TryDequeue(out (Entry Question, RealtimeTranscription Options) next)) Transcribe(next.Question, next.Options);
+            if (!_model.WritesAlong || _options.Transcription is not { } options || !Live || _active != null || _waiting.Count > 0 || _reading != null) return;
+            Transcript said = turn.Transcript;
+            if (said.IsWriting || _framed - Math.Max(said.Until, turn.LeadIn) < Samples(said.WritesAfter)) return;
+            said.Until = _framed;
+            WriteOn(turn.ItemId, said, WriteClip(Buffered(0, _framed), Rate), options);
         }
 
-        /// <summary>... at the latest a while after a reply's first sound.</summary>
+        /// <summary>Have more of a turn written down, from the words on that are certain.</summary>
+        private void WriteOn(string item, Transcript said, string clip, RealtimeTranscription options)
+        {
+            long began = _time.GetTimestamp();
+            bool ends = said.Ends;
+            ISpokenWords words = _model.WriteAlong(clip, said.Last, options, LikelyLanguage, ends);
+            ForgetPart(said);
+            said.Last = words;
+            said.IsWriting = true;
+            if (!ends) said.Part = clip;
+            Start(async () =>
+            {
+                try
+                {
+                    var text = new StringBuilder();
+                    await foreach (string piece in words.ReadAsync(_ending.Token).ConfigureAwait(false))
+                    {
+                        string all = text.Append(piece).ToString();
+                        if (ends) Post(() => Tell(item, said, all));
+                    }
+                }
+                catch (Exception)
+                {
+                    // (It was stopped; or what goes wrong is told when all of them are written down.)
+                }
+                Post(() =>
+                {
+                    if (said.Last != words) return;
+                    double took = _time.GetElapsedTime(began).TotalSeconds;
+                    said.IsWriting = false;
+                    said.WritesAfter = Math.Max(WritesEvery, 1.5 * took);
+                    if (!ends) Tell(item, said, words.Certain);
+                    if (_logger.IsEnabled(LogLevel.Debug))
+                        _logger.LogDebug("realtime {SessionId}: what the user says was written down {Until} within {Took:F2}s, {Told} letters of it are told", Id,
+                            ends ? "to its end" : FormattableString.Invariant($"until {said.Until / (double)Rate:F1}s"), took, said.Told.Length);
+                });
+            });
+        }
+
+        /// <summary>The client is told no more of a turn's words.</summary>
+        private void Unwanted(Transcript said)
+        {
+            if (said == null) return;
+            said.IsTold = true;
+            ForgetPart(said);
+        }
+
+        private void ForgetPart(Transcript said)
+        {
+            if (said?.Part is not { } part) return;
+            said.Part = null;
+            said.Last.Stop();
+            _model.Forget(part);
+            DeleteClip(part);
+        }
+
+        /// <summary>Tell more of the user's words, where they go on from those the client has. (What those should have been it is told in the end.)</summary>
+        private void Tell(string item, Transcript said, string words)
+        {
+            if (said.IsTold || words.Length <= said.Told.Length || !words.StartsWith(said.Told, StringComparison.Ordinal)) return;
+            Emit(new RealtimeTranscriptDelta(item, words[said.Told.Length..]));
+            said.Told = words;
+        }
+
+        /// <summary>Write down what was said, where a reply's voice can do without the device for so many seconds: what is left of words that were written down as they were
+        /// spoken, and then, where it has nothing else to do at the same time, all of them anew. (The model makes more of a whole sentence than of its
+        /// beginning: <see cref="SpokenWords.Sure"/>.)</summary>
+        /// <param name="enough">With so many seconds all of them are.</param>
+        private void TranscribeWaiting(double ahead = double.PositiveInfinity, double enough = WellAhead)
+        {
+            _toTranscribe.RemoveAll(next =>
+            {
+                (Entry question, RealtimeTranscription options) = next;
+                Transcript said = question.Transcript;
+                if (!said.Ends && ahead >= LittleAhead && _model.WritesAlong && question.Seconds - (said.Last?.Share ?? 0) * said.Until / Rate <= LittleToWrite)
+                {
+                    said.Ends = true;
+                    WriteOn(question.Item.Id, said, question.Sound, options);
+                }
+                if (ahead < enough && said is not { Ends: true, Last.IsWhole: true }) return false;
+                if (ahead < double.PositiveInfinity && said is { Ends: true, IsWriting: true, Last.IsWhole: false }) return false;
+                ForgetPart(said);
+                Transcribe(question, options);
+                return true;
+            });
+        }
+
+        /// <summary>... beside a reply that is being spoken.</summary>
+        private void TranscribeBeside(Response reply)
+        {
+            TimeSpan since = _time.GetElapsedTime(reply.FirstAudioAt.Value);
+            bool pauses = reply.QuietSamples >= Pausing * _model.SpeechRate;
+            TranscribeWaiting(reply.SpeechSeconds - since.TotalSeconds + (pauses ? Unheard : 0), since < Within / 2 ? WellAhead : LittleAhead);
+        }
+
+        /// <summary>... once its voice stands still, or at the latest (<see cref="Within"/>).</summary>
         private void TranscribeWithin(Response reply)
         {
-            Task passed = Task.Delay(WritesWithin, _time, _ending.Token);
+            long now = _time.GetTimestamp(), last = reply.FirstAudioAt.Value + Ticks(Within), silent = PlayedAt(reply) + Ticks(StandsStill);
+            if (now >= Math.Min(last, silent))
+            {
+                TranscribeWaiting();
+                return;
+            }
+            Task passed = Task.Delay(_time.GetElapsedTime(now, Math.Min(last, silent)), _time, _ending.Token);
             Start(async () =>
             {
                 await passed.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
                 Post(() =>
                 {
-                    if (!reply.Over) TranscribeWaiting();
+                    if (!reply.Over && _toTranscribe.Count > 0) TranscribeWithin(reply);
                 });
             });
         }
 
+        private long Ticks(TimeSpan time) => (long)(time.TotalSeconds * _time.TimestampFrequency);
+
         private void Transcribe(Entry question, RealtimeTranscription options)
         {
             string id = question.Item.Id, clip = question.Sound;
+            Transcript said = question.Transcript;
             Start(async () =>
             {
                 try
@@ -760,12 +914,13 @@ namespace TensorSharp.Server.Realtime
                     var text = new StringBuilder();
                     await foreach (string piece in _model.TranscribeAsync(clip, options, _ending.Token).ConfigureAwait(false))
                     {
-                        text.Append(piece);
-                        Post(() => Emit(new RealtimeTranscriptDelta(id, piece)));
+                        string words = text.Append(piece).ToString();
+                        Post(() => Tell(id, said, words));
                     }
                     Post(() =>
                     {
                         string all = text.ToString().Trim();
+                        said.IsTold = true;
                         question.Item = question.Item with { Content = new[] { new RealtimeContent(RealtimeContentKind.InputAudio) { Text = all } } };
                         Emit(new RealtimeTranscriptDone(id, all, question.Seconds));
                     });
@@ -774,6 +929,7 @@ namespace TensorSharp.Server.Realtime
                 {
                     Post(() =>
                     {
+                        said.IsTold = true;
                         if (ex is ModelUnloadedException) ModelGone(ex);
                         else Emit(new RealtimeTranscriptFailed(id, ex is NotSupportedException ? "transcription_not_supported" : "transcription_failed", ex.Message));
                     });

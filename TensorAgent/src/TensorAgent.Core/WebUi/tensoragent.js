@@ -1387,11 +1387,14 @@
       history: function () { return state.history; },
       caption: function (role) {
         var entry = { role: role, content: '', call: 'said' }, view = addTurn(role, '', null, { entry: entry }), words = el('div');
+        // (What follows the user's words in the chat is shown once there are some.)
+        if (role === 'user') view.turn.classList.add('wordless');
         view.bubble.appendChild(words);
         state.history.push(entry);
         return {
           set: function (said, whole) {
             entry.content = words.textContent = said;
+            if (said) view.turn.classList.remove('wordless');
             if (whole && !said) {
               state.history = state.history.filter(function (m) { return m !== entry; });
               view.turn.remove();

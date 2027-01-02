@@ -648,6 +648,11 @@
       if (it.whole && !all && order.includes(it)) order.splice(order.indexOf(it), 1);
     }
 
+    /** Nobody writes down any more of what was said so far. */
+    function unwritten() {
+      for (const [id, it] of captions) if (!it.whole) write(id, words => words || (it.role === 'user' ? tr('call.spoken', '(spoken)') : ''), true);
+    }
+
     // ---- the live conversation
 
     const send = message => { if (socket && socket.readyState === 1) socket.send(JSON.stringify(message)); };
@@ -677,9 +682,10 @@
       'conversation.item.added'({ item }) {
         if (item.role !== 'user' || !item.content.some(part => part.type === 'input_audio')) return;
         caption(item.id, 'user');
-        write(item.id, () => writes ? '' : tr('call.spoken', '(spoken)'), !writes);
+        write(item.id, words => writes ? words : tr('call.spoken', '(spoken)'), !writes);
       },
-      'conversation.item.input_audio_transcription.delta': ({ item_id, delta }) => write(item_id, words => words + delta),
+      // (The first of them come while the user still speaks.)
+      'conversation.item.input_audio_transcription.delta'({ item_id, delta }) { caption(item_id, 'user'); write(item_id, words => words + delta); },
       'conversation.item.input_audio_transcription.completed': ({ item_id, transcript }) => write(item_id, () => transcript.trim(), true),
       'conversation.item.input_audio_transcription.failed': ({ item_id }) => write(item_id, words => words || tr('call.spoken', '(spoken)'), true),
       'response.created'({ response }) { active = response.id; awaiting = 0; if (prompted) { prompted = false; reply = active; } },
@@ -736,6 +742,7 @@
       if (over) return;
       if (open && now() - opened > 5) tries = 0;
       socket = null; open = hearing = again = false; active = null; awaiting = 0;
+      unwritten();
       typed.forEach(it => { it.told = false; });
       player.clear();
       if (problem && problem.final || tries === RETRIES.length) { hangUp(problem && problem.message || tr('call.lost', 'The connection was lost.')); return; }
@@ -884,7 +891,7 @@
       if (line) line.close();
       if (awake) awake.release().catch(() => {});
       if (session) session.type = 'auto';
-      for (const [id, it] of captions) if (!it.whole) write(id, words => words || (it.role === 'user' ? tr('call.spoken', '(spoken)') : ''), true);
+      unwritten();
       bar.remove();
       page.changed(false, typeof error === 'string' ? error : null);
       if (typed.length) page.unheard(typed.splice(0).map(it => it.message));

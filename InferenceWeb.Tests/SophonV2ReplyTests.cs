@@ -360,6 +360,17 @@ public sealed partial class SophonV2ReplyTests(SophonV2SyntheticCompanion files,
             await Hear(model, request);
             Assert.True(ranks.Remove("reads-ahead", out int ahead));
             Assert.True(ahead > 0);
+            // So does what is written down while the user still speaks.
+            var words = new List<int>();
+            foreach (bool ends in new[] { false, true })
+            {
+                Assert.True(model.WritesAlong);
+                await foreach (string _ in model.WriteAlong(Spoken(1.6, ends ? 10 : 11).AudioPaths[0], null, new RealtimeTranscription(), null, ends).ReadAsync(CancellationToken.None)) { }
+                Assert.True(ranks.Remove("heard", out int rank));
+                words.Add(rank);
+            }
+            Assert.Equal(ahead, words[0]);
+            Assert.True(words[1] > ahead);
             Assert.Superset(new HashSet<string> { "turn", "language", "speaks", "thinks" }, ranks.Keys.ToHashSet());
             Assert.All(ranks, rank => Assert.True(rank.Value > ahead, rank.ToString()));
         }

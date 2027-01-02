@@ -1769,14 +1769,359 @@ public sealed class RealtimeSessionTests
         reply.Say("Let me see.");
         reply.Speak(0.5);
         await talk.Next<RealtimeAudioDelta>();
+        // (The session tells the speech before it notes when that began.)
+        await talk.Settle();
+        talk.Wait(0.8);
         await talk.Settle();
         Assert.False(talk.Model.AskedToWriteDown);
         if (calls) reply.Call("look");
-        else talk.Wait(RealtimeSession.WritesWithin.TotalSeconds);
+        else talk.Wait(RealtimeSession.StandsStill.TotalSeconds);
         (await talk.Model.NextClip()).Say("What is that?");
         Assert.Equal("What is that?", (await talk.Next<RealtimeTranscriptDone>()).Transcript);
         reply.End();
         await talk.Next<RealtimeResponseDone>();
+    }
+
+    /// <summary>On a machine that speaks no faster than it is heard the voice would stand still within a word if the user's words were written down at the same time. That
+    /// is done where it pauses by itself: what is little at its first pause, all of a turn at one that comes some time later; or after all, in the end. That comes sooner where
+    /// the model writes nothing down before the turn is over.</summary>
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    public async Task TheUsersWordsAreWrittenDownInThePausesOfASlowVoice(bool along, bool pauses)
+    {
+        await using var talk = new RealtimeTalk(new RealtimeSessionOptions { Transcription = new RealtimeTranscription() }, new ScriptedRealtimeModel { WritesAlong = along });
+        double within = RealtimeSession.WritesWithin.TotalSeconds / (along ? 1 : 2);
+        await talk.Speak(0.8);
+        await talk.Pause(0.7);
+        ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
+        reply.Say("Well, that is a long story, ");
+        reply.Speak(0.1);
+        await talk.Next<RealtimeAudioDelta>();
+        await GoesOn(1.0);
+        Assert.False(IsAsked());
+        if (pauses)
+        {
+            await GoesOn(0.1, 0);
+            Assert.Equal(along, IsAsked());
+            if (!along)
+            {
+                await GoesOn(within / 2 - 0.95);
+                Assert.False(IsAsked());
+                await GoesOn(0.1, 0);
+            }
+        }
+        else
+        {
+            await GoesOn(within - 1.2);
+            Assert.False(IsAsked());
+            await GoesOn(0.3);
+        }
+        for (int i = 0; i < 1000 && !IsAsked(); i++) await Task.Delay(10);
+        Assert.True(IsAsked());
+
+        bool IsAsked() => talk.Model.AskedToWriteDown || talk.Model.WrittenAlong.Any();
+
+        async Task GoesOn(double seconds, float level = 0.3f)
+        {
+            for (int i = (int)Math.Round(seconds / 0.1); i > 0; i--)
+            {
+                reply.Speak(0.1, level);
+                await talk.Next<RealtimeAudioDelta>();
+                talk.Wait(0.1);
+                await talk.Settle();
+            }
+        }
+    }
+
+    private static RealtimeTalk WritesAlong(RealtimeSessionOptions options = null)
+        => new((options ?? new RealtimeSessionOptions()) with { Transcription = new RealtimeTranscription() }, new ScriptedRealtimeModel { WritesAlong = true });
+
+    private static string Deltas(RealtimeTalk talk) => string.Join('|', talk.Told.OfType<RealtimeTranscriptDelta>().Select(told => told.Delta));
+
+    /// <summary>What the user says is written down again and again while they speak, each time from what is certain of it on, and that the client is told at once. What is
+    /// left of it follows right after the reply's first sound, and once that is well ahead of them, all of it is written down from the whole turn.</summary>
+    [Fact]
+    public async Task TheUsersWordsAreToldWhileTheySpeak()
+    {
+        await using RealtimeTalk talk = WritesAlong();
+        await talk.Speak(0.9);
+        Assert.Empty(talk.Model.WrittenAlong);
+        await talk.Speak(0.3);
+        ScriptedRealtimeModel.Words first = talk.Model.NextWords();
+        Assert.Null(first.Earlier);
+        Assert.InRange(first.Seconds, 1.0, 1.3);
+        first.Write("", "Could you open.");
+        await talk.Noted("written down until 1");
+        await talk.Speak(0.3);
+        Assert.Empty(talk.Model.WrittenAlong);
+        Assert.Equal("", Deltas(talk));
+        await talk.Speak(0.4);
+        ScriptedRealtimeModel.Words second = talk.Model.NextWords();
+        Assert.Same(first, second.Earlier);
+        Assert.InRange(second.Seconds, first.Seconds + 0.6, first.Seconds + 0.7);
+        Assert.False(File.Exists(first.Path));
+        Assert.Contains(first.Path, talk.Model.Forgotten);
+
+        second.Write("Could you open", "Could you open the brow.");
+        string turn = talk.Told.OfType<RealtimeSpeechStarted>().Single().ItemId;
+        Assert.Equal(turn, (await talk.Next<RealtimeTranscriptDelta>()).ItemId);
+        Assert.Equal("Could you open", Deltas(talk));
+        Assert.DoesNotContain(talk.Told, told => told is RealtimeSpeechStopped or RealtimeItemAdded);
+
+        await talk.Pause(0.7);
+        ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
+        reply.Say("Of course.");
+        reply.Speak(0.2);
+        await talk.Next<RealtimeAudioDelta>();
+        await talk.Settle();
+        Assert.Empty(talk.Model.WrittenAlong);
+        reply.Speak(0.2);
+        await talk.Next<RealtimeAudioDelta>();
+        await talk.Settle();
+        ScriptedRealtimeModel.Words rest = talk.Model.NextWords();
+        Assert.Same(second, rest.Earlier);
+        Assert.False(File.Exists(second.Path));
+        Assert.Equal((false, false, true), (first.Ends, second.Ends, rest.Ends));
+        rest.Write("Could you open the door", "Could you open the door for me.");
+        await talk.Next<RealtimeTranscriptDelta>();
+        Assert.Equal("Could you open| the door for me.", Deltas(talk));
+        Assert.False(talk.Model.AskedToWriteDown);
+
+        reply.Speak(0.8);
+        ScriptedRealtimeModel.Clip clip = await talk.Model.NextClip();
+        Assert.Equal(rest.Path, clip.Path);
+        clip.Say("Could you open the", " door for me.", " Please.");
+        RealtimeTranscriptDone done = await talk.Next<RealtimeTranscriptDone>();
+        Assert.Equal((turn, "Could you open the door for me. Please."), (done.ItemId, done.Transcript));
+        Assert.Equal("Could you open| the door for me.| Please.", Deltas(talk));
+        Assert.Empty(talk.Model.WrittenAlong);
+        reply.End();
+        await talk.Next<RealtimeResponseDone>();
+    }
+
+    /// <summary>The whole turn may read otherwise than its parts did: that is told in the end, and nothing that would not fit what was told before.</summary>
+    [Fact]
+    public async Task WhatWasToldOfTheUsersWordsIsPutRightInTheEnd()
+    {
+        await using RealtimeTalk talk = WritesAlong();
+        await talk.Speak(1.2);
+        talk.Model.NextWords().Write("");
+        await talk.Noted("written down until 1");
+        await talk.Speak(1.1);
+        talk.Model.NextWords().Write("Read an");
+        await talk.Pause(0.7);
+        ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
+        reply.Say("Of course.");
+        reply.Speak(1.5);
+        talk.Session.AppendAudio(talk.Encoded(0.02, 0));
+        await talk.Next<RealtimeAudioDelta>();
+        await talk.Settle();
+        // The reply is well ahead, but one is written after the other.
+        Assert.False(talk.Model.AskedToWriteDown);
+        talk.Model.NextWords().Write("Read an email", "Read an email.");
+        await talk.Next<RealtimeTranscriptDelta>();
+        reply.Speak(0.2);
+        ScriptedRealtimeModel.Clip clip = await talk.Model.NextClip();
+        clip.Say("Write an", " email.");
+        RealtimeTranscriptDone done = await talk.Next<RealtimeTranscriptDone>();
+        Assert.Equal("Write an email.", done.Transcript);
+        Assert.Equal("Read an| email.", Deltas(talk));
+        talk.Session.RetrieveItem(done.ItemId);
+        Assert.Equal("Write an email.", (await talk.Next<RealtimeItemRetrieved>()).Read().Content.Single().Text);
+    }
+
+    /// <summary>A short turn is little to write down: that is done at once, and only once. A long one of which nothing is known yet waits.</summary>
+    [Fact]
+    public async Task AShortTurnIsWrittenDownRightAfterTheFirstSound()
+    {
+        await using RealtimeTalk talk = WritesAlong();
+        await talk.Speak(0.6);
+        await talk.Pause(0.7);
+        ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
+        Assert.Empty(talk.Model.WrittenAlong);
+        reply.Say("Well, ");
+        reply.Speak(0.4);
+        ScriptedRealtimeModel.Clip clip = await talk.Model.NextClip();
+        ScriptedRealtimeModel.Words all = talk.Model.NextWords();
+        Assert.Equal((clip.Path, true), (all.Path, all.IsWhole));
+        clip.Say("Why", " not?");
+        Assert.Equal("Why not?", (await talk.Next<RealtimeTranscriptDone>()).Transcript);
+        all.Write("", "Why not?");
+        await talk.Noted("written down to its end");
+        Assert.Equal("Why| not?", Deltas(talk));
+
+        await using RealtimeTalk recorded = WritesAlong();
+        recorded.Session.AppendAudio(recorded.Encoded(RealtimeSession.LittleToWrite + 1, 0.3f));
+        recorded.Session.AppendAudio(recorded.Encoded(1, 0));
+        reply = await recorded.Model.NextReply();
+        reply.Say("Well, ");
+        reply.Speak(0.4);
+        await recorded.Next<RealtimeAudioDelta>();
+        await recorded.Settle();
+        Assert.False(recorded.Model.AskedToWriteDown);
+        reply.Speak(0.7);
+        await recorded.Model.NextClip();
+        Assert.Empty(recorded.Model.WrittenAlong);
+    }
+
+    /// <summary>What is left of a long turn may be most of it: as long as the reply is only a little ahead, that waits too.</summary>
+    [Theory]
+    [InlineData("Could you open the door for me, please, I have", true)]
+    [InlineData("Could", false)]
+    public async Task WhatIsLeftIsWrittenDownBesideTheFirstWordsOnlyWhereItIsLittle(string certain, bool isLittle)
+    {
+        await using RealtimeTalk talk = WritesAlong();
+        await talk.Speak(1.2);
+        talk.Model.NextWords().Write("");
+        await talk.Noted("written down until 1");
+        await talk.Speak(RealtimeSession.LittleToWrite);
+        talk.Model.NextWords().Write(certain, "Could you open the door for me, please, I have my hands");
+        await talk.Next<RealtimeTranscriptDelta>();
+        await talk.Pause(0.7);
+        talk.Model.WrittenAlong.Clear();
+        ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
+        reply.Say("Of course, ");
+        reply.Speak(0.5);
+        await talk.Next<RealtimeAudioDelta>();
+        await talk.Settle();
+        Assert.Equal(isLittle, talk.Model.WrittenAlong.Any());
+        Assert.False(talk.Model.AskedToWriteDown);
+        reply.Speak(1);
+        if (isLittle) talk.Model.NextWords().Write("", "Could you open the door for me, please, I have my hands full.");
+        else await talk.Model.NextClip();
+    }
+
+    /// <summary>A user who only paused goes on: so does the writing. In the pause the model has their reply to begin.</summary>
+    [Fact]
+    public async Task APauseDoesNotBeginTheWritingAnew()
+    {
+        await using RealtimeTalk talk = WritesAlong();
+        await talk.Speak(1.2);
+        ScriptedRealtimeModel.Words first = talk.Model.NextWords();
+        first.Write("");
+        await talk.Noted("written down until 1");
+        await talk.Pause(0.3);
+        await talk.Model.NextReply();
+        Assert.Empty(talk.Model.WrittenAlong);
+        await talk.Speak(0.9);
+        ScriptedRealtimeModel.Words next = talk.Model.NextWords();
+        Assert.Same(first, next.Earlier);
+        next.Write("Well");
+        Assert.Equal("Well", (await talk.Next<RealtimeTranscriptDelta>()).Delta);
+    }
+
+    /// <summary>A machine that needs long for it does it less often: it may have the agent's work to do as well.</summary>
+    [Fact]
+    public async Task WritingAlongLeavesTimeForOthers()
+    {
+        await using RealtimeTalk talk = WritesAlong();
+        await talk.Speak(1.2);
+        ScriptedRealtimeModel.Words first = talk.Model.NextWords();
+        await talk.Speak(1.5);
+        Assert.Empty(talk.Model.WrittenAlong);
+        first.Write("");
+        await talk.Noted("written down until 1");
+        await talk.Speak(0.6);
+        Assert.Empty(talk.Model.WrittenAlong);
+        await talk.Speak(0.4);
+        Assert.InRange(talk.Model.NextWords().Seconds - first.Seconds, 2.2, 2.65);
+    }
+
+    /// <summary>Nothing is written down along with the user that they have recorded before, that a reply runs beside, that the client does not want, or that the model would
+    /// have to begin anew each time; nor while the model still reads the conversation, for the reply waits for that.</summary>
+    [Fact]
+    public async Task WordsAreWrittenAlongOnlyWhileTheModelIsFree()
+    {
+        await using (RealtimeTalk talk = WritesAlong())
+        {
+            talk.Session.AppendAudio(talk.Encoded(3, 0.3f));
+            await talk.Settle();
+            Assert.Empty(talk.Model.WrittenAlong);
+        }
+        await using (RealtimeTalk talk = WritesAlong(new RealtimeSessionOptions { TurnDetection = new RealtimeTurnDetection { Interrupts = false } }))
+        {
+            await talk.Speak(0.6);
+            await talk.Pause(0.7);
+            (await talk.Model.NextReply()).Say("Well, ");
+            await talk.Next<RealtimeTextDelta>();
+            await talk.Speak(3);
+            Assert.Empty(talk.Model.WrittenAlong);
+        }
+        var read = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using (var talk = new RealtimeTalk(new RealtimeSessionOptions { Transcription = new RealtimeTranscription() },
+            new ScriptedRealtimeModel { WritesAlong = true, ReadsAhead = true, HasRead = read }))
+        {
+            await talk.ReadAhead();
+            await talk.Speak(3);
+            Assert.Empty(talk.Model.WrittenAlong);
+        }
+        await using (var talk = new RealtimeTalk(new RealtimeSessionOptions(), new ScriptedRealtimeModel { WritesAlong = true }))
+        {
+            await talk.Speak(3);
+            await talk.Pause(0.7);
+            await talk.Model.NextReply();
+            Assert.Empty(talk.Model.WrittenAlong);
+        }
+        await using (var talk = new RealtimeTalk(new RealtimeSessionOptions { Transcription = new RealtimeTranscription() }))
+        {
+            await talk.Speak(3);
+            Assert.Empty(talk.Model.WrittenAlong);
+        }
+    }
+
+    /// <summary>The client takes back what it has sent: nothing more is wanted of its words.</summary>
+    [Fact]
+    public async Task WhatIsClearedIsNotWrittenDown()
+    {
+        await using RealtimeTalk talk = WritesAlong();
+        await talk.Speak(1.2);
+        ScriptedRealtimeModel.Words words = talk.Model.NextWords();
+        words.Begin("Could you");
+        talk.Session.ClearAudio();
+        await talk.Next<RealtimeAudioCleared>();
+        Assert.True(words.IsStopped);
+        Assert.Contains(words.Path, talk.Model.Forgotten);
+        Assert.False(File.Exists(words.Path));
+        await talk.Noted("written down until 1");
+        Assert.Equal("", Deltas(talk));
+    }
+
+    /// <summary>... or wants none of them any more.</summary>
+    [Fact]
+    public async Task WordsThatAreNotWantedAnyMoreAreNotTold()
+    {
+        await using RealtimeTalk talk = WritesAlong();
+        await talk.Speak(1.2);
+        ScriptedRealtimeModel.Words words = talk.Model.NextWords();
+        words.Begin("Could you");
+        talk.Session.Update(options => options with { Transcription = null });
+        await talk.Pause(0.7);
+        await talk.Next<RealtimeAudioCommitted>();
+        Assert.True(words.IsStopped);
+        await talk.Noted("written down until 1");
+        Assert.Equal("", Deltas(talk));
+    }
+
+    /// <summary>The rest of a turn and all of it may be written down at the same time. Where the second fails, the first tells no more.</summary>
+    [Fact]
+    public async Task NoWordsAreToldAfterAFailure()
+    {
+        await using RealtimeTalk talk = WritesAlong();
+        await talk.Speak(1.2);
+        talk.Model.NextWords().Write("Could you");
+        await talk.Next<RealtimeTranscriptDelta>();
+        await talk.Pause(0.7);
+        (await talk.Model.NextReply()).Call("look");
+        ScriptedRealtimeModel.Clip clip = await talk.Model.NextClip();
+        ScriptedRealtimeModel.Words rest = talk.Model.NextWords();
+        clip.Pieces.Writer.Complete(new InvalidOperationException("no memory is left"));
+        await talk.Next<RealtimeTranscriptFailed>();
+        rest.Write("", "Could you open the door?");
+        await talk.Noted("written down to its end");
+        Assert.Equal("Could you", Deltas(talk));
     }
 
     [Fact]

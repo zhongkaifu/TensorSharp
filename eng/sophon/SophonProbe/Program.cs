@@ -37,7 +37,7 @@
 //                                        Sophon-Realtime v2's conversations (`reference.py thoughts`) are {"messages", "opening",
 //                                        "follow"}: the model thinks, and its turn begins with "opening"; how often its first choice is
 //                                        the reference's is told as well
-//   hear   MODEL MMPROJ BACKEND WAVDIR|WAV... [--out OUT.json]
+//   hear   MODEL MMPROJ BACKEND WAVDIR|WAV... [--every SECONDS] [--out OUT.json]
 //                                        a model that writes down what it hears (LFM3-Omni): the likeliest words in each clip, whose
 //                                        language is not told, what it writes without asking for one, and the times of both
 //   voice  EAR BACKEND OUTDIR WAV... [--reps N]
@@ -60,6 +60,7 @@ using TensorSharp.Models.Sophon;
 using TensorSharp.Models.Video;
 using TensorSharp.Runtime;
 using TensorSharp.Server;
+using TensorSharp.Server.Realtime;
 
 CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
 if (args.Length < 1) return Usage();
@@ -106,7 +107,7 @@ static int Usage()
         "       SophonProbe speak THINKER EAR BACKEND CASES.json [--ref REFDIR] [--wavs DIR] [--temperature T] [--seed N] [--batch N] [--staggered] [--dribble MS] [--bf16] [--out DIR]\n" +
         "       SophonProbe turns THINKER EAR BACKEND REF.json WAVDIR [--reps N]\n" +
         "       SophonProbe context THINKER EAR BACKEND CONTEXTS.json CLIPDIR [--only NAME,...] [--new N] [--force REF.json] [--out OUT.json]\n" +
-        "       SophonProbe hear MODEL MMPROJ BACKEND WAVDIR|WAV... [--out OUT.json]\n" +
+        "       SophonProbe hear MODEL MMPROJ BACKEND WAVDIR|WAV... [--every SECONDS] [--out OUT.json]\n" +
         "       SophonProbe voice EAR BACKEND OUTDIR WAV... [--reps N]\n       SophonProbe picture EAR BACKEND OUTDIR IMAGE... [--reps N]");
     return 2;
 }
@@ -658,12 +659,70 @@ static int Context(string thinkerPath, string earPath, string backend, string co
 static int Hear(string modelPath, string mmprojPath, string backend, string[] wavs)
 {
     string? save = Text(ref wavs, "--out");
+    double every = double.Parse(Text(ref wavs, "--every") ?? "0");
     wavs = wavs.SelectMany(wav => Directory.Exists(wav) ? Directory.GetFiles(wav, "*.wav").Order(StringComparer.Ordinal) : (IEnumerable<string>)new[] { wav }).ToArray();
     using var service = new ModelService();
     service.LoadModel(modelPath, mmprojPath, backend);
     var speaker = service.SpeechOutputModel;
     List<double> together = new(), alone = new();
     var saved = new Dictionary<string, object>();
+    if (every > 0)
+    {
+        // As a live conversation has it: after the clip's first second and then after every so many more, from the words on that are certain.
+        string part = Path.Combine(Path.GetTempPath(), $"hear-{Environment.ProcessId}.wav");
+        int alike = 0, otherwise = 0;
+        List<double> left = new(), share = new();
+        foreach (string wav in wavs)
+        {
+            byte[] file = File.ReadAllBytes(wav);
+            int data = file.AsSpan().IndexOf("data"u8) + 8, rate = BitConverter.ToInt32(file, 24), written = 0;
+            double seconds = (file.Length - data) / 2.0 / rate;
+            var parts = new List<object>();
+            SpokenWords? words = null;
+            string told = "";
+            var clock = new Stopwatch();
+            for (int k = 1; ; k++)
+            {
+                double end = Math.Min(Math.Max(1, every) + (k - 1) * every, seconds);
+                byte[] cut = file[..(data + 2 * (int)(end * rate))];
+                BitConverter.TryWriteBytes(cut.AsSpan(4), cut.Length - 8);
+                BitConverter.TryWriteBytes(cut.AsSpan(data - 4), cut.Length - data);
+                File.WriteAllBytes(part, cut);
+                clock.Restart();
+                written = 0;
+                words = new SpokenWords(null, words, default, (begins, stop) => Counted(service.WriteDownSpeechAsync(part, null, begins, 64 + (int)(20 * end), stop)));
+                words.Words.GetAwaiter().GetResult();
+                parts.Add(new { end, ms = clock.Elapsed.TotalMilliseconds, written, words = words.Words.Result, certain = words.Certain });
+                if (end >= seconds) break;
+                if (words.Certain.StartsWith(told, StringComparison.Ordinal)) told = words.Certain;
+            }
+            together.Add(clock.Elapsed.TotalMilliseconds);
+            left.Add(written);
+            clock.Restart();
+            string once = string.Concat(service.WriteDownSpeechAsync(wav, null, null, 64 + (int)(20 * seconds), default).ToBlockingEnumerable().Select(token => token.Text)).Trim();
+            alone.Add(clock.Elapsed.TotalMilliseconds);
+            string along = words!.Words.Result, name = Path.GetFileNameWithoutExtension(wav);
+            if (along == once) alike++;
+            if (!once.StartsWith(told, StringComparison.Ordinal)) otherwise++;
+            share.Add(told.Length / (double)Math.Max(1, once.Length));
+            Console.WriteLine($"{name}: {along}{(along == once ? "" : "; at once: " + once)}; told before its end: {told}");
+            saved[wav] = new { seconds, along, once, told, parts };
+
+            async IAsyncEnumerable<WrittenToken> Counted(IAsyncEnumerable<WrittenToken> tokens)
+            {
+                await foreach (WrittenToken token in tokens)
+                {
+                    written++;
+                    yield return token;
+                }
+            }
+        }
+        File.Delete(part);
+        Console.WriteLine($"{wavs.Length} clips: {alike} with the words of the whole clip at once; the last time {Median(together)} for {Median(left)} tokens, at once {Median(alone)}; "
+            + $"{otherwise} of which something else was told before their end, {100 * share.Order().ElementAt(share.Count / 2):F0}% of the words (median)");
+        if (save != null) File.WriteAllText(save, System.Text.Json.JsonSerializer.Serialize(saved));
+        return 0;
+    }
     foreach (string wav in wavs)
     {
         int tokens = 64 + (int)(new FileInfo(wav).Length / 2000);
@@ -671,7 +730,7 @@ static int Hear(string modelPath, string mmprojPath, string backend, string[] wa
         IReadOnlyList<SpeechWriting> heard = service.HearSpeechAsync(wav, 1, tokens, default).GetAwaiter().GetResult();
         together.Add(clock.Elapsed.TotalMilliseconds);
         clock.Restart();
-        string unnamed = string.Concat(service.WriteDownSpeechAsync(wav, null, tokens, default).ToBlockingEnumerable()).Trim();
+        string unnamed = string.Concat(service.WriteDownSpeechAsync(wav, null, null, tokens, default).ToBlockingEnumerable().Select(written => written.Text)).Trim();
         alone.Add(clock.Elapsed.TotalMilliseconds);
         string name = Path.GetFileNameWithoutExtension(wav), language = speaker?.SpeechLanguageOf(heard[0].Words, null) ?? "-";
         Console.WriteLine($"{name}: {language} {heard[0].Words} ({heard[0].LogLikelihood:F2}){(unnamed == heard[0].Words ? "" : "; without a language " + unnamed)}");

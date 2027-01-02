@@ -1075,7 +1075,7 @@ public sealed class LiveReplyTests : IDisposable
         protected override void ResetKVCacheCore() { }
         public (string System, string Text) TranscriptionPrompt(string language) => (language == null ? "Write." : $"Write in {language}.", "");
         public IReadOnlyList<string> LanguagesAnsweredFromWords => new[] { "zh", "ja" };
-        public IReadOnlyList<string> LanguagesToName => new[] { "zh", "ja" };
+        public IReadOnlyList<string> LanguagesToName { get; init; } = new[] { "zh", "ja" };
     }
 
     private sealed class PlainModel(string path) : ModelBase(path, BackendType.Cpu)
@@ -1084,7 +1084,8 @@ public sealed class LiveReplyTests : IDisposable
         protected override void ResetKVCacheCore() { }
     }
 
-    private sealed class Host(bool transcribes) : ModelService(NullLogger<ModelService>.Instance, (path, _, _, _) => transcribes ? new ListeningModel(path) : new PlainModel(path))
+    private sealed class Host(bool transcribes, bool named = true) : ModelService(NullLogger<ModelService>.Instance,
+        (path, _, _, _) => !transcribes ? new PlainModel(path) : named ? new ListeningModel(path) : new ListeningModel(path) { LanguagesToName = [] })
     {
         private readonly object _gate = new();
 
@@ -1157,9 +1158,13 @@ public sealed class LiveReplyTests : IDisposable
         private static string Text(List<ChatMessage> history)
             => string.Join(" ", history.Select(message => $"{message.Role[0]}:{message.Content}{string.Concat(message.AudioPaths?.Select(clip => $"({Path.GetFileNameWithoutExtension(clip)})") ?? [])}"));
 
-        internal override async IAsyncEnumerable<string> WriteDownSpeechAsync(string clipPath, string language, int maxTokens, [EnumeratorCancellation] CancellationToken cancellationToken)
+        private readonly ConcurrentDictionary<string, int> _tokens = new();
+
+        internal override async IAsyncEnumerable<WrittenToken> WriteDownSpeechAsync(string clipPath, string language, IReadOnlyList<int> begins, int maxTokens,
+            [EnumeratorCancellation] CancellationToken cancellationToken, bool isAhead = false)
         {
-            lock (_gate) Written.Add($"{Path.GetFileNameWithoutExtension(clipPath)}/{language ?? "?"}");
+            int known = begins?.Count ?? 0;
+            lock (_gate) Written.Add($"{Path.GetFileNameWithoutExtension(clipPath)}/{language ?? "?"}{(known > 0 ? $"/after {known}" : "")}{(isAhead ? "/ahead" : "")}");
             try
             {
                 if (Writing != null) await Writing.Task.WaitAsync(cancellationToken);
@@ -1171,7 +1176,7 @@ public sealed class LiveReplyTests : IDisposable
             }
             await Task.Yield();
             if (Clips[Path.GetFileNameWithoutExtension(clipPath)] is not { } words) throw new IOException("the clip is gone");
-            foreach (string piece in words.Split('_')) yield return piece;
+            foreach (string piece in words.Split('_').Skip(known)) yield return new WrittenToken(_tokens.GetOrAdd(piece, _ => _tokens.Count), piece, 1);
         }
 
         internal override async Task<IReadOnlyList<SpeechWriting>> HearSpeechAsync(string clipPath, double margin, int maxTokens, CancellationToken cancellationToken)
@@ -1179,7 +1184,7 @@ public sealed class LiveReplyTests : IDisposable
             Assert.True(margin > 0);
             string clip = Path.GetFileNameWithoutExtension(clipPath);
             var words = new StringBuilder();
-            await foreach (string piece in WriteDownSpeechAsync(clipPath, null, maxTokens, cancellationToken)) words.Append(piece);
+            await foreach (WrittenToken token in WriteDownSpeechAsync(clipPath, null, null, maxTokens, cancellationToken)) words.Append(token.Text);
             return Others.GetValueOrDefault(clip, []).Append(new SpeechWriting(words.ToString(), -4)).OrderByDescending(writing => writing.LogLikelihood).ToList();
         }
 
@@ -1211,9 +1216,9 @@ public sealed class LiveReplyTests : IDisposable
         }
     }
 
-    private (Host Host, HostedRealtimeModel Model) Hosted(bool transcribes = true, ILogger log = null, bool prompted = false, bool mute = false)
+    private (Host Host, HostedRealtimeModel Model) Hosted(bool transcribes = true, ILogger log = null, bool prompted = false, bool mute = false, bool named = true)
     {
-        var host = new Host(transcribes) { Speaker = new EnglishSpeaker { Prompted = prompted, Mute = mute } };
+        var host = new Host(transcribes, named) { Speaker = new EnglishSpeaker { Prompted = prompted, Mute = mute } };
         host.LoadModel(_path, null, "cpu");
         return (host, new HostedRealtimeModel(host, EmbeddingEndpointTests.Options(embeddings: false), log ?? NullLogger.Instance));
     }
@@ -1725,6 +1730,60 @@ public sealed class LiveReplyTests : IDisposable
             host.Writing.SetResult();
             await answer;
             Assert.Contains("could not be written down", Assert.Single(log.Lines));
+        }
+    }
+
+    /// <summary>A turn is written down while the user goes on, each time from what is certain of it. What was written from its beginning is not written again when it is asked
+    /// for; what was gone on with is.</summary>
+    [Fact]
+    public async Task ATurnIsWrittenDownAlongWithTheUser()
+    {
+        var (host, model) = Hosted(named: false);
+        using (host)
+        await using (model)
+        {
+            Assert.True(model.WritesAlong);
+            var options = new RealtimeTranscription();
+            string[] clips = { Clip(host, "along-1", "Could_ you_ open."), Clip(host, "along-2", "Could_ you_ open_ the door."), Clip(host, "along-3", "Could_ you_ open_ the door_ please?") };
+            ISpokenWords first = model.WriteAlong(clips[0], null, options, null, ends: false);
+            Assert.Equal(("Could you open.", "Could you", true), (await Read(first), first.Certain, first.IsWhole));
+            Assert.Equal("Could you open.", await Transcript(model, clips[0], null));
+            ISpokenWords second = model.WriteAlong(clips[1], first, options, null, ends: false);
+            Assert.Equal(("Could you open the door.", "Could you open", false), (await Read(second), second.Certain, second.IsWhole));
+            ISpokenWords third = model.WriteAlong(clips[2], second, options, null, ends: true);
+            Assert.Equal(("Could you open the door please?", "Could you open the door", false), (await Read(third), third.Certain, third.IsWhole));
+            Assert.Equal("Could you open the door please?", await Transcript(model, clips[2], null));
+            Assert.Equal(new[] { "along-1/?/ahead", "along-2/?/after 2/ahead", "along-3/?/after 3", "along-3/?" }, host.Written);
+
+            // Who has asked for all of it has written it down already.
+            ISpokenWords again = model.WriteAlong(clips[2], third, options, null, ends: true);
+            Assert.True(again.IsWhole);
+            Assert.Equal("Could you open the door please?", await Read(again));
+            Assert.Equal(4, host.Written.Count);
+
+            // One in another language has nothing in common with it, and what nobody wants any more is stopped.
+            host.Writing = new TaskCompletionSource();
+            ISpokenWords other = model.WriteAlong(Clip(host, "along-4", "Could_ you_ open_ the door_ please?"), third, options with { Language = "zh" }, null, ends: true);
+            Assert.True(other.IsWhole);
+            await Until(() => host.Written.Count == 5);
+            model.Forget(Path.Combine(Path.GetTempPath(), "along-4.wav"));
+            await Until(() => host.Withdrawn == 1);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Read(other));
+        }
+        (host, model) = Hosted();
+        using (host)
+        await using (model)
+            Assert.False(model.WritesAlong);
+        (host, model) = Hosted(transcribes: false);
+        using (host)
+        await using (model)
+            Assert.False(model.WritesAlong);
+
+        static async Task<string> Read(ISpokenWords words)
+        {
+            var text = new StringBuilder();
+            await foreach (string piece in words.ReadAsync(CancellationToken.None)) text.Append(piece);
+            return text.ToString();
         }
     }
 

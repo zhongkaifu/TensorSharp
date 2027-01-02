@@ -50,7 +50,7 @@ every mode's arguments.
 | `speak` | `reference.py talker` | whole texts spoken: codes, samples, time to the first samples, speed |
 | `turns` | `reference.py turns` | how many turn decisions differ at each threshold a conversation uses |
 | `context` | `reference.py context` | how likely the project's own answer is, token by token (`--force`), and how often the likeliest token is its |
-| `hear` | | a model that writes down what it hears (LFM3-Omni, Sophon-Realtime v2): the language and the words found in each clip |
+| `hear` | | a model that writes down what it hears (LFM3-Omni, Sophon-Realtime v2): the language and the words found in each clip. With `--every SECONDS` as a live conversation has it: again and again while the clip goes on, with the words that were told before its end, beside those of the whole clip |
 | `voice` | `reference.py voice` | the signal over the difference of the features and of the vector of each recording's voice, the times |
 | `picture` | `reference.py picture` | the same of the prepared pixels and of the rows of each picture that v2 sees |
 

@@ -71,6 +71,16 @@ namespace TensorSharp.Server.Realtime
         /// do that).</summary>
         IAsyncEnumerable<string> TranscribeAsync(string clip, RealtimeTranscription options, CancellationToken cancellationToken);
 
+        /// <summary>It can be written down while they say it: the model goes on from the words it has already (<see cref="WriteAlong"/>).</summary>
+        bool WritesAlong => false;
+
+        /// <summary>Begin to write down a clip of a turn that may go on, for a client that shows the user's words as they speak. What is known of them already is kept,
+        /// where <see cref="TranscribeAsync"/> writes all of them down from the whole turn.</summary>
+        /// <param name="earlier">What this has returned for less of the same turn, which is done with now, or null.</param>
+        /// <param name="likely">The language (a code) the conversation has been in so far, or null.</param>
+        /// <param name="ends">The turn is over with this clip. (Before that the model does first what anybody waits for.)</param>
+        ISpokenWords WriteAlong(string clip, ISpokenWords? earlier, RealtimeTranscription options, string? likely, bool ends) => throw new NotSupportedException();
+
         /// <summary>The clip of a reply that was never given is about to go: nothing more is wanted of it.</summary>
         void Forget(string clip) { }
     }

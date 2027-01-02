@@ -60,6 +60,9 @@ namespace TensorSharp.Server.Realtime
 
             public Task<string> Language;
 
+            /// <summary>Their words, where the client wants them.</summary>
+            public Transcript Transcript;
+
             /// <summary>What the user's clock showed as they began to say it, or null (<see cref="RealtimeSessionOptions.UserTime"/>).</summary>
             public DateTimeOffset? Time;
 

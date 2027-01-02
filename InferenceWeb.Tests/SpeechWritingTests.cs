@@ -119,7 +119,7 @@ public sealed class SpeechWritingTests(SophonSyntheticCompanion files) : IClassF
     private static async Task<string> WrittenIn(ModelService service, string clip, string language, int tokens)
     {
         var words = new StringBuilder();
-        await foreach (string piece in service.WriteDownSpeechAsync(clip, language, tokens, CancellationToken.None)) words.Append(piece);
+        await foreach (WrittenToken token in service.WriteDownSpeechAsync(clip, language, null, tokens, CancellationToken.None)) words.Append(token.Text);
         return words.ToString().Trim();
     }
 

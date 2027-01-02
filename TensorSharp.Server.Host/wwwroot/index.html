@@ -937,8 +937,10 @@ button.primary:hover { background: var(--accent-hover); }
   margin-top: 20px;
 }
 
-/* What was said on a call, and what its voice asked the agent for. */
+/* What was said on a call, and what its voice asked the agent for. The chat shows it in the order in which it was said: what came after the user's words is
+   shown once there are some of those. (The model answers what it hears: it may write down a short turn only after its reply has begun.) */
 .message.call-said .bubble-text::before { content: '\1F4DE'; margin-right: 6px; font-size: 11px; opacity: .6; }
+.message.wordless, .message.wordless ~ * { display: none !important; }
 .message.call-task .avatar { visibility: hidden; }
 .message.call-task .bubble { padding: 6px 12px; border: 1px dashed var(--border); background: none; color: var(--text2); font-size: 13px; }
 .message.call-task .bubble-text::before { content: '\2192  Agent: '; }
@@ -5096,14 +5098,16 @@ function markCall(message, call) {
   if (call) { message.call = call; classList.add('call-' + call); } else delete message.call;
 }
 
-/** A message of the call, whose words are still to come. */
+/** A message of the call, whose words are still to come. What follows the user's in the chat waits for all of them. */
 function addCaption(role) {
   const message = { role, content: '', call: 'said' };
   const div = addCallMessage(message), words = div.querySelector('.bubble-text');
+  if (role === 'user') div.classList.add('wordless');
   return {
     set(text, whole) {
       message.content = text;
       words.textContent = text;
+      if (text) div.classList.remove('wordless');
       const typing = div.querySelector('.typing-indicator');
       if (typing && (text || whole)) typing.remove();
       if (whole && !text) {
