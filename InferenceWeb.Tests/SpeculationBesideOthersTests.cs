@@ -74,11 +74,12 @@ public partial class SpeculativeExecutionTests
         public void Dispose() { }
     }
 
-    /// <summary>A speculating reply of 24 tokens beside a driven one of 12: the forwards of the steps that both decode in, and the reply.</summary>
+    /// <summary>A speculating reply of 24 tokens beside a driven one of 12, and maybe beside a chat that speculates as well: the forwards of the steps
+    /// that all of them decode in, and the reply.</summary>
     private static async Task<(List<(bool Verify, string Who, int Window)[]> Together, int[] Reply, UnifiedSpeculativeModel Model)> BesideADrivenRequest(
-        string speculator, bool urgent, bool repeats, bool governed = false, int replies = 24, int drives = 12, int waitedForAfter = int.MaxValue)
+        string speculator, bool urgent, bool repeats, bool governed = false, int replies = 24, int drives = 12, int waitedForAfter = int.MaxValue, bool chats = false)
     {
-        var model = new UnifiedSpeculativeModel { ResumesAfterGap = true, ExactVerifyWindow = governed };
+        var model = new UnifiedSpeculativeModel { ResumesAfterGap = true, ExactVerifyWindow = governed, BatchedSpecCostGovernor = governed };
         var options = new SpeculationOptions
         {
             Enabled = true, SpeculatorName = speculator, MaxDraftTokens = 4, MaxDraftTokensExplicit = true, MinDraftProb = 0f, GovernorDisabledForTests = !governed,
@@ -91,11 +92,11 @@ public partial class SpeculativeExecutionTests
             EnablePrefixCaching = false, StopRepetition = false, Speculation = options,
         };
         using var engine = new InferenceEngine(model, config, NullLogger.Instance) { ComputeGate = gate };
-        // Where each step that both decode in begins, among the forwards.
-        var marks = new List<(int From, bool Both)>();
+        // Where each step that all decode in begins, among the forwards.
+        var marks = new List<(int From, bool All)>();
         engine.ScheduledForTests = output =>
         {
-            lock (model.Forwards) marks.Add((model.Forwards.Count, output.ScheduledWork.Count == 2 && output.ScheduledWork.All(work => !work.IsPrefill)));
+            lock (model.Forwards) marks.Add((model.Forwards.Count, output.ScheduledWork.Count == (chats ? 3 : 2) && output.ScheduledWork.All(work => !work.IsPrefill)));
         };
         // (The model's tokens come again after 64 of them: a prompt that holds as many has every next one in it.)
         List<int> prompt = repeats ? Enumerable.Range(0, 80).Select(at => at == 0 ? 1 : model.ExpectedNext(at - 1)).ToList() : Enumerable.Range(1, 6).ToList();
@@ -104,18 +105,19 @@ public partial class SpeculativeExecutionTests
         var reply = new SequenceState("reply", prompt, replies, BlockSize, SamplingConfig.Greedy) { UrgentTokens = urgent ? 99 : 0, IsWaitedFor = WaitsNow };
         var driven = new SequenceState("driven", prompt, drives, BlockSize, SamplingConfig.Greedy) { StepDriver = new TakesWhatIsDrawn() };
         InferenceRequestHandle one = engine.SubmitRequest(reply), other = engine.SubmitRequest(driven);
+        InferenceRequestHandle chat = chats ? engine.SubmitRequest(new SequenceState("chat", prompt, replies, BlockSize, SamplingConfig.Greedy)) : one;
         gate.Open();
-        InferenceCompletion[] ended = await Task.WhenAll(one.Completion, other.Completion).WaitAsync(TimeSpan.FromSeconds(30));
+        InferenceCompletion[] ended = await Task.WhenAll(one.Completion, other.Completion, chat.Completion).WaitAsync(TimeSpan.FromSeconds(30));
         Assert.Null(reply.Error ?? driven.Error);
         await engine.WhenStepSettledAsync().WaitAsync(TimeSpan.FromSeconds(30));
-        Assert.Equal((replies, drives), (ended[0].OutputTokenCount, ended[1].OutputTokenCount));
+        Assert.Equal((replies, drives, replies), (ended[0].OutputTokenCount, ended[1].OutputTokenCount, ended[2].OutputTokenCount));
         Assert.Empty(model.ProtocolViolations);
         int[] tokens = reply.OutputTokens.ToArray();
         Assert.Equal(Enumerable.Range(0, replies).Select(t => model.ExpectedNext(prompt.Count - 1 + t)), tokens);
         Assert.Equal(Enumerable.Range(0, drives).Select(t => model.ExpectedNext(prompt.Count - 1 + t)), driven.OutputTokens);
         var together = new List<(bool, string, int)[]>();
         for (int i = 0; i < marks.Count; i++)
-            if (marks[i].Both)
+            if (marks[i].All)
                 together.Add(model.Forwards.Skip(marks[i].From).Take((i + 1 < marks.Count ? marks[i + 1].From : model.Forwards.Count) - marks[i].From).ToArray());
         return (together, tokens, model);
     }
@@ -149,23 +151,36 @@ public partial class SpeculativeExecutionTests
 
     /// <summary>A governor that has timed the verified windows (eight, behind one that may be cold) holds plain steps against them (three, behind one):
     /// it gets them beside others too, each timed by itself. It took none of the shared ones, and then nothing was drafted for as long as the others were
-    /// there. Where somebody waits for the words by then (<paramref name="waitedFor"/>), it goes on waiting itself.</summary>
+    /// there. Where somebody waits for the words by then (<paramref name="waitedFor"/>), it goes on waiting itself: also the one of a spoken reply and a
+    /// chat that are verified together (<paramref name="chats"/>).</summary>
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task AGovernorGetsTheStepsItWaitsFor(bool waitedFor)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task AGovernorGetsTheStepsItWaitsFor(bool waitedFor, bool chats)
     {
         var (together, _, _) = await BesideADrivenRequest(SpeculatorRegistry.NGram, urgent: false, repeats: true, governed: true, replies: 120, drives: 30,
-            waitedForAfter: waitedFor ? 9 : int.MaxValue);
-        int apart = together.Count(step => step.Any(forward => forward is { Verify: true, Who: "reply", Window: 1 }));
-        int windows = together.Count(step => step.Any(forward => forward is { Verify: true, Who: "reply", Window: > 1 }));
-        Assert.Equal(waitedFor ? 0 : 4, apart);
-        if (waitedFor) Assert.Equal(9, windows);
-        else Assert.InRange(windows, 9, 24);
-        // (The reply's last token needs no forward: that step is the other's.)
-        int shared = together.Count(step => step is [(false, "driven reply", 1)]);
-        Assert.InRange(together.Count - apart - windows - shared, 0, 1);
-        Assert.Equal(waitedFor, shared > 0);
+            waitedForAfter: waitedFor ? 9 : int.MaxValue, chats: chats);
+        string verified = chats ? "chat reply" : "reply", everyone = chats ? "chat driven reply" : "driven reply";
+        string Kind((bool Verify, string Who, int Window)[] step) => step switch
+        {
+            [(false, var who, 1)] when who == everyone => "shared",
+            _ when step.Any(forward => forward is { Verify: true, Window: > 1 } && forward.Who == verified) => "window",
+            _ when step.Any(forward => forward is { Verify: true, Window: 1 } && forward.Who == verified) => "apart",
+            _ => "other",
+        };
+        string[] kinds = together.Select(Kind).ToArray();
+        Assert.All(kinds[..9], kind => Assert.Equal("window", kind));
+        if (waitedFor)
+        {
+            Assert.DoesNotContain("apart", kinds);
+            Assert.All(kinds[9..15], kind => Assert.Equal("shared", kind));
+            return;
+        }
+        // (What it then finds is the clock's: more windows, or a rest from them, which is shared steps again.)
+        Assert.All(kinds[9..13], kind => Assert.Equal("apart", kind));
+        Assert.DoesNotContain("apart", kinds[13..]);
     }
 
     /// <summary>What a lookup finds, and what a learned drafter proposes, is verified as ever: in a forward of its own.</summary>
