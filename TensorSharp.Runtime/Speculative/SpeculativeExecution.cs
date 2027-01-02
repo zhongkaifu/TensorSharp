@@ -528,7 +528,7 @@ namespace TensorSharp.Runtime.Speculative
 
         /// <summary>Whether this request's drafter picks up after plain decode steps it did not see (so a park can run
         /// them): a lookup, or a per-token head without state of its own.</summary>
-        internal bool CanParkOnPlainDecode
+        private bool CanParkOnPlainDecode
             => CanSeedCommitted && (!NeedsHidden || (_speculator.DraftsPerToken && _speculator.CanArmAfterPrefixReuse));
 
         /// <summary>

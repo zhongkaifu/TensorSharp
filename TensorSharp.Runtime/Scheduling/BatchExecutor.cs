@@ -3166,9 +3166,9 @@ namespace TensorSharp.Runtime.Scheduling
             return speculating;
         }
 
-        /// <summary>Whether the drafter of this request, which speculates already, picks up after a plain step it did not see.</summary>
+        /// <summary>Whether the drafter of this request, which speculates already, loses nothing by a plain step it did not see.</summary>
         private bool CanSkipItsDrafter(SequenceState seq)
-            => _fusedSpecCtx.TryGetValue(seq.RequestId, out var ctx) && ctx.Exec is { CanParkOnPlainDecode: true };
+            => _fusedSpecCtx.TryGetValue(seq.RequestId, out var ctx) && ctx.Exec is { ReadsTokensAlone: true };
 
         private void CompleteUnified(SequenceState seq, int forwarded, int sampled, float[]? logits, long ticks,
             List<SequenceStepResult> results)
@@ -4529,8 +4529,12 @@ namespace TensorSharp.Runtime.Scheduling
             // No one here has a proposal, and the step forwards rows of requests that do not speculate as well: the anchors go with
             // those, in one forward. In two of them, a spoken reply beside the request that writes its listener's words down took 122 ms
             // a token of a 27B model on an M5 Pro where one takes 73, and its voice needs a token every 80. (Nothing was consumed: the
-            // anchors' draws are published. The governors count the step, and take no sample of a time that holds others' rows.)
-            if (besideOthers && longest == 0 && !suffix && Array.TrueForAll(ctxs, ctx => ctx.Exec.ReadsTokensAlone))
+            // anchors' draws are published.) The governors count the step, and take no sample of a time that holds others' rows: one that
+            // waits for just those samples gets its few steps apart, or nothing would be drafted again for as long as the others are there.
+            // (Not while somebody waits for the words: nobody drafts for those.)
+            bool measuresPlain = !Array.Exists(blocked, no => no)
+                && (solo ? ctxs[0].Exec.Governor.AwaitsPlainSteps : batchGovernor is { Cost.AwaitsPlainSteps: true });
+            if (besideOthers && longest == 0 && !suffix && !measuresPlain && Array.TrueForAll(ctxs, ctx => ctx.Exec.ReadsTokensAlone))
             {
                 if (batchGovernor != null)
                 {

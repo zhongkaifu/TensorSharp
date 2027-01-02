@@ -76,12 +76,12 @@ public partial class SpeculativeExecutionTests
 
     /// <summary>A speculating reply of 24 tokens beside a driven one of 12: the forwards of the steps that both decode in, and the reply.</summary>
     private static async Task<(List<(bool Verify, string Who, int Window)[]> Together, int[] Reply, UnifiedSpeculativeModel Model)> BesideADrivenRequest(
-        string speculator, bool urgent, bool repeats)
+        string speculator, bool urgent, bool repeats, bool governed = false, int replies = 24, int drives = 12, int waitedForAfter = int.MaxValue)
     {
-        var model = new UnifiedSpeculativeModel { ResumesAfterGap = true };
+        var model = new UnifiedSpeculativeModel { ResumesAfterGap = true, ExactVerifyWindow = governed };
         var options = new SpeculationOptions
         {
-            Enabled = true, SpeculatorName = speculator, MaxDraftTokens = 4, MaxDraftTokensExplicit = true, MinDraftProb = 0f, GovernorDisabledForTests = true,
+            Enabled = true, SpeculatorName = speculator, MaxDraftTokens = 4, MaxDraftTokensExplicit = true, MinDraftProb = 0f, GovernorDisabledForTests = !governed,
         };
         var gate = new ComputeGate();
         gate.Close();
@@ -99,18 +99,20 @@ public partial class SpeculativeExecutionTests
         };
         // (The model's tokens come again after 64 of them: a prompt that holds as many has every next one in it.)
         List<int> prompt = repeats ? Enumerable.Range(0, 80).Select(at => at == 0 ? 1 : model.ExpectedNext(at - 1)).ToList() : Enumerable.Range(1, 6).ToList();
-        var reply = new SequenceState("reply", prompt, 24, BlockSize, SamplingConfig.Greedy) { UrgentTokens = urgent ? 99 : 0 };
-        var driven = new SequenceState("driven", prompt, 12, BlockSize, SamplingConfig.Greedy) { StepDriver = new TakesWhatIsDrawn() };
+        // (Or somebody waits for the reply from so many windows with proposals on.)
+        bool WaitsNow() { lock (model.Forwards) return model.Forwards.Count(forward => forward is { Verify: true, Window: > 1 }) >= waitedForAfter; }
+        var reply = new SequenceState("reply", prompt, replies, BlockSize, SamplingConfig.Greedy) { UrgentTokens = urgent ? 99 : 0, IsWaitedFor = WaitsNow };
+        var driven = new SequenceState("driven", prompt, drives, BlockSize, SamplingConfig.Greedy) { StepDriver = new TakesWhatIsDrawn() };
         InferenceRequestHandle one = engine.SubmitRequest(reply), other = engine.SubmitRequest(driven);
         gate.Open();
         InferenceCompletion[] ended = await Task.WhenAll(one.Completion, other.Completion).WaitAsync(TimeSpan.FromSeconds(30));
         Assert.Null(reply.Error ?? driven.Error);
         await engine.WhenStepSettledAsync().WaitAsync(TimeSpan.FromSeconds(30));
-        Assert.Equal((24, 12), (ended[0].OutputTokenCount, ended[1].OutputTokenCount));
+        Assert.Equal((replies, drives), (ended[0].OutputTokenCount, ended[1].OutputTokenCount));
         Assert.Empty(model.ProtocolViolations);
         int[] tokens = reply.OutputTokens.ToArray();
-        Assert.Equal(Enumerable.Range(0, 24).Select(t => model.ExpectedNext(prompt.Count - 1 + t)), tokens);
-        Assert.Equal(Enumerable.Range(0, 12).Select(t => model.ExpectedNext(prompt.Count - 1 + t)), driven.OutputTokens);
+        Assert.Equal(Enumerable.Range(0, replies).Select(t => model.ExpectedNext(prompt.Count - 1 + t)), tokens);
+        Assert.Equal(Enumerable.Range(0, drives).Select(t => model.ExpectedNext(prompt.Count - 1 + t)), driven.OutputTokens);
         var together = new List<(bool, string, int)[]>();
         for (int i = 0; i < marks.Count; i++)
             if (marks[i].Both)
@@ -118,20 +120,52 @@ public partial class SpeculativeExecutionTests
         return (together, tokens, model);
     }
 
-    /// <summary>A lookup that finds nothing, and words that somebody waits for (for which no one drafts, whatever the drafter): one forward a step.</summary>
+    /// <summary>A lookup that finds nothing, or that looks for nothing, for somebody waits for the words: one forward a step.</summary>
     [Theory]
-    [InlineData(SpeculatorRegistry.NGram, false)]
-    [InlineData(SpeculatorRegistry.NGram, true)]
-    [InlineData(SpeculatorRegistry.DraftHead, true)]
-    public async Task WhereNoOneHasAProposal_AStepIsOneForward(string speculator, bool urgent)
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WhereNoOneHasAProposal_AStepIsOneForward(bool urgent)
     {
-        var (together, _, model) = await BesideADrivenRequest(speculator, urgent, repeats: false);
+        var (together, _, model) = await BesideADrivenRequest(SpeculatorRegistry.NGram, urgent, repeats: false);
         Assert.InRange(together.Count, 10, 12);
-        // (The first step of a request that somebody waits for arms its drafter: a learned one runs its verify there.)
-        foreach (var step in speculator == SpeculatorRegistry.DraftHead ? together.Skip(1) : together)
-            Assert.Equal((false, "driven reply", 1), Assert.Single(step));
+        Assert.All(together, step => Assert.Equal((false, "driven reply", 1), Assert.Single(step)));
         // Alone, it takes its own steps again, and its drafter picks up where it is.
         Assert.Contains(model.Forwards, forward => forward is { Verify: true, Who: "reply" });
+    }
+
+    /// <summary>A learned drafter goes on from the trunk's rows, and may keep rows of its own for every token: it sees them all, also of words that
+    /// somebody waits for and nobody drafts for.</summary>
+    [Fact]
+    public async Task ALearnedDrafterSeesEveryToken()
+    {
+        var (together, _, _) = await BesideADrivenRequest(SpeculatorRegistry.DraftHead, urgent: true, repeats: false);
+        Assert.InRange(together.Count, 10, 12);
+        Assert.All(together, step =>
+        {
+            Assert.Contains(step, forward => forward is { Verify: true, Who: "reply" });
+            Assert.Contains(step, forward => forward is { Verify: false, Who: "driven" });
+        });
+    }
+
+    /// <summary>A governor that has timed the verified windows (eight, behind one that may be cold) holds plain steps against them (three, behind one):
+    /// it gets them beside others too, each timed by itself. It took none of the shared ones, and then nothing was drafted for as long as the others were
+    /// there. Where somebody waits for the words by then (<paramref name="waitedFor"/>), it goes on waiting itself.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AGovernorGetsTheStepsItWaitsFor(bool waitedFor)
+    {
+        var (together, _, _) = await BesideADrivenRequest(SpeculatorRegistry.NGram, urgent: false, repeats: true, governed: true, replies: 120, drives: 30,
+            waitedForAfter: waitedFor ? 9 : int.MaxValue);
+        int apart = together.Count(step => step.Any(forward => forward is { Verify: true, Who: "reply", Window: 1 }));
+        int windows = together.Count(step => step.Any(forward => forward is { Verify: true, Who: "reply", Window: > 1 }));
+        Assert.Equal(waitedFor ? 0 : 4, apart);
+        if (waitedFor) Assert.Equal(9, windows);
+        else Assert.InRange(windows, 9, 24);
+        // (The reply's last token needs no forward: that step is the other's.)
+        int shared = together.Count(step => step is [(false, "driven reply", 1)]);
+        Assert.InRange(together.Count - apart - windows - shared, 0, 1);
+        Assert.Equal(waitedFor, shared > 0);
     }
 
     /// <summary>What a lookup finds, and what a learned drafter proposes, is verified as ever: in a forward of its own.</summary>
