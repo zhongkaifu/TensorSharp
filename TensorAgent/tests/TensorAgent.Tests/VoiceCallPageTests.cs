@@ -286,6 +286,38 @@ public sealed partial class WebUiPageTests
         Assert.Equal("""{"answer":"Here it","cut":true}""", result.GetProperty("cut").GetRawText());
     }
 
+    /// <summary>The model answers what it hears, and may write it down later: the chat shows both in the order in which they were said, so what follows the
+    /// user's words waits until there are some.</summary>
+    [WebJavaScriptFact]
+    public void ACallIsShownInTheOrderInWhichItWasSaid()
+    {
+        Assert.Contains(".turn.wordless, .turn.wordless ~ * { display: none !important; }",
+            File.ReadAllText(Path.Combine(Repo, "TensorAgent", "src", "TensorAgent.Maui", "wwwroot", "index.html")), StringComparison.Ordinal);
+        JsonElement result = Run(CalledModel, """
+            pickUp();
+            // (As that rule has it.)
+            function visible() {
+              var waits = false;
+              return __page.byId['chat'].children.filter(function (n) {
+                waits = waits || n.classList.contains('wordless');
+                return !waits && n.classList.contains('turn');
+              }).map(function (n) { return n.textContent; });
+            }
+            var first = phone.page.caption('user'), steps = [];
+            say('assistant', 'I am on it.'); steps.push(visible());
+            first.set('Compare the', false); steps.push(visible());
+            first.set('Compare the flights to Rome', true);
+            var noise = phone.page.caption('user');
+            say('assistant', 'Nothing yet.'); steps.push(visible());
+            noise.set('', true); steps.push(visible());
+            return settle(10).then(function () { return { steps: steps, kept: kept() }; });
+            """);
+        Assert.Equal("""
+            [[],["Compare the","I am on it."],["Compare the flights to Rome","I am on it."],["Compare the flights to Rome","I am on it.","Nothing yet."]]
+            """.Trim(), result.GetProperty("steps").GetRawText());
+        Assert.Equal("""[["user","said","Compare the flights to Rome"],["assistant","said","I am on it."],["assistant","said","Nothing yet."]]""", result.GetProperty("kept").GetRawText());
+    }
+
     /// <summary>What is typed during a call is for the voice, and in the chat at once. Hung up, a message is one as ever.</summary>
     [WebJavaScriptFact]
     public void WhatIsTypedDuringACallIsSaidOnIt()

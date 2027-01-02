@@ -88,9 +88,11 @@ namespace TensorSharp.Server
         /// </summary>
         /// <param name="scope">Whose conversation the prompts are of, or null: each stands by itself.</param>
         /// <param name="sharesClip">Another request of that conversation begins with the prompt up to the end of its last clip.</param>
+        /// <param name="begins">What the answers begin with (tokens), which the model goes on from, or null.</param>
+        /// <param name="isAhead">Nobody waits for the answers yet: what anybody does wait for goes first.</param>
         private async Task AskAboutSpeechAsync(ModelBase model, InferenceEngine engine, string kind,
             IReadOnlyList<(List<ChatMessage> Prompt, ISequenceStepDriver Driver)> questions, int maxNewTokens, CancellationToken cancellationToken, string scope = null,
-            bool sharesClip = false)
+            bool sharesClip = false, IReadOnlyList<int> begins = null, bool isAhead = false)
         {
             var clock = Stopwatch.StartNew();
             var asked = new List<SequenceState>();
@@ -98,7 +100,7 @@ namespace TensorSharp.Server
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             var running = new List<Task<InferenceCompletion>>();
             // Until they are submitted: they run in the same steps, and with the reply that is begun meanwhile.
-            using var preparing = new PreparationHold(engine, isLive: true);
+            using PreparationHold preparing = isAhead ? null : new PreparationHold(engine, isLive: true);
             try
             {
                 await MayEncodeAsync(model, cancellationToken).ConfigureAwait(false);
@@ -108,6 +110,7 @@ namespace TensorSharp.Server
                     string requestId = $"{kind}-{Guid.NewGuid():N}";
                     List<int> prompt = _kvCacheRenderer.RenderToTokens(model.Tokenizer, model.Config.ChatTemplate, messages,
                         model.Config.Architecture, addGenerationPrompt: true, tools: null, enableThinking: false);
+                    if (begins != null) prompt.AddRange(begins);
                     GpuLockWaiters.Enter(preparationLock);
                     lock (preparationLock)
                     {
@@ -125,7 +128,7 @@ namespace TensorSharp.Server
                             KeptPrefixTokens = kept,
                             LeastKeptTokens = WorthAState,
                             IsLive = true,
-                            Priority = LivePriority,
+                            Priority = isAhead ? AheadPriority : LivePriority,
                             // (A reply waits for all of a short answer, and for no part of a transcript.)
                             UrgentTokens = maxNewTokens <= SpokenLanguageDriver.MostTokens ? maxNewTokens : 0,
                         });
@@ -141,7 +144,7 @@ namespace TensorSharp.Server
                     cancellationToken.ThrowIfCancellationRequested();
                     throw new ModelUnloadedException(ex);
                 }
-                preparing.Release();
+                preparing?.Release();
                 InferenceCompletion[] ended = await Task.WhenAll(running).ConfigureAwait(false);
                 cancellationToken.ThrowIfCancellationRequested();
                 if (Array.Exists(ended, end => end.Status == SequenceStatus.FinishedAborted))

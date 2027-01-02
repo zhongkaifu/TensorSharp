@@ -27,7 +27,7 @@ namespace TensorSharp.Server
     internal sealed partial class ChatGenerationPipeline
     {
         /// <summary>What a live conversation asks of the model goes before all other requests (<see cref="SequenceState.Priority"/>), of its own first what the
-        /// user waits for and then what is read ahead. While a reply's voice has next to nothing left to say, all else waits for its next words
+        /// user waits for and then what is read ahead, or written down while they still speak. While a reply's voice has next to nothing left to say, all else waits for its next words
         /// (<see cref="SequenceState.IsWaitedFor"/>); without a voice of its own, for its first ones, about a clause (<see cref="SequenceState.UrgentTokens"/>).</summary>
         private const int LivePriority = 2, AheadPriority = 1, FirstWordsTokens = 24;
 
@@ -525,23 +525,28 @@ namespace TensorSharp.Server
         /// <summary>What is said in a clip of speech, as the loaded model writes it down. The prefix cache keeps nothing of it but the prompt before the
         /// clip.</summary>
         /// <param name="language">The language it is in (a code), or null: the model finds out.</param>
-        internal async IAsyncEnumerable<string> WriteDownSpeechAsync(string clipPath, string language, int maxTokens,
-            [EnumeratorCancellation] CancellationToken cancellationToken)
+        /// <param name="begins">What is known to be written down first (the clip goes on from a shorter one), which the model goes on from, or null.</param>
+        /// <param name="isAhead">The speaker goes on: what anybody waits for goes first.</param>
+        /// <returns>What it writes after <paramref name="begins"/>.</returns>
+        internal async IAsyncEnumerable<WrittenToken> WriteDownSpeechAsync(string clipPath, string language, IReadOnlyList<int> begins, int maxTokens,
+            [EnumeratorCancellation] CancellationToken cancellationToken, bool isAhead = false)
         {
             ArgumentException.ThrowIfNullOrEmpty(clipPath);
             ModelBase model = _lifecycle.Model ?? throw new InvalidOperationException("No model is loaded.");
             List<ChatMessage> asked = ToWriteDown(WriterOf(model), clipPath, language);
-            var tokens = Channel.CreateUnbounded<int>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
-            using var driver = new SpeechWritingDriver(new SpeechWritingDriver.Contest(0), model.Tokenizer.IsEos, token => tokens.Writer.TryWrite(token));
+            var tokens = Channel.CreateUnbounded<(int Token, double Probability)>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
+            using var driver = new SpeechWritingDriver(new SpeechWritingDriver.Contest(0), model.Tokenizer.IsEos, (token, probability) => tokens.Writer.TryWrite((token, probability)));
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            Task writing = AskAboutSpeechAsync(model, EngineOf(model), "heard", new[] { (asked, (ISequenceStepDriver)driver) }, maxTokens, stop.Token);
+            Task writing = AskAboutSpeechAsync(model, EngineOf(model), "heard", new[] { (asked, (ISequenceStepDriver)driver) }, maxTokens, stop.Token, begins: begins, isAhead: isAhead);
             _ = writing.ContinueWith(end => tokens.Writer.TryComplete(end.Exception?.InnerException), CancellationToken.None,
                 TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
             try
             {
                 var text = new TokenText(model.Tokenizer);
-                await foreach (int token in tokens.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
-                    if (text.Of(token) is { Length: > 0 } piece) yield return piece;
+                // (A character may be begun there and completed here.)
+                foreach (int token in begins ?? Array.Empty<int>()) text.Of(token);
+                await foreach ((int token, double probability) in tokens.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+                    yield return new WrittenToken(token, text.Of(token), probability);
                 await writing.ConfigureAwait(false);
             }
             finally

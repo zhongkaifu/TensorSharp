@@ -175,9 +175,11 @@ body { display: flex; flex-direction: column; }
 .bubble .spoken-reply { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }
 .bubble .spoken-reply audio { flex: 1 1 100%; margin: 0; }
 .bubble .speech-download { display: inline-flex; align-items: center; min-height: 42px; }
-/* What was said on a call, and what its voice asked the agent for. */
+/* What was said on a call, and what its voice asked the agent for. The chat shows it in the order in which it was said: what came after the user's words is
+   shown once there are some of those. (The model answers what it hears: it may write down a short turn only after its reply has begun.) */
 .turn.call-said .bubble > div, .turn.call-task .bubble > div { display: inline; }
 .turn.call-said .bubble::before { content: '\1F4DE'; margin-right: 6px; font-size: 11px; opacity: .7; }
+.turn.wordless, .turn.wordless ~ * { display: none !important; }
 .turn.call-task .bubble { padding: 6px 12px; border: 1px dashed var(--border); background: none; color: var(--muted); font-size: 13px; }
 #callbar:not(:empty) { margin-bottom: 8px; }
 .on-call #abc, .on-call #hold { display: none; }

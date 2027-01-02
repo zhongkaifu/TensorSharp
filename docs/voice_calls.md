@@ -40,6 +40,7 @@ the agent is doing), with one button for the microphone and one to hang up.
 | **Speak at any time** | A pause is not the end of your turn: the model judges from what it hears whether you have finished. If you speak while it does, it stops, and it knows how much of its answer you heard. A short "mm-hm" does not stop it |
 | **Give the agent work** | "Make a file called shopping list with milk, eggs and bread." "Open example.com and tell me the headline." The voice says that it is on it and passes your request on in full |
 | **Go on meanwhile** | Talk about something else, ask "How is it going?", add "and two bottles of soy sauce", or say "stop". What you add reaches the agent between two steps of its work |
+| **Read along** | The chat shows what was said in the order in which it was said: your words, then the answer. In a longer turn yours appear while you speak; the last ones, and those of a short turn, in the first seconds of the answer. A little later a word of yours may still be put right |
 | **Hear the result** | The voice says it in one to three sentences. Tables, code, links and files are in the chat. If the agent needs to know something, the voice asks you |
 | **Type and show** | What you type or paste during a call is read by the voice. Pictures too, if the model sees. Other files are for the agent, and so is what has no answer yet when the call ends |
 | **Hang up** | The agent finishes what it has begun, and then does what else you asked for. The next call in the chat knows what was said and what the agent is doing |

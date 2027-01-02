@@ -1034,8 +1034,11 @@ namespace TensorSharp.Server
 
         /// <summary>What is said in <paramref name="clipPath"/>, as the loaded model writes it down
         /// (<see cref="TensorSharp.Models.Audio.ISpeechTranscribingModel"/>).</summary>
-        internal virtual IAsyncEnumerable<string> WriteDownSpeechAsync(string clipPath, string language, int maxTokens, CancellationToken cancellationToken)
-            => _generation.WriteDownSpeechAsync(clipPath, language, maxTokens, cancellationToken);
+        /// <param name="begins">What is known to be written down first, which the model goes on from, or null.</param>
+        /// <param name="isAhead">The speaker goes on: what anybody waits for goes first.</param>
+        internal virtual IAsyncEnumerable<TensorSharp.Models.Audio.WrittenToken> WriteDownSpeechAsync(string clipPath, string language, IReadOnlyList<int> begins,
+                int maxTokens, CancellationToken cancellationToken, bool isAhead = false)
+            => _generation.WriteDownSpeechAsync(clipPath, language, begins, maxTokens, cancellationToken, isAhead);
 
         /// <summary>What is said in a clip of speech whose language is not known, the likeliest words first
         /// (<see cref="ChatGenerationPipeline.HearSpeechAsync"/>).</summary>

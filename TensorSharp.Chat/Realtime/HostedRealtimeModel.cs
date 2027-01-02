@@ -42,7 +42,7 @@ namespace TensorSharp.Server.Realtime
         private readonly IDisposable _conversation;
 
         // What was said in the user's clips.
-        private readonly Dictionary<string, Writing> _said = new();
+        private readonly Dictionary<string, SpokenWords> _said = new();
 
         // What stands beside the clips with which the user changed their language: it stays there, or the model would fall back into the one before.
         private readonly ConcurrentDictionary<string, string> _changes = new();
@@ -354,78 +354,23 @@ namespace TensorSharp.Server.Realtime
 
         /// <summary>What is said in a clip, which is written down once, whoever wants it first and whatever becomes of the reply it is wanted for: every
         /// later prompt has it the same.</summary>
-        private Writing WritingOf(string clip, string? language, string? likely)
+        /// <param name="earlier">What was written down of less of the same turn, or null. Where the model goes on from that, this is only for the one who asks.</param>
+        /// <param name="isAhead">The turn goes on after the clip, and nobody waits for its words.</param>
+        private SpokenWords WritingOf(string clip, string? language, string? likely, SpokenWords? earlier = null, bool isAhead = false)
         {
             lock (_said)
             {
-                if (_said.TryGetValue(clip, out Writing? known) && !known.Words.IsFaulted && !known.Words.IsCanceled) return known;
-                return _said[clip] = new Writing(language, _ending.Token, stopped => language == null && _writer!.LanguagesToName.Count > 0
-                    ? LikeliestAsync(clip, likely, stopped) : WriteDown(clip, language, stopped));
+                if (_said.TryGetValue(clip, out SpokenWords? known) && !known.Words.IsFaulted && !known.Words.IsCanceled) return known;
+                var words = new SpokenWords(language, earlier, _ending.Token, (begins, stopped) => language == null && _writer!.LanguagesToName.Count > 0
+                    ? LikeliestAsync(clip, likely, stopped) : WriteDown(clip, language, begins, isAhead, stopped));
+                if (words.IsWhole) _said[clip] = words;
+                return words;
             }
         }
 
-        private async IAsyncEnumerable<string> LikeliestAsync(string clip, string? likely, [EnumeratorCancellation] CancellationToken cancellationToken)
+        private async IAsyncEnumerable<WrittenToken> LikeliestAsync(string clip, string? likely, [EnumeratorCancellation] CancellationToken cancellationToken)
         {
-            yield return await HearAsync(clip, likely, cancellationToken).ConfigureAwait(false);
-        }
-
-        /// <summary>What is said in a clip, as it is being written down.</summary>
-        private sealed class Writing
-        {
-            private readonly StringBuilder _text = new();
-            private readonly CancellationTokenSource _stop;
-            private TaskCompletionSource _more = new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-            public Writing(string? language, CancellationToken ending, Func<CancellationToken, IAsyncEnumerable<string>> write)
-            {
-                Language = language;
-                _stop = CancellationTokenSource.CreateLinkedTokenSource(ending);
-                CancellationToken stopped = _stop.Token;
-                Words = Task.Run(async () =>
-                {
-                    await foreach (string piece in write(stopped).ConfigureAwait(false)) Add(piece);
-                    lock (_text) return _text.ToString().Trim();
-                });
-            }
-
-            /// <summary>The language the model was told it is in, or null.</summary>
-            public string? Language { get; }
-
-            /// <summary>All of it.</summary>
-            public Task<string> Words { get; }
-
-            public void Stop() => _stop.Cancel();
-
-            private void Add(string piece)
-            {
-                TaskCompletionSource more;
-                lock (_text)
-                {
-                    _text.Append(piece);
-                    (more, _more) = (_more, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
-                }
-                more.SetResult();
-            }
-
-            /// <summary>It as it comes, from its beginning.</summary>
-            public async IAsyncEnumerable<string> ReadAsync([EnumeratorCancellation] CancellationToken cancellationToken)
-            {
-                for (int read = 0; ;)
-                {
-                    bool whole = Words.IsCompleted;     // (before the look at what there is)
-                    string piece;
-                    Task more;
-                    lock (_text) (piece, more) = (_text.ToString(read, _text.Length - read), _more.Task);
-                    read += piece.Length;
-                    if (piece.Length > 0) yield return piece;
-                    else if (!whole) await Task.WhenAny(more, Words).WaitAsync(cancellationToken).ConfigureAwait(false);
-                    else
-                    {
-                        await Words.ConfigureAwait(false);
-                        yield break;
-                    }
-                }
-            }
+            yield return new WrittenToken(0, await HearAsync(clip, likely, cancellationToken).ConfigureAwait(false), 1);
         }
 
         /// <summary>Someone may still read what was said in the clip.</summary>
@@ -436,7 +381,7 @@ namespace TensorSharp.Server.Realtime
 
         public void Forget(string clip)
         {
-            Writing? writing;
+            SpokenWords? writing;
             lock (_said) _said.Remove(clip, out writing);
             writing?.Stop();
             _changes.TryRemove(clip, out _);
@@ -460,19 +405,32 @@ namespace TensorSharp.Server.Realtime
         /// <summary>No one speaks more than some tokens a second.</summary>
         private int MostTokens(string clip) => _hosting.ResolveMaxTokens(64 + (int)(16 * new FileInfo(clip).Length / (2.0 * SpeechDetector.SampleRate)));
 
-        private IAsyncEnumerable<string> WriteDown(string clip, string? language, CancellationToken cancellationToken)
-            => _service.WriteDownSpeechAsync(clip, language, MostTokens(clip), cancellationToken);
+        private IAsyncEnumerable<WrittenToken> WriteDown(string clip, string? language, IReadOnlyList<int> begins, bool isAhead, CancellationToken cancellationToken)
+            => _service.WriteDownSpeechAsync(clip, language, begins, MostTokens(clip), cancellationToken, isAhead);
+
+        /// <summary>(A model that is asked in several ways at once, and may take other words in the end, has none to go on from.)</summary>
+        public bool WritesAlong => _writer is { LanguagesToName.Count: 0 };
+
+        public ISpokenWords WriteAlong(string clip, ISpokenWords? earlier, RealtimeTranscription options, string? likely, bool ends)
+        {
+            SpokenWords words = WritingOf(clip, options.Language, likely, earlier is SpokenWords before && before.Language == options.Language ? before : null, isAhead: !ends);
+            earlier?.Stop();
+            return words;
+        }
 
         public async IAsyncEnumerable<string> TranscribeAsync(string clip, RealtimeTranscription options, [EnumeratorCancellation] CancellationToken cancellationToken)
         {
             RequireModel();
             if (_writer == null) throw new NotSupportedException($"{Name} does not write down what it hears.");
-            Writing writing = WritingOf(clip, options.Language, likely: null);
+            SpokenWords writing = WritingOf(clip, options.Language, likely: null);
             // (Another language named makes another question, where the model asks for it.)
-            IAsyncEnumerable<string> words = options.Language == null || options.Language == writing.Language
-                || _writer.TranscriptionPrompt(options.Language) == _writer.TranscriptionPrompt(writing.Language) ? writing.ReadAsync(cancellationToken)
-                : WriteDown(clip, options.Language, cancellationToken);
-            await foreach (string piece in words.ConfigureAwait(false)) yield return piece;
+            if (options.Language == null || options.Language == writing.Language || _writer.TranscriptionPrompt(options.Language) == _writer.TranscriptionPrompt(writing.Language))
+            {
+                await foreach (string piece in writing.ReadAsync(cancellationToken).ConfigureAwait(false)) yield return piece;
+                yield break;
+            }
+            await foreach (WrittenToken written in WriteDown(clip, options.Language, Array.Empty<int>(), isAhead: false, cancellationToken).ConfigureAwait(false))
+                if (written.Text.Length > 0) yield return written.Text;
         }
 
         public ValueTask DisposeAsync()

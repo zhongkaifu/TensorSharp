@@ -1398,8 +1398,10 @@ asyncio.run(main())
 只有最后四张如此：在它们之前的每一张都算作一轮。
 
 **转写。** 会话中带有 `audio.input.transcription` 时，用户说的话通过
-`conversation.item.input_audio_transcription.delta` 和 `.completed` 到达。回复不等待转写：转写在回复的第一声之后才开始，没有回复时则立即开始。
-Sophon-Realtime-4B-Flash 以 `.failed` 回应，代码为 `transcription_not_supported`。
+`conversation.item.input_audio_transcription.delta` 和 `.completed` 到达。回复不等待转写。Sophon-Realtime v2 在用户还在说话时就发送前面的字，
+其 `item_id` 就是 `input_audio_buffer.speech_started` 给出的那个；其余的字在回复的第一声之后发送，没有回复时则立即发送。LFM3-Omni 到那时才开始
+转写。`.completed` 中的文字根据整轮话写成，可能与各个 `delta` 拼起来的不同：请用它替换它们。Sophon-Realtime-4B-Flash 以 `.failed` 回应，代码为
+`transcription_not_supported`。
 
 与 OpenAI 服务的不同之处：
 

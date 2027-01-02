@@ -189,10 +189,13 @@ internal sealed class ScriptedRealtimeModel : IRealtimeModel
 
     public bool FailsToReadAhead { get; set; }
 
+    /// <summary>Reading ahead takes until then (null: no time).</summary>
+    public TaskCompletionSource HasRead { get; init; }
+
     public Task ReadAheadAsync(RealtimeReplyRequest conversation, CancellationToken cancellationToken)
     {
         _ahead.Writer.TryWrite(conversation.History.Select(Reply.Describe).ToArray());
-        return FailsToReadAhead ? Task.FromException(new InvalidOperationException("no memory")) : Task.CompletedTask;
+        return FailsToReadAhead ? Task.FromException(new InvalidOperationException("no memory")) : HasRead?.Task.WaitAsync(cancellationToken) ?? Task.CompletedTask;
     }
 
     public async Task<SpokenTurnState> JudgeTurnAsync(string clip, string language, string lastReply, RealtimeReplyRequest within, CancellationToken cancellationToken)
@@ -211,9 +214,53 @@ internal sealed class ScriptedRealtimeModel : IRealtimeModel
 
     public async IAsyncEnumerable<string> TranscribeAsync(string clip, RealtimeTranscription options, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        var asked = new Clip(Seconds(clip), options);
+        var asked = new Clip(clip, Seconds(clip), options);
         _clips.Writer.TryWrite(asked);
         await foreach (string piece in asked.Pieces.Reader.ReadAllAsync(cancellationToken)) yield return piece;
+    }
+
+    /// <summary>What was asked to be written down along with the user, and not looked at by the test yet.</summary>
+    public ConcurrentQueue<Words> WrittenAlong { get; } = new();
+
+    public bool WritesAlong { get; init; }
+
+    public ISpokenWords WriteAlong(string clip, ISpokenWords earlier, RealtimeTranscription options, string likely, bool ends)
+    {
+        earlier?.Stop();
+        var words = new Words(clip, Seconds(clip), options.Language, likely, (Words)earlier, ends);
+        WrittenAlong.Enqueue(words);
+        return words;
+    }
+
+    /// <summary>The next of them, which there is already.</summary>
+    public Words NextWords() => WrittenAlong.TryDequeue(out Words words) ? words : throw new InvalidOperationException("the session had nothing written down");
+
+    /// <summary>A clip that is written down along with the user, and what it goes on from: the test says when that is done, and what it came to.</summary>
+    internal sealed record Words(string Path, double Seconds, string Language, string Likely, Words Earlier, bool Ends) : ISpokenWords
+    {
+        private readonly TaskCompletionSource _written = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public bool IsStopped => _written.Task.IsCanceled;
+
+        public bool IsWhole => Earlier is not { Certain.Length: > 0 };
+
+        private string _text = "";
+
+        public string Certain { get; private set; } = "";
+
+        public async IAsyncEnumerable<string> ReadAsync([EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            await _written.Task.WaitAsync(cancellationToken);
+            yield return _text;
+        }
+
+        public void Write(string certain, string text = null)
+        {
+            (Certain, _text) = (certain, text ?? certain);
+            _written.SetResult();
+        }
+
+        public void Stop() => _written.TrySetCanceled();
     }
 
     /// <summary>The clips nothing more is wanted of.</summary>
@@ -244,7 +291,7 @@ internal sealed class ScriptedRealtimeModel : IRealtimeModel
     }
 
     /// <summary>A clip to write down.</summary>
-    internal sealed record Clip(double Seconds, RealtimeTranscription Options)
+    internal sealed record Clip(string Path, double Seconds, RealtimeTranscription Options)
     {
         public Channel<string> Pieces { get; } = Channel.CreateUnbounded<string>();
 

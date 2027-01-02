@@ -517,6 +517,28 @@ test('messages keep their numbers when one of a call turns out to be empty', asy
   assert.deepEqual(ui.container.children.map(child => child.dataset.idx), [0, 1, 2]);
 });
 
+test('a call is shown in the order in which it was said: what follows the user\'s words waits until there are some', async () => {
+  assert.match(html, /\.message\.wordless, \.message\.wordless ~ \* \{ display: none !important; \}/);
+  const ui = page(), chat = ui.call();
+  const is = (child, name) => child.className.split(' ').includes(name);
+  // (As that rule has it.)
+  const shown = () => ui.container.children.filter((child, at, all) => !all.slice(0, at + 1).some(one => is(one, 'wordless')))
+    .map(child => child.querySelector('.bubble-text').textContent);
+  const first = chat.caption('user'), reply = chat.caption('assistant');
+  reply.set('I am on it.', true);
+  assert.deepEqual(shown(), []);
+  first.set('Compare the', false);
+  assert.deepEqual(shown(), ['Compare the', 'I am on it.']);
+  first.set('Compare the flights to Rome', true);
+  ui.context.addCallMessage({ role: 'user', content: '', call: 'said' }); // (a picture that was sent without a word)
+  const noise = chat.caption('user');
+  chat.caption('assistant').set('Nothing yet.', true);
+  assert.deepEqual(shown(), ['Compare the flights to Rome', 'I am on it.', '']);
+  noise.set('', true);
+  assert.deepEqual(shown(), ['Compare the flights to Rome', 'I am on it.', '', 'Nothing yet.']);
+  assert.deepEqual(ui.history.map(message => message.content), ['Compare the flights to Rome', 'I am on it.', '', 'Nothing yet.']);
+});
+
 test('New Chat takes along what still waits on a call', async () => {
   const ui = page({ deferAbort: true });
   const chat = ui.call();

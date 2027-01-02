@@ -54,7 +54,7 @@ async function settle() { for (let i = 0; i < 5; i++) await new Promise(setImmed
 function phone({ app = false, listens = () => null, connects = () => true, sees = true, agent = TEXTS, add = async () => ({ read: true }) } = {}) {
   const clock = new Clock(), mount = new Element(), sockets = [], tracks = [], added = [], history = [], listeners = {};
   const it = {
-    clock, sockets, tracks, added, history, asked: [], told: [], unheard: [], notes: [], worklets: [], turn: null, ended: undefined, stops: 0, app: { sockets: [], accepts: () => true },
+    clock, sockets, tracks, added, history, asked: [], told: [], unheard: [], notes: [], worklets: [], unwritten: new Set(), turn: null, ended: undefined, stops: 0, app: { sockets: [], accepts: () => true },
     /** The live conversation's last connection, and what the page has said on it but sound. */
     get live() { return sockets.at(-1); },
     get said() { return it.live.sent.filter(message => message.type !== 'input_audio_buffer.append'); },
@@ -143,8 +143,8 @@ function phone({ app = false, listens = () => null, connects = () => true, sees 
     mount, sound: app ? '/sound' : undefined, choices: () => ({}), history: () => history,
     caption(role) {
       const message = { role, content: '', call: 'said' };
-      history.push(message);
-      return { set(text, whole) { message.content = text; if (whole && !text) history.splice(history.indexOf(message), 1); } };
+      history.push(message); it.unwritten.add(message);
+      return { set(text, whole) { message.content = text; it.unwritten[whole ? 'delete' : 'add'](message); if (whole && !text) history.splice(history.indexOf(message), 1); } };
     },
     working: () => it.turn, doing: () => '',
     show(request, message) {
@@ -307,6 +307,40 @@ test('what the voice has just asked for is not lost when the user hangs up while
   await ui.clock.pass(2);
   assert.deepEqual(ui.asked, ['Find a hotel']);
   assert.deepEqual(ui.history.map(message => message.content), ['(spoken)', 'Find a hotel']);
+});
+
+test('the words of the user are in the chat while they speak, and put right when all of them are written down', async () => {
+  const ui = phone();
+  await ui.starts();
+  const words = () => ui.history.map(message => [message.role, message.content]);
+  ui.hears('input_audio_buffer.speech_started', { item_id: 'a' });
+  assert.deepEqual(words(), []);
+  ui.hears('conversation.item.input_audio_transcription.delta', { item_id: 'a', delta: 'Read an' });
+  ui.hears('conversation.item.input_audio_transcription.delta', { item_id: 'a', delta: ' email' });
+  assert.deepEqual(words(), [['user', 'Read an email']]);
+  // The turn ends: its item is that one, and the reply comes after it.
+  ui.hears('conversation.item.added', { item: { id: 'a', role: 'user', content: [{ type: 'input_audio' }] } });
+  ui.hears('response.output_item.added', { item: { id: 'b', type: 'message' } });
+  ui.hears('response.output_audio_transcript.delta', { item_id: 'b', delta: 'To whom?' });
+  assert.deepEqual(words(), [['user', 'Read an email'], ['assistant', 'To whom?']]);
+  ui.hears('conversation.item.input_audio_transcription.completed', { item_id: 'a', transcript: 'Write an email.' });
+  assert.deepEqual(words(), [['user', 'Write an email.'], ['assistant', 'To whom?']]);
+});
+
+test('words that were being written down when the connection was lost are not waited for', async () => {
+  const ui = phone();
+  await ui.starts();
+  for (const id of ['a', 'b']) ui.hears('conversation.item.added', { item: { id, role: 'user', content: [{ type: 'input_audio' }] } });
+  ui.hears('conversation.item.input_audio_transcription.delta', { item_id: 'a', delta: 'Find a' });
+  ui.hears('response.output_item.added', { item: { id: 'c', type: 'message' } });
+  ui.hears('response.output_audio_transcript.delta', { item_id: 'c', delta: 'Let me' });
+  ui.hears('conversation.item.added', { item: { id: 'd', role: 'user', content: [{ type: 'input_audio' }] } });
+  assert.equal(ui.unwritten.size, 3);
+  ui.live.close();
+  await ui.clock.pass(1);
+  assert.equal(ui.sockets.length, 2);
+  assert.equal(ui.unwritten.size, 0, 'the chat would show nothing that comes after them');
+  assert.deepEqual(ui.history.map(message => message.content), ['Find a (spoken)', 'Let me', '(spoken)']);
 });
 
 test('who stops the agent means what waits for it as well', async () => {

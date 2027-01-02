@@ -15,6 +15,9 @@ namespace TensorSharp.Models.Audio
     /// <summary>What a model wrote down of a clip of speech, and how likely those words were to it (the natural logarithm).</summary>
     public readonly record struct SpeechWriting(string Words, double LogLikelihood);
 
+    /// <summary>One token of what a model writes down of a clip of speech, the text that it completes, and how likely it was to the model (0 to 1).</summary>
+    public readonly record struct WrittenToken(int Token, string Text, double Probability);
+
     /// <summary>
     /// The step driver of a request that writes down a clip of speech for a caller that asks for it in several ways at once and keeps
     /// the likeliest words. It takes the likeliest token at each step and adds up how likely they were: a sum that only falls, so
@@ -35,13 +38,13 @@ namespace TensorSharp.Models.Audio
 
         private readonly Contest _contest;
         private readonly Predicate<int> _ends;
-        private readonly Action<int> _written;
+        private readonly Action<int, double> _written;
         private readonly List<int> _tokens = new();
         private bool _over;
 
         /// <param name="ends">The tokens that end what the model writes.</param>
-        /// <param name="written">Is told each token, on the engine's thread, or null.</param>
-        public SpeechWritingDriver(Contest contest, Predicate<int> ends, Action<int> written = null)
+        /// <param name="written">Is told each token and how likely it was (0 to 1), on the engine's thread, or null.</param>
+        public SpeechWritingDriver(Contest contest, Predicate<int> ends, Action<int, double> written = null)
         {
             _contest = contest ?? throw new ArgumentNullException(nameof(contest));
             _ends = ends ?? throw new ArgumentNullException(nameof(ends));
@@ -68,7 +71,8 @@ namespace TensorSharp.Models.Audio
             foreach (float value in logits) largest = Math.Max(largest, value);
             double all = Math.Log(TokenSampler.SumOfExp(logits, largest));
             int token = drawToken();
-            LogLikelihood += logits[token] - largest - all;
+            double likely = logits[token] - largest - all;
+            LogLikelihood += likely;
             if (_ends(token))
             {
                 _over = IsWhole = true;
@@ -76,7 +80,7 @@ namespace TensorSharp.Models.Audio
                 return DriverSlot.Stop();
             }
             _tokens.Add(token);
-            _written?.Invoke(token);
+            _written?.Invoke(token, Math.Exp(likely));
             if (LogLikelihood + _contest.Margin < _contest.Best)
             {
                 _over = true;

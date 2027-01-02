@@ -48,22 +48,32 @@ function watch() {
         if (type === 'response.output_audio.delta') {
           const at = performance.now() / 1000, { sound } = window.__call;
           sound.voice.push([at, event.item_id, event.delta]);
-          if (!heard.has(event.item_id)) { heard.set(event.item_id, { began: at, seconds: 0, still: 0, longest: 0 }); note('< first audio', event.item_id); }
+          if (!heard.has(event.item_id)) { heard.set(event.item_id, { began: at, seconds: 0, still: 0, longest: 0, stands: [] }); note('< first audio', event.item_id); }
           const item = heard.get(event.item_id);
           const silence = Math.max(0, at - item.began - item.seconds - item.still);
           item.still += silence;
           item.longest = Math.max(item.longest, silence);
+          // Where it is loud on both sides of that, it was within a word.
+          const samples = new Int16Array(Uint8Array.from(atob(event.delta), c => c.charCodeAt(0)).buffer), edge = 960;
+          const loud = part => +(part.reduce((most, sample) => Math.max(most, Math.abs(sample)), 0) / 32768).toFixed(3);
+          if (silence > 0.02) item.stands.push([+item.seconds.toFixed(2), +silence.toFixed(2), Math.min(item.loud ?? 0, loud(samples.subarray(0, edge)))]);
+          item.loud = loud(samples.subarray(-edge));
           item.seconds += event.delta.length * 0.75 / 48000;
           return;
         }
         if (type === 'response.output_audio_transcript.delta') words.set(event.item_id, (words.get(event.item_id) ?? '') + event.delta);
         if (type === 'response.output_audio.done' && heard.has(event.item_id)) {
-          const { seconds, still, longest } = heard.get(event.item_id);
+          const { seconds, still, longest, stands } = heard.get(event.item_id);
           const usual = [...words.get(event.item_id) ?? ''].reduce((sum, c) => sum + (c > '\u2e80' ? 0.22 : 0.065), 0);
-          note('< all audio', { seconds: +seconds.toFixed(2), usual: +usual.toFixed(2), still: +still.toFixed(2), longest: +longest.toFixed(2) });
+          note('< all audio', { seconds: +seconds.toFixed(2), usual: +usual.toFixed(2), still: +still.toFixed(2), longest: +longest.toFixed(2), stands });
           return;
         }
         if (type === 'response.function_call_arguments.done' && event.name === 'ask_agent' && /"request"\s*:\s*"\s*[^\s"]/.test(event.arguments)) tasks.push(now());
+        if (type === 'conversation.item.input_audio_transcription.delta') { // (The first of them come while the user still speaks.)
+          words.set(event.item_id, (words.get(event.item_id) ?? '') + event.delta);
+          note('< words', words.get(event.item_id));
+          return;
+        }
         if (/\.delta$|input_audio_buffer\.committed|content_part|output_item\.done|item\.done|output_audio\.done|rate_limits/.test(type)) return;
         note('< ' + type, event.transcript ?? event.arguments ?? (event.error && event.error.message) ?? (event.response && { status: event.response.status, why: event.response.status_details }) ?? (event.item && event.item.type) ?? null);
       });

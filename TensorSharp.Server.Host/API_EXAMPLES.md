@@ -1552,9 +1552,11 @@ if the model does not see. `conversation.item.retrieve` gives the picture back; 
 without words count as part of the turn that follows them, but only the last four in a row: each before those is a turn.
 
 **Transcripts.** With `audio.input.transcription` in the session, what the user said comes in
-`conversation.item.input_audio_transcription.delta` and `.completed`. A reply does not wait for it: the transcript is begun
-after the reply's first sound, or at once where there is no reply. Sophon-Realtime-4B-Flash answers with `.failed` and the
-code `transcription_not_supported`.
+`conversation.item.input_audio_transcription.delta` and `.completed`. A reply does not wait for it. Sophon-Realtime v2 sends
+the first words while the user still speaks, for the `item_id` that `input_audio_buffer.speech_started` named, and the rest
+after the reply's first sound, or at once where there is no reply. LFM3-Omni begins the transcript only then. The transcript in
+`.completed` is made from the whole turn and can differ from the deltas put together: show it in their place.
+Sophon-Realtime-4B-Flash answers with `.failed` and the code `transcription_not_supported`.
 
 Differences from OpenAI's service:
 

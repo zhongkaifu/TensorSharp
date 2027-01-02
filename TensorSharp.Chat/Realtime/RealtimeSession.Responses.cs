@@ -143,6 +143,9 @@ namespace TensorSharp.Server.Realtime
             /// <summary>Where the last sound in it ends. Who has heard that has heard all of it: only silence follows.</summary>
             public double SoundSeconds { get; set; }
 
+            /// <summary>The samples at its end, so far, in which there is no voice.</summary>
+            public int QuietSamples { get; set; }
+
             /// <summary>The clock when the client began to play the speech: when it got the first of it, or had played what it got
             /// before. Null: there is none.</summary>
             public long? FirstAudioAt { get; set; }
@@ -403,12 +406,14 @@ namespace TensorSharp.Server.Realtime
             OpenMessage(reply);
             int last = samples.AsSpan().LastIndexOfAnyExceptInRange(-LeadingSilence.Audible, LeadingSilence.Audible);
             if (last >= 0) reply.SoundSeconds = (reply.Speech.Count + last + 1) / (double)_model.SpeechRate;
+            int voiced = samples.AsSpan().LastIndexOfAnyExceptInRange(-LeadingSilence.Quiet, LeadingSilence.Quiet);
+            reply.QuietSamples = voiced < 0 ? reply.QuietSamples + samples.Length : samples.Length - 1 - voiced;
             reply.Speech.AddRange(samples);
             reply.SpeechSeconds = reply.Speech.Count / (double)_model.SpeechRate;
             Send(reply, reply.ToWire.Add(samples));
             if (reply.FirstAudioAt == null) FirstSpoken(reply);
             Plays(samples.Length / (double)_model.SpeechRate);
-            if (_toTranscribe.Count > 0 && reply.SpeechSeconds - _time.GetElapsedTime(reply.FirstAudioAt.Value).TotalSeconds >= WellAhead) TranscribeWaiting();
+            if (_toTranscribe.Count > 0) TranscribeBeside(reply);
         }
 
         private void FirstSpoken(Response reply)
