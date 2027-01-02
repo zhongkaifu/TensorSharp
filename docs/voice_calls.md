@@ -59,6 +59,10 @@ The chat's choices hold for its calls: the skills and MCP servers that are switc
 - **It pauses in the middle of an answer.** It thinks before it states what it has to work out, and says that it is still
   thinking while that takes long. A sum or a date took [6 s on an A40 and 15 s on an M5 Pro](models/sophon-realtime-v2.md#voice-calls),
   and up to 39 s there.
+- **The agent stops before it is done.** A step of its work has reached the limit of a reply, its thinking included. It then
+  goes on with less thinking or in smaller steps, and when that does not help, the voice says what is done so far and asks
+  whether it is to go on. More room helps: `--max-tokens` on the server, which has no limit without it, or *Reply output limit* in
+  TensorAgent's settings.
 - **The button is missing.** The loaded model cannot be called.
 - **The first answer in TensorAgent is slow.** Once a model is loaded, the app has it read what every call begins with. The
   first time that takes a Mac about ten seconds, and a call within them waits for it. The result is kept on the disk, so

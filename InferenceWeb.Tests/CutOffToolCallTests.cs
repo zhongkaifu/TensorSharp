@@ -262,30 +262,134 @@ public sealed class CutOffToolCallTests : IDisposable
 
     // ---------------------------------------------------------------- the host's own tools
 
+    /// <summary>Such a call is not run, and the model is told so and goes on.</summary>
     [Theory]
     [InlineData("chatml-xml")]
     [InlineData("chatml-invoke")]
+    [InlineData("chatml-json")]
+    [InlineData("python-list")]
+    [InlineData("gemma4")]
     [InlineData("glm")]
     [InlineData("harmony")]
     [InlineData("muse")]
-    public async Task TheHostsLoopDoesNotRunACallTheBudgetCutOff(string form)
+    [InlineData("inkling2")]
+    [InlineData("dsml")]
+    public async Task TheHostsLoopDoesNotRunACallTheBudgetCutOff_AndTellsTheModel(string form)
     {
         // (An invoke block is a call only of a tool that is declared, and the loop declares this one.)
-        Form call = Write(form, form == "chatml-invoke" ? SkillTools.ReadToolName : "read_file", "path");
+        Form call = Write(form, SkillTools.ReadToolName, "skill");
         string closedValue = form switch
         {
-            "chatml-xml" or "chatml-invoke" => call.Open + "notes.txt" + call.Close[..^3],
-            "glm" => call.Open + "notes.txt</arg_value>",
-            "harmony" => call.Open + "notes.txt\"}",
-            _ => call.Open + "notes.txt</atem:parameter>",
+            "glm" => call.Open + "notes</arg_value>",
+            "harmony" => call.Open + "notes\"}",
+            "muse" => call.Open + "notes</atem:parameter>",
+            "inkling2" or "chatml-json" => call.Open + "notes\"",
+            "python-list" => call.Open + "notes\")",
+            "gemma4" => call.Open + "notes<|\"|>",
+            "dsml" => call.Open + "notes</｜DSML｜ parameter>",
+            _ => call.Open + "notes" + call.Close[..^3],
         };
 
-        // Half of the path, and the whole path in a call that was not closed.
+        // Half of the name, and the whole name in a call that was not closed.
         foreach (string cut in new[] { call.Open + "not", closedValue })
-            Assert.False(Acted(await Loop(call.Architecture, (cut, "max_tokens"))), $"{form}: acted on {cut}");
+        {
+            Outcome turn = await Turn(call.Architecture, null, (cut, "max_tokens"), (Done(form), "eos"));
+            Assert.Equal(2, turn.Prompts.Count);
+            string told = turn.Prompts[1][^1].Content;
+            Assert.Contains($"Error: this call to {SkillTools.ReadToolName} was not run, and nothing of it has been saved: your reply reached its limit of 20 tokens before the "
+                + "call was complete.", told);
+            Assert.DoesNotContain(turn.Prompts[1], m => m.Content?.Contains("Read them.", StringComparison.Ordinal) == true);
+            Assert.Equal("Done.", turn.Shown);
+        }
 
-        // The same call, finished by the model, is acted on.
-        Assert.True(Acted(await Loop(call.Architecture, (call.Open + "notes.txt" + call.Close, "eos"), (Done(form), "eos"))));
+        // The same call, finished by the model, is run, also when the limit came right after it.
+        foreach (string finish in form is "harmony" or "muse" ? new[] { "eos" } : new[] { "eos", "max_tokens" })
+        {
+            Outcome whole = await Turn(call.Architecture, null, (call.Open + "notes" + call.Close, finish), (Done(form), "eos"));
+            Assert.Equal(2, whole.Prompts.Count);
+            Assert.Contains("Read them.", whole.Prompts[1][^1].Content);
+            Assert.DoesNotContain(whole.Prompts[1], m => m.Content?.Contains("was not run", StringComparison.Ordinal) == true);
+        }
+    }
+
+    /// <summary>The model that was to make a page thought for 3,000 tokens, had 1,000 left for the file, and the turn ended in it without a word: the user was told that
+    /// the page was done. Now it is told, two times in a row, and the third time the user is.</summary>
+    [Fact]
+    public async Task AModelThatIsCutOffInItsCallsAgainAndAgain_EndsTheTurnWithWhatHasHappened()
+    {
+        Form call = Write("chatml-xml", "write_file", "content");
+        (string, string) cut = (call.Open + "<html>", "max_tokens"), whole = (Write("chatml-xml", SkillTools.ReadToolName, "skill").Open + "notes" + call.Close, "eos");
+
+        Outcome turn = await Turn("qwen35", null, cut, cut, ("I write it." + cut.Item1, cut.Item2), (Done(""), "eos"));
+        Assert.Equal(3, turn.Prompts.Count);
+        Assert.Equal("I write it.\n\n_(The reply reached its limit of 20 tokens while the call to write_file was still being written. Nothing of that call was run or saved. Ask for it "
+            + "in smaller parts, or allow longer replies.)_", turn.Shown);
+        Assert.Equal("max_tokens", turn.Done.FinishReason);
+
+        // A call that could be run begins the count anew, and in the last round that the turn may have nothing can be made good.
+        Assert.Equal(7, (await Turn("qwen35", null, cut, cut, whole, cut, cut, whole, (Done(""), "eos"))).Prompts.Count);
+        Outcome last = await Turn("qwen35", null, rounds: 1, cut, cut);
+        Assert.Equal(2, last.Prompts.Count);
+        Assert.Contains("the limit on tool calls for this turn has been reached", last.Prompts[1][^1].Content);
+        Assert.StartsWith("_(The reply reached its limit of 20 tokens while the call to write_file was still being written.", last.Shown);
+    }
+
+    /// <summary>A call that had no room after a long thought fits without it, and one that is long itself goes in parts.</summary>
+    [Fact]
+    public void WhatTheModelIsToldOfACallThatWasCutOffDependsOnWhereItsTokensWent()
+    {
+        static string Told(int thinking, bool shell) => SkillChatLoop.DescribeCutCall("write_file", new(string.Empty, true, 10, 4096, 5, 0, 0, 0, "max_tokens") { ReasoningTokens = thinking }, shell);
+        const string Cut = "Error: this call to write_file was not run, and nothing of it has been saved: your reply reached its limit of 4096 tokens";
+
+        Assert.Equal(Cut + ", 3098 of them for thinking, before the call was complete. Make the whole call again now, with hardly any thinking before it, so that there is room for it.",
+            Told(3098, shell: true));
+        Assert.Equal(Cut + ", 200 of them for thinking, before the call was complete. Go on in smaller steps: of a long file write the beginning first, and add the rest with further "
+            + "calls (in the shell: cat >> FILE <<'EOF').", Told(200, shell: true));
+        Assert.Equal(Cut + " before the call was complete. Go on in smaller steps: of a long file write the beginning first, and add the rest with further calls.", Told(0, shell: false));
+    }
+
+    /// <summary>What looked like a call and was none, and a call that was whole, are not what the reply was cut off in.</summary>
+    [Fact]
+    public async Task OnlyTheCallThatTheReplyEndedInCounts()
+    {
+        Form read = Write("chatml-xml", SkillTools.ReadToolName, "skill");
+        Outcome answer = await Turn("qwen35", null, (read.Open + "notes" + read.Close + "\nI read", "max_tokens"), ("They say: read", "max_tokens"), (Done(""), "eos"));
+        Assert.Equal((2, "\nI readThey say: read"), (answer.Prompts.Count, answer.Shown));
+        Assert.Contains("Read them.", answer.Prompts[1][^1].Content);
+
+        // A block of several calls gives them out at its end: those that were whole are run, and the model is told of the one that was not.
+        string calls = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"skills_read\">\n<｜DSML｜ parameter name=\"skill\" string=\"true\">notes</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n";
+        Outcome whole = await Turn("deepseek41", null, (calls, "max_tokens"), (Done(""), "eos"));
+        Assert.Equal(new[] { "Read them." }, Results(whole.Prompts[1]));
+        Outcome half = await Turn("deepseek41", null, (calls + "<｜DSML｜ invoke name=\"write_file\">\n<｜DSML｜ parameter name=\"content\" string=\"true\"><ht", "max_tokens"), (Done(""), "eos"));
+        Assert.Equal(new[] { "this call to write_file was not run", "Read them." }, Results(half.Prompts[1]));
+
+        static IEnumerable<string> Results(List<ChatMessage> prompt) => prompt.Where(m => m.Role == "tool").Select(
+            m => new[] { "Read them.", "this call to write_file was not run" }.Single(what => m.Content.Contains(what, StringComparison.Ordinal)));
+    }
+
+    /// <summary>What was whole before the call that was cut off is run, and the model is told of both.</summary>
+    [Fact]
+    public async Task TheCallsBeforeTheOneThatWasCutOffAreRun()
+    {
+        Form read = Write("chatml-xml", SkillTools.ReadToolName, "skill"), write = Write("chatml-xml", "write_file", "content");
+        Outcome turn = await Turn("qwen35", null, (read.Open + "notes" + read.Close + "\n" + write.Open + "<html>", "max_tokens"), (Done(""), "eos"));
+        Assert.Equal(2, turn.Prompts.Count);
+        Assert.Contains(turn.Prompts[1], m => m.Content.Contains("this call to write_file was not run", StringComparison.Ordinal));
+        Assert.Contains(turn.Prompts[1], m => m.Content.Contains("Read them.", StringComparison.Ordinal));
+
+        // (Nothing was open when the limit came: the answer was cut, and the page says so of itself.)
+        Assert.Equal(2, (await Turn("qwen35", null, (read.Open + "notes" + read.Close + "\nAnd n", "max_tokens"), (Done(""), "eos"))).Prompts.Count);
+        Outcome answer = await Turn("qwen35", null, ("The notes say that", "max_tokens"), (Done(""), "eos"));
+        Assert.Equal((1, "The notes say that"), (answer.Prompts.Count, answer.Shown));
+    }
+
+    /// <summary>A client runs its own tools: it is told that the reply was cut, and decides.</summary>
+    [Fact]
+    public async Task ACallOfAClientsToolThatWasCutOffIsTheClientsMatter()
+    {
+        Outcome turn = await Turn("qwen35", Shell(), (Write("chatml-xml").Open + Half, "max_tokens"), (Done(""), "eos"));
+        Assert.Equal((1, "", "max_tokens"), (turn.Prompts.Count, turn.Shown, turn.Done.FinishReason));
     }
 
     [Theory]
@@ -308,22 +412,28 @@ public sealed class CutOffToolCallTests : IDisposable
         _ => "Done.",
     };
 
-    /// <summary>Whether a later round was given the call of an earlier one, with its result.</summary>
-    private static bool Acted(List<List<ChatMessage>> prompts) => prompts.Skip(1).Any(p => p.Any(m => m.ToolCalls is { Count: > 0 }));
-
     /// <summary>The prompts the skills loop generated from, over canned rounds.</summary>
     private async Task<List<List<ChatMessage>>> Loop(string architecture, params (string Text, string Finish)[] rounds)
+        => (await Turn(architecture, null, rounds)).Prompts;
+
+    /// <summary>What a turn of the loop came to: the prompts it generated from, the answer that was shown, and its last update.</summary>
+    private sealed record Outcome(List<List<ChatMessage>> Prompts, string Shown, ChatStreamUpdate Done);
+
+    private Task<Outcome> Turn(string architecture, List<ToolFunction> clientTools, params (string Text, string Finish)[] replies)
+        => Turn(architecture, clientTools, rounds: 8, replies);
+
+    private async Task<Outcome> Turn(string architecture, List<ToolFunction> clientTools, int rounds, params (string Text, string Finish)[] replies)
     {
         string skills = Path.Combine(_root, "skills");
         SkillRequestPlan plan = SkillRequestPlan.Create(
-            new SkillRegistry(new SkillRegistryOptions { Roots = new[] { skills } }), new[] { "notes" }, false, null, architecture,
-            contextTokens: 32768, ServerOptionsBuilder.Build(new[] { "--model", "x.gguf", "--skills-dir", skills }, skills), out _);
+            new SkillRegistry(new SkillRegistryOptions { Roots = new[] { skills } }), new[] { "notes" }, false, clientTools, architecture,
+            contextTokens: 32768, ServerOptionsBuilder.Build(new[] { "--model", "x.gguf", "--skills-dir", skills, "--skills-max-rounds", $"{rounds}" }, skills), out _);
         var prompts = new List<List<ChatMessage>>();
 
         async IAsyncEnumerable<ChatStreamUpdate> Generate(
             List<ChatMessage> messages, List<ToolFunction> tools, [EnumeratorCancellation] CancellationToken ct)
         {
-            (string text, string finish) = rounds[Math.Min(prompts.Count, rounds.Length - 1)];
+            (string text, string finish) = replies[Math.Min(prompts.Count, replies.Length - 1)];
             prompts.Add(new List<ChatMessage>(messages));
             foreach (char c in text)
             {
@@ -334,11 +444,16 @@ public sealed class CutOffToolCallTests : IDisposable
             yield return new ChatStreamUpdate(string.Empty, true, 10, 20, 5, 0, 0, 0, finish);
         }
 
-        await foreach (ChatStreamUpdate _ in SkillChatLoop.RunAsync(
+        var shown = new StringBuilder();
+        ChatStreamUpdate done = default;
+        await foreach (ChatStreamUpdate update in SkillChatLoop.RunAsync(
             architecture, new List<ChatMessage> { new() { Role = "user", Content = "What do the notes say?" } },
             plan, false, Generate, logger: null, CancellationToken.None))
-        { }
-        return prompts;
+        {
+            if (update.Done) done = update;
+            else shown.Append(update.Piece);
+        }
+        return new Outcome(prompts, shown.ToString(), done);
     }
 
     // ---------------------------------------------------------------- every route

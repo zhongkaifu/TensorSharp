@@ -2916,6 +2916,11 @@ namespace TensorSharp.Runtime
                             _buffer.Clear();
                             _state = State.Content;
                         }
+                        else
+                        {
+                            // Progress only: the calls come when their block is closed.
+                            result.ToolCallName = OpenInvokeName(buf);
+                        }
                         break;
                     }
                 }
@@ -2925,6 +2930,14 @@ namespace TensorSharp.Runtime
             result.Thinking = thinkingSb.ToString();
             result.ToolCalls = toolCalls.Count > 0 ? toolCalls : null;
             return result;
+        }
+
+        /// <summary>The name of the last invoke that the open block has begun.</summary>
+        private static string? OpenInvokeName(string block)
+        {
+            int start = block.LastIndexOf(InvokeOpen, StringComparison.Ordinal) + InvokeOpen.Length;
+            int end = start < InvokeOpen.Length ? -1 : block.IndexOf('"', start);
+            return end < 0 ? null : block[start..end];
         }
 
         /// <summary>Parse every complete `&lt;invoke&gt;` block in the body; an incomplete one is never dispatched.</summary>

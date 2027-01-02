@@ -2071,7 +2071,7 @@ curl -X POST http://localhost:5000/api/voice/call \
   "session": { "type": "realtime", "audio": { "input": { "transcription": {} }, "output": { "language": "auto", "voice": "chelsie" } },
                "instructions": "...", "reasoning": { "instructions": "..." }, "tools": [ "... ask_agent, check_agent, stop_agent ..." ] },
   "items": [ { "type": "message", "role": "user", "content": [ { "type": "input_text", "text": "(What was said in this chat so far:)\n..." } ] } ],
-  "agent": { "started": "...", "added": "...", "addition": "...", "working": "...", "idle": "...", "stopped": "...", "finished": "...", "failed": "..." },
+  "agent": { "started": "...", "added": "...", "addition": "...", "working": "...", "idle": "...", "stopped": "...", "finished": "...", "cut": "...", "failed": "..." },
   "sees": true
 }
 ```
@@ -2084,8 +2084,9 @@ curl -X POST http://localhost:5000/api/voice/call \
   `write file: count.py; shell: python count.py`，还没有时写 `nothing yet`。`{now}` 是它正在做什么：正在运行某个工具、已经运行了多久（`tool_progress` 的
   `running` 帧），正在准备尚未开始的下一步（`writing`），正在思考、没有任何东西在运行，或者正在写回答。不要把智能体的 `thinking` 交给语音：
   那样语音会把智能体打算做的事说成已经做好了。`/voice.js` 中的 `TensorSharpVoice.progress()` 可以从这些帧得到这两项。
-- 那一轮结束后，把智能体的回答交给语音：自己构造一个 `check_agent` 的 `function_call` 条目，再发送带 `agent.finished`（或 `agent.failed`）的
-  `function_call_output`，然后发送 `response.create`。花括号中的词（例如 `{answer}`）由你填入。
+- 那一轮结束后，把智能体的回答交给语音：自己构造一个 `check_agent` 的 `function_call` 条目，再发送带 `agent.finished` 的 `function_call_output`，
+  然后发送 `response.create`。如果那一轮的 `done` 帧带有 `"truncated": true`，说明回答在事情做完之前就到了长度上限，这时改用 `agent.cut`；出错时用
+  `agent.failed`。花括号中的词（例如 `{answer}`）由你填入。
 - 如果模型在语音对话中不调用函数，`agent` 为 `null`，会话中也就没有指令和函数。`sees` 说明它是否接受图片。
 - 不能通话的模型返回 HTTP 409，原因在 `error` 中。
 

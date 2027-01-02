@@ -268,19 +268,22 @@ public sealed partial class WebUiPageTests
     }
 
     [WebJavaScriptFact]
-    public void AStoppedOrFailedTurnTellsTheVoice()
+    public void AStoppedOrFailedTurnTellsTheVoice_AndOneThatWasCut()
     {
         JsonElement result = Run(CalledModel + """
             var turns = 0;
-            R['/api/chat'] = function () { return turns++ === 0 ? { __sse: [{ token: 'Well' }], __then: 'hang' } : { __sse: [{ error: 'out of memory', done: true }] }; };
+            R['/api/chat'] = function () { return [{ __sse: [{ token: 'Well' }], __then: 'hang' }, { __sse: [{ error: 'out of memory', done: true }] },
+              { __sse: [{ token: 'Here it' }, { done: true, truncated: true, tokenCount: 2, elapsed: 1, tokPerSec: 2 }] }][turns++]; };
             """, """
             pickUp();
-            var first = ask('Write a book.'), stopped;
+            var first = ask('Write a book.'), stopped, failed;
             return settle(20).then(function () { phone.page.stop(); return first; }).then(function (outcome) { stopped = outcome; return ask('Then a page.'); })
-              .then(function (outcome) { return { stopped: stopped, failed: outcome }; });
+              .then(function (outcome) { failed = outcome; return ask('Then a line.'); })
+              .then(function (outcome) { return { stopped: stopped, failed: failed, cut: outcome }; });
             """);
         Assert.Equal("""{"stopped":true}""", result.GetProperty("stopped").GetRawText());
         Assert.Contains("out of memory", result.GetProperty("failed").GetProperty("error").GetString(), StringComparison.Ordinal);
+        Assert.Equal("""{"answer":"Here it","cut":true}""", result.GetProperty("cut").GetRawText());
     }
 
     /// <summary>What is typed during a call is for the voice, and in the chat at once. Hung up, a message is one as ever.</summary>

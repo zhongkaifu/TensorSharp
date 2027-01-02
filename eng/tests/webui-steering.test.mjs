@@ -372,13 +372,22 @@ test('a call follows the reply that is being written, whoever has asked for it',
   assert.equal((await turn.finished).answer, 'Use a queue.');
   assert.equal(chat.working(), null);
 
-  const second = ui.context.submitMessages([{ message: { role: 'user', content: '[File: a.txt]\nMany words\n[End of file]\n\nShorten it' }, displayText: 'Shorten it', attachments: [] }]);
+  const second = ui.context.submitMessages([{ message: { role: 'user', content: 'Make a page' }, displayText: 'Make a page', attachments: [] }]);
+  await settle();
+  const cut = chat.working().finished;
+  ui.streams[1].frame({ token: 'Here it' });
+  ui.streams[1].frame({ done: true, truncated: true, tokenCount: 2, elapsed: 1, tokPerSec: 2 });
+  ui.streams[1].close();
+  await second;
+  assert.deepEqual({ ...await cut }, { answer: 'Here it', cut: true }, 'what was cut is not told as finished');
+
+  const third = ui.context.submitMessages([{ message: { role: 'user', content: '[File: a.txt]\nMany words\n[End of file]\n\nShorten it' }, displayText: 'Shorten it', attachments: [] }]);
   await settle();
   assert.equal(chat.working().request, 'Shorten it');
-  ui.streams[1].frame({ done: true, error: 'The disk is full.' });
-  ui.streams[1].close();
+  ui.streams[2].frame({ done: true, error: 'The disk is full.' });
+  ui.streams[2].close();
   const failed = chat.working().finished;
-  await second;
+  await third;
   assert.equal((await failed).error, 'The disk is full.');
 });
 

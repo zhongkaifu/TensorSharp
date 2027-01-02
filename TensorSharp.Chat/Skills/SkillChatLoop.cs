@@ -110,6 +110,7 @@ namespace TensorSharp.Server.Skills
             int maxRounds = Math.Max(1, plan.LoopOptions.MaxRounds);
             bool guardCompletion = plan.CompletionRequirement != null;
             bool repetitionRetried = false;
+            int cutRounds = 0;
             bool knowledgeSynthesis = false;
             bool knowledgeFinished = false;
             var activeTools = plan.Tools;
@@ -169,6 +170,7 @@ namespace TensorSharp.Server.Skills
                 var heldAnswer = holdAnswer ? new List<ChatStreamUpdate>() : null;
                 ChatStreamUpdate terminal = default;
                 string toolBeingWritten = null;
+                string openCall = null;
                 // The last few kilobytes of the RAW stream, tool markup included. When
                 // the engine ends a round for repeating itself, the repeated text is
                 // usually inside a tool call being written, which the parser never
@@ -201,6 +203,7 @@ namespace TensorSharp.Server.Skills
 
                     ParsedOutput delta = parser.Add(update.Piece, false);
                     Accumulate(delta, content, thinking, calls);
+                    openCall = OpenCall(delta, openCall);
 
                     // Content and reasoning ordinarily go out the moment they are
                     // decoded. A guarded route holds both: small models sometimes put
@@ -245,6 +248,7 @@ namespace TensorSharp.Server.Skills
                 totalNs += terminal.TotalNs;
 
                 ParsedOutput flushed = FinishReasonMapper.EndReply(parser, terminal.FinishReason);
+                string cutCall = CutCall(terminal, openCall, flushed, plan);
                 Accumulate(flushed, content, thinking, calls);
                 if (Separated(flushed) is { } flushedPiece)
                 {
@@ -326,6 +330,28 @@ namespace TensorSharp.Server.Skills
                     yield return Combine(plan, terminal, promptTokens, evalTokens, reusedTokens, promptNs, evalNs, totalNs)
                         with { RepetitionExplained = true };
                     yield break;
+                }
+
+                // A round that reached the limit of a reply in the middle of a call has run and
+                // saved nothing of it, and nobody said so: an agent that was to make a web page
+                // ended there without a word, and the page was taken for made. The model is told,
+                // as it is of a call that cannot be read, and goes on with less thinking or in smaller
+                // steps; when it cannot, the answer says what has happened.
+                cutRounds = cutCall == null || calls.Count > 0 ? 0 : cutRounds + 1;
+                if (cutCall != null)
+                {
+                    bool again = cutRounds <= MostCutRounds;
+                    logger?.LogWarning(LogEventIds.SkillToolInvoked,
+                        "skills.loop.cut round={Round} tool={Tool} tokens={Tokens} retried={Retried}",
+                        round, LogContent.Of(cutCall), terminal.EvalTokens, again);
+                    if (again)
+                        calls.Add(new ToolCall { Name = cutCall, ParseError = DescribeCutCall(cutCall, terminal, activeTools?.Any(tool => tool.Name == SkillToolNames.Shell) == true) });
+                    else
+                    {
+                        yield return ChatStreamUpdate.ToolProgress("finished", cutCall);
+                        if (!guardCompletion)
+                            yield return ChatStreamUpdate.Parsed(DescribeCutTurn(cutCall, terminal, content), null, null);
+                    }
                 }
 
                 // Three ways, not two. A call that is neither ours nor a tool the CLIENT
@@ -565,6 +591,7 @@ namespace TensorSharp.Server.Skills
             var finalContent = new StringBuilder();
             var finalThinking = new StringBuilder();
             var finalHeldAnswer = guardCompletion ? new List<ChatStreamUpdate>() : null;
+            string finalOpenCall = null;
             ChatStreamUpdate finalTerminal = default;
             // A model that was told twice that a call returns nothing new, and made it again, is
             // stuck: its last round answers in text, with only the caller's own tools declared,
@@ -593,6 +620,7 @@ namespace TensorSharp.Server.Skills
 
                 ParsedOutput delta = finalParser.Add(update.Piece, false);
                 Accumulate(delta, finalContent, finalThinking, finalCalls);
+                finalOpenCall = OpenCall(delta, finalOpenCall);
                 bool forwarded = false;
                 if (Separated(delta) is { } piece)
                 {
@@ -616,6 +644,7 @@ namespace TensorSharp.Server.Skills
             }
 
             ParsedOutput last = FinishReasonMapper.EndReply(finalParser, finalTerminal.FinishReason);
+            string finalCutCall = CutCall(finalTerminal, finalOpenCall, last, plan);
             Accumulate(last, finalContent, finalThinking, finalCalls);
             if (Separated(last) is { } lastPiece)
             {
@@ -710,6 +739,11 @@ namespace TensorSharp.Server.Skills
                 yield return ChatStreamUpdate.Parsed(
                     finalContent.Length == 0 ? exhausted : "\n\n" + exhausted, null, null);
             }
+            else if (finalCutCall != null && !guardCompletion)
+            {
+                yield return ChatStreamUpdate.ToolProgress("finished", finalCutCall);
+                yield return ChatStreamUpdate.Parsed(DescribeCutTurn(finalCutCall, finalTerminal, finalContent), null, null);
+            }
 
             yield return Combine(
                 plan,
@@ -761,6 +795,55 @@ namespace TensorSharp.Server.Skills
             }
             return "the output repeated the same sequence over and over";
         }
+
+        /// <summary>How many rounds in a row that ran nothing, because they were cut off in the middle of a call, are answered.</summary>
+        private const int MostCutRounds = 2;
+
+        /// <summary>The name of the call that the model is writing after <paramref name="delta"/>, empty while it is not known, or null outside of one.</summary>
+        private static string OpenCall(ParsedOutput delta, string open)
+        {
+            if (delta.ToolCalls is { Count: > 0 } || delta.UnreadableToolCalls is { Count: > 0 })
+                return delta.ToolCallStarted;
+            string name = delta.ToolCallStarted ?? delta.ToolCallName;
+            if (name != null || !string.IsNullOrEmpty(delta.ToolCallText))
+                return name ?? open ?? string.Empty;
+            // (Nothing at all: the parser waits for more. Text: it is outside of a call, or what it had begun was none.)
+            return string.IsNullOrEmpty(delta.Content) && string.IsNullOrEmpty(delta.Thinking) ? open : null;
+        }
+
+        /// <summary>
+        /// The call in the middle of which the limit of a reply ended the round (<see cref="OpenCall"/>), or null: what <paramref name="last"/>, the round's end,
+        /// gives back of it as text is no answer then. One of a client's own tool is the client's matter, which is told that the reply was cut.
+        /// </summary>
+        private static string CutCall(ChatStreamUpdate terminal, string open, ParsedOutput last, SkillRequestPlan plan)
+        {
+            if (open == null || !string.Equals(terminal.FinishReason, FinishReasonMapper.PipelineMaxTokens, StringComparison.Ordinal)
+                || plan.ClientTools?.Any(tool => open.Length == 0 || string.Equals(tool.Name, open, StringComparison.OrdinalIgnoreCase)) == true)
+                return null;
+            // (Where calls stand in one block, those that were whole come with its end, and the last of them was the one that had begun.)
+            if (last.ToolCalls is { Count: > 0 } whole && whole[^1].Name == open)
+                return null;
+            last.Content = string.Empty;
+            return open;
+        }
+
+        /// <summary>
+        /// ... as the model is told. What helps depends on where the tokens went. After a long thought the same call fits as it is: a model that was told to write in parts
+        /// what it could have written at once made one patch after another that did not fit its file. What is long itself goes in parts.
+        /// </summary>
+        internal static string DescribeCutCall(string name, ChatStreamUpdate terminal, bool hasShell)
+            => $"Error: {(name.Length == 0 ? "this call" : $"this call to {name}")} was not run, and nothing of it has been saved: your reply reached its limit of "
+                + $"{terminal.EvalTokens} tokens{(terminal.ReasoningTokens > 0 ? $", {terminal.ReasoningTokens} of them for thinking," : "")} before the call was "
+                + "complete. " + (terminal.ReasoningTokens * 2 >= terminal.EvalTokens
+                    ? "Make the whole call again now, with hardly any thinking before it, so that there is room for it."
+                    : "Go on in smaller steps: of a long file write the beginning first, and add the rest with further calls"
+                        + $"{(hasShell ? " (in the shell: cat >> FILE <<'EOF')" : "")}.");
+
+        /// <summary>... and as the user is, when the model could not go on.</summary>
+        private static string DescribeCutTurn(string name, ChatStreamUpdate terminal, StringBuilder content)
+            => $"{(content.Length == 0 ? "" : "\n\n")}_(The reply reached its limit of {terminal.EvalTokens} tokens while "
+                + $"{(name.Length == 0 ? "a tool call" : $"the call to {name}")} was still being written. Nothing of that call was run or saved. Ask for it in smaller "
+                + "parts, or allow longer replies.)_";
 
         /// <summary>
         /// Preserve the rejected assistant turn as evidence, then add one terse host

@@ -213,7 +213,7 @@ namespace TensorSharp.Server.Realtime
             working = $"""
                 The agent is still at work and says: "I am not finished. So far I have done this: {Done}. Now I am {Now}."
 
-                Pass that on to the user in one very short sentence, and add nothing to it. You will be told when it has finished.
+                Pass that on to the user in one very short sentence, in other words than the last time. Add nothing to it, neither a guess at what it does nor that it will soon be done: nobody knows how long it takes. You will be told when it has finished.
                 """,
             idle = "The agent is not working on anything.",
             stopped = "The agent has stopped. What it had written is in the chat.",
@@ -223,6 +223,13 @@ namespace TensorSharp.Server.Realtime
                 {Answer}
 
                 Tell the user what came of it now, in one to three spoken sentences in the language of their own last words. If the agent asks for something, ask the user for it.
+                """,
+            cut = $"""
+                The agent has stopped before it was done, because its reply had reached the longest it may be. It has done this: {Done}. What it wrote last, which the user sees in the chat:
+
+                {Answer}
+
+                Tell the user in one or two short sentences that it is not finished and what is done so far, and ask whether the agent is to go on.
                 """,
             failed = $"The agent could not do it: {Answer}. Tell the user so in one short sentence, and ask what they would like to do.",
         };

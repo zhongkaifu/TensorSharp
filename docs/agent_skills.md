@@ -600,6 +600,15 @@ on ordinary questions, re-read the same `SKILL.md` or retried the same refused
 cap: 43 of its 54 tool-using turns on the `eng/lfm3/loop` chats re-read a file, and
 36 reached the cap.
 
+A round that reaches its token limit (`--max-tokens`, or the request's own) in the
+middle of a call has not made that call: nothing of it is run or saved. The model is
+told so, and what helps: to make the same call again without the long thought before it,
+when that took at least half of the limit, or else to write in parts what is long. When
+that happens in three rounds in a row the turn ends, with a note that says it to the
+user. The limit holds for each round, thinking included, so a model that is
+to write files needs a generous one or none: of 4,096 tokens Sophon-Realtime v2 29B
+spent 3,098 on thinking about a web page, and the limit came in the middle of the file.
+
 Each executed call is reported through `SkillAgentLoopOptions.OnInvocation`,
 which is what the server's structured logs and `skill_step` SSE completion
 metadata are built from. Code tools additionally emit transient

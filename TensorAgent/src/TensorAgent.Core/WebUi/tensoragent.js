@@ -1288,7 +1288,8 @@
     return turn;
   }
   function beginTurn(asked, session, since) { agentTurn = newTurn(asked, session, since); }
-  /** What the turn came to: { answer }, { error }, { stopped } or, in a chat that this page has left, only that it is over: { left }. */
+  /** What the turn came to: { answer }, with `cut` if it reached the limit of a reply, { error }, { stopped } or, in a chat that this page has left, only that
+   *  it is over: { left }. */
   function answered(outcome) {
     var turn = agentTurn;
     agentTurn = null;
@@ -3515,7 +3516,7 @@
         keepAnswer(view, entry);
       }
       if (answer) addCopy(view.turn, function () { return answer; });
-      answered(!answer && view.failure ? { error: view.failure } : { answer: answer });
+      answered(!answer && view.failure ? { error: view.failure } : stats && stats.truncated ? { answer: answer, cut: true } : { answer: answer });
       setGenerating(false);
       // No more chunks: the reply gives the audio back once what it scheduled has played.
       if (view.liveSpeech) view.liveSpeech.end();

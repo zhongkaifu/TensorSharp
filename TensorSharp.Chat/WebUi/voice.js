@@ -564,7 +564,7 @@
    *   caption(role)         begins a message of the call; its set(text, whole) is called as the words come, last with none if there were none
    *   working()             the turn that the agent is in, whoever began it, or null: { asked, request, since, session, progress, finished }: the message it
    *                         answers, that in words, when it began (Date.now()), its chat's session, how far it is (progress), and what it comes to: a promise of
-   *                         { answer }, { error } or { stopped }
+   *                         { answer }, with `cut` if the reply reached its limit before its end, { error } or { stopped }
    *   show(request, message)  what the agent is asked for stands in the chat from now on: as a new message, or as `message`, which say() was given. Returns it, or
    *                         null if the chat is gone
    *   ask(message)          has the agent answer such a message, now that it is free
@@ -802,8 +802,8 @@
         mine.done = turn.finished.then(end => {
           if (agent === mine) agent = null;
           if (!over && !mine.stopped && !end.stopped) {
-            const said = told(end.answer || '');
-            news.push(end.error ? fill(texts.failed, { answer: end.error }) : fill(texts.finished, { answer: said.length > 3000 ? said.slice(0, 3000) + ' …' : said }));
+            const said = told(end.answer || ''), answer = said.length > 3000 ? said.slice(0, 3000) + ' …' : said || '(nothing)';
+            news.push(end.error ? fill(texts.failed, { answer: end.error }) : fill(end.cut ? texts.cut : texts.finished, { answer, done: turn.progress.told().done }));
           }
           return end;
         });
