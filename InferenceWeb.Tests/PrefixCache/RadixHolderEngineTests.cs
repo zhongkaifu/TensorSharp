@@ -322,6 +322,55 @@ public partial class RadixHolderEngineTests
         }
     }
 
+    /// <summary>A host prepares several things that live conversations begin with on a machine that is short of memory: each goes for the next, and has its file
+    /// by then, whether the writing had begun (<paramref name="begun"/>) or not: the engine writes while no request runs. The conversations start from them.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WhatLiveConversationsBeginWith_IsSavedBeforeItGoesForMemory(bool begun)
+    {
+        const int Common = 320, Shared = 340, Kinds = 3;
+        SequenceState Read(string id, int kind, int time, int saved = 0) => new(id, Tokens(1, 95 + kind).Concat(Instructions(Common, time).Skip(1)).ToList(), 1, 8,
+            SamplingConfig.Greedy, cacheBreakpoints: saved > 0 ? [saved, Shared] : [Shared], sharedPrefixTokens: Shared, cacheScope: "s" + id) { IsLive = true, SavedPrefixTokens = saved };
+        var store = new MultipleCheckpointStore();
+        var model = OracleFakes.R(8);
+        var gate = new ComputeGate();
+        using var engine = new InferenceEngine(model, Configuration()) { PrefixCheckpointStore = store, ComputeGate = gate };
+        model.HostMemoryDeficitBytes = long.MaxValue / 4;
+        SequenceState[] prepared = Enumerable.Range(0, Kinds).Select(kind => Read("prepared" + kind, kind, 101, saved: Common)).ToArray();
+        if (begun)
+        {
+            // The machine is short of memory from when a state is being written: the next request finds it so, and the state goes half written.
+            using var writing = new SemaphoreSlim(0);
+            bool writes = false;
+            model.WritingBegins = () => { writes = true; writing.Release(); };
+            model.BeforeDeficitQuery = () => { model.HostMemoryDeficitBytes = writes ? long.MaxValue / 4 : 0; writes = false; };
+            for (int kind = 0; kind < Kinds; kind++)
+            {
+                await engine.SubmitRequest(prepared[kind]).Completion.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.True(await writing.WaitAsync(TimeSpan.FromSeconds(10)));
+                Assert.Equal(kind, model.Exports);
+            }
+            model.WritingBegins = null;
+            model.QueryHostMemoryDeficitBytes();
+        }
+        else
+        {
+            gate.Close();
+            InferenceRequestHandle[] handles = prepared.Select(request => engine.SubmitRequest(request)).ToArray();
+            gate.Open();
+            foreach (InferenceRequestHandle handle in handles) await handle.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        engine.FlushPrefixCheckpointSaves();
+        Assert.Equal(Enumerable.Repeat(Common, Kinds), store.SavedLengths);
+        for (int kind = 0; kind < Kinds; kind++)
+        {
+            SequenceState call = Read("call" + kind, kind, 201);
+            await Run(engine, call);
+            Assert.Equal(Common, call.PrefixCacheReusedTokens);
+        }
+    }
+
     /// <summary>A conversation that began before the host had prepared any left a state in memory: preparing them writes its file, once. A state that goes
     /// further, for that conversation knew nothing of the place, is not enough: up to there it is read again.</summary>
     [Theory]

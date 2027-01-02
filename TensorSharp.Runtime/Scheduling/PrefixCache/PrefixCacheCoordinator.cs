@@ -1271,7 +1271,7 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
 
     public void OnPayloadInvalidated(string payloadKey, InvalidationReason reason) => _invalidated.Enqueue(payloadKey);
     public bool AwaitsFile(string payloadKey)
-        => _saving?.Checkpoint.Key == payloadKey || _unsaved.Exists(checkpoint => checkpoint.Reused && checkpoint.Key == payloadKey);
+        => _saving?.Checkpoint.Key == payloadKey || _unsaved.Exists(checkpoint => (checkpoint.Reused || checkpoint.Prepared) && checkpoint.Key == payloadKey);
     public bool CanMaterialize(string payloadKey, int payloadTokens, int targetTokens)
         => _cacheModel.CanMaterialize(payloadKey, payloadTokens, targetTokens);
     public bool CanRewindPrimary(int payloadTokens, int targetTokens)
@@ -1391,7 +1391,9 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
                 if (!idle) _tree.CollectLive(_keep);
                 EvictForDeficit(deficit - tolerated, start);
             }
-            Drain();
+            _relievesDeficit = true;
+            try { Drain(); }
+            finally { _relievesDeficit = false; }
         }
         long kept = CachedDeficitBytes();
         HoldsOverShortage = tolerated > 0 && kept > 0 && deficit > start - kept;
@@ -1403,6 +1405,9 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
                 deficit >> 20, kept >> 20, LiveConversations(), _tree.PayloadKeys.Count);
         return _tree.Version != version;
     }
+
+    // What is released now goes because the machine has less memory to spare than it should: there is some for a file (SaveEvicted).
+    private bool _relievesDeficit;
 
     /// <summary>Evicts cached state outside <see cref="_keep"/> until <paramref name="need"/> bytes of the <paramref name="start"/>
     /// there were are gone.</summary>
@@ -1640,13 +1645,16 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
         long estimate = Math.Max(footprint.Bytes.HostKv, footprint.Bytes.DeviceKv)
             + footprint.Bytes.StateSnapshot + (16L << 20);
         _unsaved.RemoveAll(checkpoint => !_tree.TryGetNodeByKey(checkpoint.Key, out _));
-        _unsaved.Add(new UnsavedCheckpoint(key, PrefixTokens(sequence, length), estimate));
+        _unsaved.Add(new UnsavedCheckpoint(key, PrefixTokens(sequence, length), estimate) { Prepared = sequence.IsLive });
     }
 
     private sealed record UnsavedCheckpoint(string Key, int[] Tokens, long EstimatedBytes)
     {
         /// <summary>Another request started from it.</summary>
         public bool Reused { get; set; }
+
+        /// <summary>A host prepared it for the live conversations to come (<see cref="SequenceState.SavedPrefixTokens"/>).</summary>
+        public bool Prepared { get; init; }
     }
 
     // Public checkpoints whose files are not written yet, oldest first (only ones the tree holds: a server that is never idle
@@ -1654,13 +1662,21 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
     private readonly List<UnsavedCheckpoint> _unsaved = new();
     private (UnsavedCheckpoint Checkpoint, IEnumerator<bool> Pieces, System.IO.MemoryStream Payload)? _saving;
 
-    /// <summary>A checkpoint evicted before its turn gets no file, unless another request started from it: that one is written
-    /// before the model lets it go.</summary>
-    private void SaveReused(ReadOnlySpan<string> evicted)
+    /// <summary>A checkpoint evicted before its turn gets no file, unless another request started from it or a host prepared it for conversations to come:
+    /// that one is written before the model lets it go. Of those that go for want of memory (<paramref name="forMemory"/>) only the prepared ones are:
+    /// nobody waits while a host prepares. (A 48 GB Mac with a 22 GB model and a browser was short of memory all the time: each of the three states that a
+    /// call starts from went as soon as the next was read, before any had a file, and the first answer after a start came 2.4 s later than the others.)</summary>
+    private void SaveEvicted(ReadOnlySpan<string> evicted, bool forMemory)
     {
         foreach (string key in evicted)
         {
-            int at = _unsaved.FindIndex(checkpoint => checkpoint.Reused && checkpoint.Key == key);
+            bool IsWanted(UnsavedCheckpoint checkpoint) => (checkpoint.Prepared || checkpoint.Reused && !forMemory) && checkpoint.Key == key;
+            if (_saving is { } begun && IsWanted(begun.Checkpoint))
+            {
+                while (_saving is not null) SaveNextPiece();
+                continue;
+            }
+            int at = _unsaved.FindIndex(IsWanted);
             if (at < 0) continue;
             UnsavedCheckpoint checkpoint = _unsaved[at];
             _unsaved.RemoveAt(at);

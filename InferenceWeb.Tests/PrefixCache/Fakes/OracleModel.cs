@@ -736,6 +736,24 @@ internal class OracleModel : IModelArchitecture, IBatchedPagedModel, IPrefixCach
         return !Fault("export") && TryExportRetainedCache(payloadKey, destination);
     }
 
+    /// <summary>Set, a state is written in pieces: nothing yet until the engine asks again what the machine is short of, then the whole.</summary>
+    internal Action? WritingBegins { get; set; }
+
+    private int _deficitQueries;
+
+    IEnumerator<bool>? IPrefixCacheModel.ExportInPieces(string payloadKey, Stream destination)
+    {
+        return WritingBegins is { } begins ? Pieces() : null;
+
+        IEnumerator<bool> Pieces()
+        {
+            int asked = Volatile.Read(ref _deficitQueries);
+            begins();
+            while (Volatile.Read(ref _deficitQueries) == asked) yield return true;
+            yield return TryExport(payloadKey, destination);
+        }
+    }
+
     /// <summary>Exports asked for (tests: when the engine writes its checkpoints).</summary>
     internal int Exports { get; private set; }
 
@@ -783,6 +801,7 @@ internal class OracleModel : IModelArchitecture, IBatchedPagedModel, IPrefixCach
     public long QueryHostMemoryDeficitBytes()
     {
         BeforeDeficitQuery?.Invoke();
+        Interlocked.Increment(ref _deficitQueries);
         return HostMemoryDeficitBytes;
     }
 
