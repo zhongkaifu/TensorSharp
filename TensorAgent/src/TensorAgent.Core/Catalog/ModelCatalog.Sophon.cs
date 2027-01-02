@@ -127,6 +127,9 @@ public static partial class ModelCatalog
         // The GGUF's own (general.sampling.*), Qwen3.8's. A spoken reply in a live conversation is the likeliest one whatever this says.
         Sampling = new CatalogSampling(1.0f, 20, 0.95f, 0.0f) { RepetitionPenalty = 1.0f },
         SupportsThinking = true,
+        // As its configuration for the server (TS_THINKING_BUDGET). Without it the agent thought for 12,827 tokens, 13 minutes, before
+        // it began a page that the user had asked for in a call.
+        ThinkingLimit = 3072,
         Experimental = true,
         License = ApacheLicense,
         Notes = "catalog.sophonRealtimeV2.notes",

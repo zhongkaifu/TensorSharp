@@ -59,7 +59,17 @@ public sealed class SophonCatalogTests
         Assert.Equal(22_987_408_578, model.TotalBytes);
         Assert.Equal(CatalogModalities.Image | CatalogModalities.Audio, model.Modalities);
         Assert.True(model.SupportsThinking);
+        // An agent that somebody waits for on the phone thinks no longer before a step than the server's (config/sophon-realtime-v2-29b-q4.json).
+        Assert.Contains($"\"TS_THINKING_BUDGET\": \"{model.ThinkingLimit}\"", ServerConfiguration("sophon-realtime-v2-29b-q4.json"), StringComparison.Ordinal);
         Assert.Equal(262_144, EngineMemoryPolicy.DefaultContextLength(model, DeviceClass.Desktop));
+    }
+
+    private static string ServerConfiguration(string name)
+    {
+        DirectoryInfo? folder = new(AppContext.BaseDirectory);
+        while (folder != null && !File.Exists(Path.Combine(folder.FullName, "config", name))) folder = folder.Parent;
+        Assert.NotNull(folder);
+        return File.ReadAllText(Path.Combine(folder.FullName, "config", name));
     }
 
     /// <summary>The store keeps an entry's files in one folder; the engine is given the ear and looks for the rest there.</summary>

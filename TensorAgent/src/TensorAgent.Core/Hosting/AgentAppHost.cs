@@ -321,7 +321,10 @@ public sealed class AgentAppHost : IDisposable
         // The startup selection's card values, so the first message of a launch is
         // sampled the same way the tenth is (UseModel repoints these on every switch).
         if (settings.SelectedModelId is { Length: > 0 } startupId && ModelCatalog.Find(startupId) is { IsAvailable: true } startupModel)
+        {
             Options.RepointSamplingDefaults(SamplingDefaultsFor(startupModel));
+            Options.RepointThinkingLimit(startupModel.ThinkingLimit);
+        }
 
         // A diffusion entry can have several files, not just its main weights: the DiT plus the companions the
         // pipeline otherwise finds only by scanning next to the weights. Publishing them
@@ -3232,6 +3235,7 @@ public sealed class AgentAppHost : IDisposable
                     // not fail, it just answers worse, which is the hardest kind of setting to
                     // notice is inert.
                     Options.RepointSamplingDefaults(SamplingDefaultsFor(model));
+                    Options.RepointThinkingLimit(model.ThinkingLimit);
 
                     Options.RepointHostedModel(weights, projector);
 

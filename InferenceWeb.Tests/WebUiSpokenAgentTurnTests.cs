@@ -86,7 +86,7 @@ public sealed class WebUiSpokenAgentTurnTests : IDisposable
         protected override void ResetKVCacheCore() { }
     }
 
-    internal sealed record TurnCall(List<ChatMessage> History, List<ToolFunction> Tools, bool Think, SkillRequestPlan Plan);
+    internal sealed record TurnCall(List<ChatMessage> History, List<ToolFunction> Tools, bool Think, SkillRequestPlan Plan, int? ThinkingLimit = null);
 
     internal sealed record TtsCall(string Text, string Language, string Voice);
 
@@ -150,7 +150,7 @@ public sealed class WebUiSpokenAgentTurnTests : IDisposable
             SamplingConfig samplingConfig, List<ToolFunction> tools, bool enableThinking, SkillRequestPlan skills,
             ILogger logger = null, int? thinkingTokenLimit = null, TextLoraAdapter lora = null)
         {
-            TurnCalls.Add(new TurnCall(history, tools, enableThinking, skills));
+            TurnCalls.Add(new TurnCall(history, tools, enableThinking, skills, thinkingTokenLimit));
             await Task.Yield();
             if (PlainPieces != null)
             {
@@ -251,6 +251,8 @@ public sealed class WebUiSpokenAgentTurnTests : IDisposable
             throw new InvalidOperationException("the scripted turn runs no tool");
     }
 
+    private ServerHostingOptions Options { get; set; }
+
     private (WebUiChatService Chat, ChatSession Session) Build(AgentService model, bool codeTools, bool delegation = false, string skills = null,
         KnowledgeStore knowledge = null)
     {
@@ -259,7 +261,7 @@ public sealed class WebUiSpokenAgentTurnTests : IDisposable
         model.LoadModel(modelPath, null, "cpu");
         var sessions = new SessionManager();
         ChatSession session = sessions.CreateSession();
-        var options = new ServerHostingOptions(
+        ServerHostingOptions options = Options = new ServerHostingOptions(
             startupModelPath: modelPath, startupMmProjPath: null, defaultBackend: "cpu",
             supportedBackends: new[] { new BackendOption("cpu", "CPU") }, defaultMaxTokens: 100, maxTokensPinned: false,
             defaultVideoFrames: 0, defaultVideoFps: 0, defaultVideoWidth: 0, defaultVideoHeight: 0, defaultVideoSteps: 0,
@@ -299,6 +301,25 @@ public sealed class WebUiSpokenAgentTurnTests : IDisposable
     };
 
     // ------------------------------------------------------------------------------------------------ routing
+
+    /// <summary>What an app's model may think before a step (<see cref="ServerHostingOptions.ThinkingLimit"/>) holds a chat that thinks and names no level
+    /// of effort; one that names a level has that level's. It moves with the model.</summary>
+    [Theory]
+    [InlineData(true, null, 3072)]
+    [InlineData(true, "high", null)]
+    [InlineData(true, "low", null)]
+    [InlineData(false, null, null)]
+    public async Task AChatThatNamesNoLevelOfEffortIsHeldToItsModelsLimit(bool think, string effort, int? limit)
+    {
+        var model = new AgentService { PlainReply = _ => "Hello." };
+        var (chat, session) = Build(model, codeTools: true);
+        Options.RepointThinkingLimit(3072);
+        await Frames(chat, Body(new { sessionId = session.Id, messages = Ask("Say hello."), think, reasoning_effort = effort }));
+        Assert.Equal(limit, Assert.Single(model.TurnCalls).ThinkingLimit);
+        Options.RepointThinkingLimit(0);
+        await Frames(chat, Body(new { sessionId = session.Id, messages = Ask("Say hello."), think, reasoning_effort = effort }));
+        Assert.Null(model.TurnCalls[1].ThinkingLimit);
+    }
 
     [Fact]
     public async Task APlainEnglishSpokenTurnIsTheTextTurnSpokenToo()

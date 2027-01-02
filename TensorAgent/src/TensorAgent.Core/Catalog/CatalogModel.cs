@@ -306,6 +306,12 @@ public sealed record CatalogModel
     /// <summary>Whether the family has a thinking channel the app may enable.</summary>
     public bool SupportsThinking { get; init; }
     /// <summary>
+    /// How many tokens the model may think before each step of a chat whose level of effort the user left alone
+    /// (<see cref="TensorSharp.Server.Hosting.ServerHostingOptions.ThinkingLimit"/>); 0 for as many as it likes, as almost every
+    /// entry: for one that somebody waits for on the phone and that, left to itself, thinks for minutes.
+    /// </summary>
+    public int ThinkingLimit { get; init; }
+    /// <summary>
     /// The card describes an exact, hash-pinned artifact but has no publisher URL the
     /// app can verify. The Models page offers a file picker instead of a download and
     /// <see cref="ModelStore.ImportAsync"/> verifies the selected bytes before exposing
