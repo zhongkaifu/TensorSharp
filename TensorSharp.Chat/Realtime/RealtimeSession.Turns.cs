@@ -129,8 +129,8 @@ namespace TensorSharp.Server.Realtime
 
             public double WritesAfter = WritesFirst;
 
-            /// <summary>The turn is over, and it has been written down to its end.</summary>
-            public bool Ends;
+            /// <summary>The turn is over, and it has been written down to its end, or was to be and failed.</summary>
+            public bool Ends, HasFailed;
 
             /// <summary>What the client was told of them, and that this was all.</summary>
             public string Told = "";
@@ -791,10 +791,11 @@ namespace TensorSharp.Server.Realtime
             ISpokenWords words = _model.WriteAlong(clip, said.Last, options, LikelyLanguage, ends);
             ForgetPart(said);
             said.Last = words;
-            said.IsWriting = true;
+            (said.IsWriting, said.HasFailed) = (true, false);
             if (!ends) said.Part = clip;
             Start(async () =>
             {
+                bool failed = false;
                 try
                 {
                     var text = new StringBuilder();
@@ -807,12 +808,13 @@ namespace TensorSharp.Server.Realtime
                 catch (Exception)
                 {
                     // (It was stopped; or what goes wrong is told when all of them are written down.)
+                    failed = true;
                 }
                 Post(() =>
                 {
                     if (said.Last != words) return;
                     double took = _time.GetElapsedTime(began).TotalSeconds;
-                    said.IsWriting = false;
+                    (said.IsWriting, said.HasFailed) = (false, failed);
                     said.WritesAfter = Math.Max(WritesEvery, 1.5 * took);
                     if (!ends) Tell(item, said, words.Certain);
                     if (_logger.IsEnabled(LogLevel.Debug))
@@ -863,7 +865,9 @@ namespace TensorSharp.Server.Realtime
                     said.Ends = true;
                     WriteOn(question.Item.Id, said, question.Sound, options);
                 }
-                if (ahead < enough && said is not { Ends: true, Last.IsWhole: true } && (said.Ends || !isLate)) return false;
+                // (Once the client has the rest of them, or that is on its way, better ones can wait.)
+                bool canWait = said is { Ends: true, HasFailed: false };
+                if (ahead < enough && said is not { Ends: true, Last.IsWhole: true } && (canWait || !isLate)) return false;
                 if (ahead < double.PositiveInfinity && said is { Ends: true, IsWriting: true, Last.IsWhole: false }) return false;
                 ForgetPart(said);
                 Transcribe(question, options);
@@ -884,7 +888,7 @@ namespace TensorSharp.Server.Realtime
             if (now >= silent) TranscribeWaiting();
             else if (now >= last) TranscribeWaiting(0, isLate: true);
             if (_toTranscribe.Count == 0) return;
-            long next = _toTranscribe.TrueForAll(waiting => waiting.Question.Transcript.Ends) ? silent : Math.Min(last, silent);
+            long next = _toTranscribe.TrueForAll(waiting => waiting.Question.Transcript is { Ends: true, HasFailed: false }) ? silent : Math.Min(last, silent);
             Task passed = Task.Delay(_time.GetElapsedTime(now, next), _time, _ending.Token);
             Start(async () =>
             {

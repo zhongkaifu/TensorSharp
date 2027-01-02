@@ -18,6 +18,7 @@ public sealed class SpokenNumbersTests
     [InlineData("所以答案是2027年4月10日。", "所以答案是二零二七年四月十日。")]
     [InlineData("中国有5000年的历史，早在3000年前就有人住，近1000年来更多。", "中国有五千年的历史，早在三千年前就有人住，近一千年来更多。")]
     [InlineData("已有2000年的历史，3000到5000年前，过去1500年。", "已有两千年的历史，三千到五千年前，过去一千五百年。")]
+    [InlineData("附近1900年建的教堂，西元前2500年，佛历2500年，近1000年来", "附近一九零零年建的教堂，西元前二五零零年，佛历二五零零年，近一千年来")]
     [InlineData("经历了1900年八国联军侵华，还有2000年的悉尼奥运会，到2300年。", "经历了一九零零年八国联军侵华，还有二零零零年的悉尼奥运会，到二三零零年。")]
     [InlineData("到了2000年，1900年前，公元前2500年，2100年，有1949年的，3000年1月。", "到了二零零零年，一九零零年前，公元前二五零零年，二一零零年，有一九四九年的，三零零零年一月。")]
     [InlineData("现在是下午2:49。", "现在是下午两点四十九分。")]
@@ -114,6 +115,9 @@ public sealed class SpokenNumbersTests
     [InlineData("It is 15. ", "It is fifteen. ")]
     [InlineData("3 x 4", "")]
     [InlineData("We do 3 x 4", "We do three times ")]
+    [InlineData("It is 2x US", "It is ")]
+    [InlineData("It is 2x US$20", "It is two times ")]
+    [InlineData("It is 2x USB", "It is two x USB")]
     [InlineData("It costs US", "It costs ")]
     [InlineData("It costs US$5", "It costs ")]
     [InlineData("In the US ", "In the US ")]
@@ -140,7 +144,7 @@ public sealed class SpokenNumbersTests
         string[] bits =
         {
             "1", "2", "15", "2027", "300", "0", ",", ".", ":", "-", "/", " ", " ", "，", "。", "年", "月", "日", "个", "小时", "分之", "%", "$", "¥", "°C", " x ", "×", "=", " = ", "+", "!", "!=", "第",
-            "US$", "HK", "I", " US", "$", "–", "~", "−", " - ", "kg", "km/h", "°", "x=", "100/4", "(", ")", "天", "度", "从", "打", "call ", " C", "~-", " – ", "到", "至", "am", " PM", "km-", "m/s", "y=", "-$", "-¥", "1,234,567,890", "１", "٣", "Es gibt ", " Äpfel", "und ", " le", " the", "号码是", "价格", "元", "万", "January ", " January", "in ", " apples", " million", " p.m.", "am", "s", "th", "km", "the ", "order ", "GPT-", "です", "<strong>", "</strong>", "\n", " to ", "(", ")", "–", "℃", "?",
+            "US$", "HK", "I", " US", "2x US$", "$", "–", "~", "−", " - ", "kg", "km/h", "°", "x=", "100/4", "(", ")", "天", "度", "从", "打", "call ", " C", "~-", " – ", "到", "至", "am", " PM", "km-", "m/s", "y=", "-$", "-¥", "1,234,567,890", "１", "٣", "Es gibt ", " Äpfel", "und ", " le", " the", "号码是", "价格", "元", "万", "January ", " January", "in ", " apples", " million", " p.m.", "am", "s", "th", "km", "the ", "order ", "GPT-", "です", "<strong>", "</strong>", "\n", " to ", "(", ")", "–", "℃", "?",
         };
         var rng = new Random(11);
         for (int i = 0; i < 40_000; i++)

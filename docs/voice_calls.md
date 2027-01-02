@@ -62,7 +62,7 @@ The chat's choices hold for its calls: the skills and MCP servers that are switc
   and up to 39 s there.
 - **The voice breaks off.** The computer has to write the answer and speak it in the time in which you hear it, and a Mac has
   little to spare for that. Close what else keeps its GPU busy, such as a game, a video editor or another model. When the
-  voice has broken off within a word, TensorSharp's log says how often and for how long.
+  voice has broken off within a word for 0.1 s or longer, TensorSharp's log says how often and for how long.
 - **The agent stops before it is done.** A step of its work has reached the limit of a reply, its thinking included. It then
   goes on with less thinking or in smaller steps, and when that does not help, the voice says what is done so far and asks
   whether it is to go on. More room helps: `--max-tokens` on the server, which has no limit without it, or *Reply output limit* in

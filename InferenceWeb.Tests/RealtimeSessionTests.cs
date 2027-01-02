@@ -1884,6 +1884,41 @@ public sealed class RealtimeSessionTests
         }
     }
 
+    /// <summary>Where what is left of them could not be written down, the client has not got all of them: then they wait no longer than where the model writes nothing down before the
+    /// turn is over, though the voice never stands still.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task WhatCouldNotBeWrittenIsWrittenAnew(bool fails)
+    {
+        await using RealtimeTalk talk = WritesAlong();
+        await talk.Speak(1.2);
+        talk.Model.NextWords().Write("What is");
+        await talk.Noted("written down until 1");
+        await talk.Speak(0.2);
+        await talk.Pause(1.0);
+        ScriptedRealtimeModel.Reply reply = await talk.Model.NextReply();
+        reply.Say("Well, that is a long story, ");
+        bool isAsked = false;
+        for (double at = 0; at < 3 * RealtimeSession.WritesWithin.TotalSeconds && !isAsked; at += 0.1)
+        {
+            reply.Speak(0.1);
+            await talk.Next<RealtimeAudioDelta>();
+            await talk.Settle();
+            if (talk.Model.WrittenAlong.TryDequeue(out ScriptedRealtimeModel.Words rest))
+            {
+                Assert.True(rest.Ends);
+                if (fails) rest.Stop();
+                else rest.Write("What is that?");
+                await talk.Noted("written down to its end");
+            }
+            talk.Wait(0.1);
+            await talk.Settle();
+            isAsked = talk.Model.AskedToWriteDown;
+        }
+        Assert.Equal(fails, isAsked);
+    }
+
     private static RealtimeTalk WritesAlong(RealtimeSessionOptions options = null)
         => new((options ?? new RealtimeSessionOptions()) with { Transcription = new RealtimeTranscription() }, new ScriptedRealtimeModel { WritesAlong = true });
 

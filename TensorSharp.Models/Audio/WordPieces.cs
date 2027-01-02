@@ -11,7 +11,7 @@ namespace TensorSharp.Models.Audio
     /// <summary>Where the words of a text end that comes in a model's tokens.</summary>
     public static class WordPieces
     {
-        /// <summary>A word goes on, or may, from one token to the next: one without text is a part of a character, or not known yet.</summary>
+        /// <summary>A word goes on, or may, from one token to the next (without text: that one is not known yet).</summary>
         public static bool GoOn(string token, string next) => token.Length > 0 && IsWithin(token[^1]) && (next.Length == 0 || IsWithin(next[0]));
 
         /// <summary>It is part of a word of a writing that sets its words apart. (Those that do not come after all others in Unicode, but for the Korean one.)</summary>

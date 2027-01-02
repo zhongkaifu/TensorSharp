@@ -113,6 +113,9 @@ namespace TensorSharp.Models.Sophon
         private long _givenBack;
         private bool _toldOfRoom, _toldOfFailure, _toldOfLanguage;
 
+        // What the engine's last two steps took that the worker saw.
+        private TimeSpan _step, _stepBefore;
+
         /// <param name="gpuLock">The thinker's (<see cref="ModelBase.GpuComputeLock"/>), which the talker shares.</param>
         /// <param name="computeGate">The host's gate over the device, asked before every round (null: none).</param>
         /// <param name="segments">How long the talker's segments get (null: the 4B's).</param>
@@ -141,7 +144,7 @@ namespace TensorSharp.Models.Sophon
             /// <summary>The language asked for, or null (the text's).</summary>
             public string Language { get; init; }
 
-            /// <summary>The conversation's so far, or null: a number that is all of a reply is said in it.</summary>
+            /// <summary>The conversation's so far, or null: a number that is all of a reply is said in it, and a few words that do not tell.</summary>
             public string LikelyLanguage { get; init; }
 
             public float Temperature { get; init; } = SophonCodes.DefaultTemperature;
@@ -225,13 +228,13 @@ namespace TensorSharp.Models.Sophon
             /// <summary>A step of the engine takes so many seconds, and a frame of the voice behind it.</summary>
             private double _step, _frame;
 
-            /// <summary>When the step is over that is to bring more of the text.</summary>
-            private double _textAt;
+            /// <summary>When the step is over that is to bring more of the text, and when it was last looked at what the voice waits for.</summary>
+            private double _textAt, _lookedAt;
 
             /// <summary>The writer holds back what comes next.</summary>
             private bool _textWaits;
 
-            /// <summary>The engine's last step took <paramref name="step"/>, and a frame behind it <paramref name="frame"/>.</summary>
+            /// <summary>The engine's next step is likely to take <paramref name="step"/>, and a frame behind it <paramref name="frame"/>.</summary>
             public void TakesTurns(TimeSpan step, TimeSpan frame)
             {
                 IsBehind = FallsBehind(step, frame);
@@ -245,9 +248,9 @@ namespace TensorSharp.Models.Sophon
                 get
                 {
                     if (Done || Cancelled || Slot == null || CanGoOn) return null;
-                    double now = Now, next = _heardUntil - LastWordsSeconds;
-                    if (IsBehind && (next <= now || _textAt < next)) next = _textAt;
-                    return next > now ? next - now : null;
+                    double next = _heardUntil - LastWordsSeconds;
+                    if (IsBehind && (next <= _lookedAt || _textAt < next)) next = _textAt;
+                    return next > _lookedAt ? Math.Max(0, next - Now) : null;
                 }
             }
 
@@ -348,7 +351,8 @@ namespace TensorSharp.Models.Sophon
                 _taken.Clear();
                 Text.EndsSoonFrom = IsBehind && InHand < CodecSlackSeconds ? Frame + 1 : int.MaxValue;
                 Text.Update();
-                if (HasSpoken && Slot != null && !CanGoOn && WaitsFor(IsBehind, _textWaits, _heardUntil - Now, _textAt + _frame - Now) is { } what)
+                _lookedAt = Now;
+                if (HasSpoken && Slot != null && !CanGoOn && WaitsFor(IsBehind, _textWaits, _heardUntil - _lookedAt, _textAt + _frame - _lookedAt) is { } what)
                     Text.EndBeforeWait(what, Frame);
                 bool waits = !CanGoOn;
                 lock (_speaker._gate) _isWaiting = waits && _edits.Count == 0;
@@ -566,11 +570,12 @@ namespace TensorSharp.Models.Sophon
         {
             long began = Stopwatch.GetTimestamp();
             List<Reply> round = replies;
+            if (longest != _step) (_stepBefore, _step) = (_step, longest);
             for (TimeSpan before = TimeSpan.Zero; ;)
             {
                 Round(round);
                 TimeSpan now = Stopwatch.GetElapsedTime(began);
-                foreach (Reply r in round) r.TakesTurns(longest, now - before);
+                foreach (Reply r in round) r.TakesTurns(NextStep(_stepBefore, _step), now - before);
                 double lead = LeadWorthATurn(2 * now - before, longest);
                 if (lead == 0) return;
                 before = now;
@@ -584,6 +589,10 @@ namespace TensorSharp.Models.Sophon
         /// <summary>A turn that one more round ends at <paramref name="end"/> goes on for the replies with less than this left to hear, beside an
         /// engine whose last step took <paramref name="step"/>.</summary>
         internal static double LeadWorthATurn(TimeSpan end, TimeSpan step) => end <= step ? UrgentSeconds : end <= MostSteps * step ? LeastLeadSeconds : 0;
+
+        /// <summary>What the engine's next step is likely to take after two of these: the less of them. One that took long, as somebody else's prompt does, is no sign that the next
+        /// one will, and a voice that keeps up is not to end its words early for it. (Zero: it was at rest.)</summary>
+        internal static TimeSpan NextStep(TimeSpan before, TimeSpan last) => before > TimeSpan.Zero && before < last ? before : last;
 
         /// <summary>With less than this left to hear, a voice that waits for what is not text, or for a number, says its words to their end.</summary>
         private const double LastWordsSeconds = 0.15;
@@ -816,12 +825,24 @@ namespace TensorSharp.Models.Sophon
             _talker.OnSequenceReleased(slot);
         }
 
-        /// <summary>The language a segment is spoken in: the one asked for where the text's script suits it, else the text's; English
-        /// for one the talker has not.</summary>
+        /// <summary>A text with fewer characters may not tell its language.</summary>
+        private const int FewCharacters = 16;
+
+        /// <summary>The language a segment is spoken in that goes on with <paramref name="text"/>, or begins with it: the one asked for where the text's script suits it, else the
+        /// text's. A few words may not tell: 東京都内 is Chinese as well, and NBA的 has one word of each. There it is the one asked for, or the conversation's, where they have
+        /// characters of it.</summary>
+        internal static string LanguageOf(string text, string asked, string likely)
+        {
+            string language = SophonCodes.LanguageCode(asked), probable = language ?? SophonCodes.LanguageCode(likely);
+            if (text.Length < FewCharacters && Lfm3.Lfm3SpeechPrompt.LanguageOfText(string.Concat(text.Where(c => c >= '\u2e80'))) is { } script
+                && (script == probable || script == "zh" && probable == "ja")) return probable;
+            return Lfm3.Lfm3SpeechPrompt.SpeechLanguageOf(text, language) ?? (text.Any(char.IsLetter) ? "en" : probable ?? "zh");
+        }
+
+        /// <summary>... with English for one the talker has not.</summary>
         private string LanguageOf(Reply r)
         {
-            string text = _tokenizer.Decode(r.Text.Tokens.Take(Headroom).ToList());
-            string language = Lfm3.Lfm3SpeechPrompt.SpeechLanguageOf(text, SophonCodes.LanguageCode(r.Style.Language)) ?? (text.Any(char.IsLetter) ? "en" : "zh");
+            string language = LanguageOf(r.Text.Before + _tokenizer.Decode(r.Text.Tokens.Take(Headroom).ToList()), r.Style.Language, r.Style.LikelyLanguage);
             if (SophonCodes.Languages.ContainsKey(language)) return language;
             if (!_toldOfLanguage)
                 Console.Error.WriteLine($"Sophon-Realtime speaks {string.Join(", ", SophonCodes.Languages.Keys)}: a reply in another language ('{language}') is read as English");

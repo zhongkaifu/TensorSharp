@@ -7,6 +7,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text;
 using TensorSharp.Models.Sophon;
 using Xunit;
 
@@ -153,8 +154,19 @@ public sealed class SophonSpeechTextTests
     [Theory]
     [InlineData("好的，北京的历史很长，有300万人住在那里，都城。就这样。", "好的，北京的历史很长，", "有三百万人住在那里，", "都城。就这样。")]
     [InlineData("配料如下：三个鸡蛋，还有一杯牛奶和糖。好的。", "配料如下：三个鸡蛋，", "还有一杯牛奶和糖。", "好的。")]
-    [InlineData("Well, I think Dr. Lee said so. It costs 1,000 now, or 3.5 then. Is that all?", "Well, I think Dr. Lee said so. It costs one thousand now,", "or three point five then. Is that all?")]
+    [InlineData("Well, I think Dr. Lee said so. It costs 1,000 now, or 3.5 then. Is that all?", "Well, I think Dr. Lee said so.", "It costs one thousand now,", "or three point five then.", "Is that all?")]
     [InlineData("There are three things: one, two and three. Fine.", "There are three things:", "one, two and three.", "Fine.")]
+    // A point with a space behind it ends a sentence, though its last word is short, but no abbreviation.
+    [InlineData("You could go for a swim. There is a cafe as well. I like it.", "You could go for a swim.", "There is a cafe as well.", "I like it.")]
+    [InlineData("It is at 5 p.m. today in the U.S. office. Prof. Ray and J. Smith were there, a.k.a. The Two. So it is.",
+        "It is at five p.m. today in the U.S. office.", "Prof. Ray and J. Smith were there,", "a.k.a. The Two. So it is.")]
+    [InlineData("You may bring fruit, e.g. some apples, or the like etc. and a cake.", "You may bring fruit,", "e.g. some apples,", "or the like etc. and a cake.")]
+    [InlineData("오늘은 날씨가 좋아요. 밖에 나가서 놀아요. 네.", "오늘은 날씨가 좋아요.", "밖에 나가서 놀아요.", "네.")]
+    // (The comma of a Japanese text is no clause's end in a Chinese one: it stands in lists.)
+    [InlineData("玉ねぎを炒めてから、肉と野菜を加えて、煮ます。", "玉ねぎを炒めてから、", "肉と野菜を加えて、", "煮ます。")]
+    [InlineData("请你买苹果、香蕉、梨子、葡萄和牛奶，再买面包。", "请你买苹果、香蕉、梨子、葡萄和牛奶，", "再买面包。")]
+    // (What a tag is around stays together.)
+    [InlineData("It was <laughter>so very funny, really, I say</laughter> that day, yes.", "It was <laughter>so very funny, really, I say</laughter> that day,", "yes.")]
     public void AVoiceWithLittleInHandIsCutAtItsClauses(string text, params string[] cut)
     {
         Assert.Equal(cut, Segments(text, segments: SophonSegments.V2, soon: true));
@@ -312,6 +324,7 @@ public sealed class SophonSpeechTextTests
     [InlineData("So the answer is 3", "91.", "So the answer is", "three hundred ninety-one.")]
     [InlineData("一共是15", "个。", "一共是", "十五个。")]
     [InlineData("Seats: 12", " of them.", "Seats:", "twelve of them.")]
+    [InlineData("It is <strong>15", "</strong> then.", "It is", "<strong>fifteen</strong> then.")]
     [InlineData("It runs on GPT-4", " now.", null, "It runs on GPT-four now.")]
     [InlineData("这是第3", "次。", null, "这是第三次。")]
     public void WordsAreSaidToTheirEndBeforeANumber(string first, string second, string before, string after)
@@ -366,6 +379,85 @@ public sealed class SophonSpeechTextTests
             Assert.Equal(held ? "at it." : after, Decode(speech.Tokens.ToList()));
             Assert.True(speech.Finished);
         }
+    }
+
+    /// <summary>... whatever its last token is, and nothing of the text is lost there: a mark between two letters is a part of a word, as is a character that takes several tokens,
+    /// and a Japanese word begins where hiragana end.</summary>
+    [Theory]
+    [InlineData("They are at openai.com for it", "They| are| at| openai.com| for| it")]
+    [InlineData("In a T-shirt at 5 p.m. it's so", "In| a| T-shirt| at| five| p.m.| it's| so")]
+    [InlineData("J. Smith of the U.S. army", "J.| Smith| of| the| U.S.| army")]
+    [InlineData("Use .NET or the .env file, AC/DC", "Use| .NET| or| the| .env| file,| AC/DC")]
+    [InlineData("어제는 회의가 안 됐습니다", "어제는| 회의가| 안| 됐습니다")]
+    [InlineData("昨日の夜は家でお茶を飲みましたよ。AIは", "昨日の|夜は|家で|お茶を|飲みましたよ。|AIは")]
+    [InlineData("我用OpenAI写，好", "我|用|OpenAI|写|，|好")]
+    [InlineData("It is <strong>so good</strong> then", "It| is| <strong>so good</strong>| then")]
+    public void SlowWordsAreWhole(string text, string pauses)
+    {
+        // The bytes of a syllable of Korean are tokens of their own, as in the talker's vocabulary where it has none for it.
+        List<int> Bytes(string of) => Encoding.UTF8.GetBytes(of).Select(b => (int)b).ToList();
+        string Of(List<int> tokens) => Encoding.UTF8.GetString(tokens.Select(t => (byte)t).ToArray());
+        foreach ((Func<string, List<int>> encode, Func<List<int>, string> decode) in new (Func<string, List<int>>, Func<List<int>, string>)[] { (Encode, Decode), (Bytes, Of) })
+        {
+            string[] words = pauses.Split('|');
+            for (int length = 1; length <= text.Length; length++)
+            {
+                var speech = new SophonSpeechText(encode, decode, language: text.Contains('は') ? "ja" : null);
+                speech.Append(text[..length]);
+                speech.Update();
+                if (speech.Tokens.Count == 0) continue;
+                speech.EndBeforeWait(SophonSpeechText.Wait.ForWords);
+                string said = speech.SegmentEnded ? decode(speech.Tokens.ToList()) : "";
+                // (A point behind a word is taken for a sentence's while nothing has followed it: "They are at openai.")
+                if (said.Length > 0 && !(said.EndsWith('.') && text[length..].StartsWith("com"))) Assert.Contains(said, Enumerable.Range(1, words.Length).Select(n => string.Concat(words.Take(n)).TrimEnd()));
+                speech.Append(text[length..]);
+                speech.Complete();
+                speech.Update();
+                if (said.Length > 0) speech.NextSegment();
+                Assert.True(speech.Finished);
+                // (A comma behind the pause is not said.)
+                string Letters(string of) => of.Replace(" ", "").Replace(",", "").Replace("，", "");
+                Assert.Equal(Letters(pauses.Replace("|", "")), Letters(said + decode(speech.Tokens.ToList())));
+            }
+        }
+    }
+
+    /// <summary>... nor is it lost where nothing was said before it.</summary>
+    [Theory]
+    [InlineData(".NET 10 is out.", ".NET ten is out.")]
+    [InlineData("’Tis so.", "’Tis so.")]
+    public void AMarkAtTheBeginningStays(string text, string said)
+    {
+        Assert.Equal(new[] { said }, Segments(text));
+        Assert.Equal(new[] { said }, Segments(text, () => 1, SophonSegments.V2, soon: true));
+    }
+
+    /// <summary>The language of a segment goes by what those before it said, where the text goes on: one that ended by itself, or with its passage, tells nothing of the next.</summary>
+    [Fact]
+    public void ASegmentKnowsWhatWasSaidBeforeItInTheSameText()
+    {
+        var speech = new SophonSpeechText(Encode, Decode, SophonSegments.V2) { EndsSoonFrom = 1 };
+        speech.Append("这个助手真的很好用，OpenAI的文档也");
+        speech.Update();
+        Assert.Equal("", speech.Before);
+        speech.NextSegment();
+        Assert.Equal("这个助手真的很好用，", speech.Before);
+        speech.EndBeforeWait(SophonSpeechText.Wait.ForWords);
+        speech.NextSegment();
+        Assert.Equal("这个助手真的很好用，OpenAI的文档也", speech.Before);
+        speech.Append("清楚。");
+        speech.EndPassage();
+        speech.Update();
+        Assert.Equal("这个助手真的很好用，OpenAI的文档也", speech.Before);
+        speech.Append("Next");
+        speech.NextSegment();
+        Assert.Equal(("", "Nex"), (speech.Before, Decode(speech.Tokens.ToList())));
+        // (Nothing is left of this one when it ends.)
+        speech.EndBeforeWait(SophonSpeechText.Wait.ForWriter);
+        speech.EndPassage();
+        speech.Append("And so.");
+        speech.NextSegment();
+        Assert.Equal(("", "And so"), (speech.Before, Decode(speech.Tokens.ToList())));
     }
 
     /// <summary>... which a voice that keeps up does not do for text that is only slow.</summary>

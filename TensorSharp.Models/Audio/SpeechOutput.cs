@@ -61,7 +61,7 @@ namespace TensorSharp.Models.Audio
         public string? Language { get; init; }
 
         /// <summary>For <see cref="ISpeechOutputModel.SpeakText"/>: the language the conversation has been in, or null. It decides only where neither
-        /// <see cref="Language"/> nor the words do ("15.").</summary>
+        /// <see cref="Language"/> nor the words do ("15.", "東京都内", "NBA的").</summary>
         public string? LikelyLanguage { get; init; }
 
         /// <summary>The speech sampler's seed, or null for a random one.</summary>

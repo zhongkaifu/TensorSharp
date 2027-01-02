@@ -427,7 +427,7 @@ namespace TensorSharp.Server.Realtime
         /// <summary>A shorter break is hardly heard: the client has a little more in hand than it is known here.</summary>
         private const double LeastBreak = 0.05;
 
-        /// <summary>A voice that is so loud (of 1) for so many seconds on both sides of a break had it within a word. Else it is a pause: between two words, or where the voice had
+        /// <summary>A voice that is so loud (of 1) within so many seconds on both sides of a break had it within a word. Else it is a pause: between two words, or where the voice had
         /// said all there was.</summary>
         private const float Loud = 0.02f;
         private const double Beside = 0.04;
