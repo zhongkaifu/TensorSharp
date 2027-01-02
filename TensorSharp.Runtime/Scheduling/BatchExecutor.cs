@@ -2296,6 +2296,10 @@ namespace TensorSharp.Runtime.Scheduling
 
             HashSet<string>? handled = null;
             List<ScheduledSequenceWork>? speculating = UnifiedSpeculativeDecodes(prepared);
+            bool besideOthers = speculating != null && speculating.Count < prepared.Count;
+            // Nothing is drafted for words that somebody waits for: beside rows that take the plain step anyway they take it too.
+            if (besideOthers && speculating!.TrueForAll(work => work.Sequence.IsUrgent && CanSkipItsDrafter(work.Sequence)))
+                speculating = null;
             if (speculating != null && PromptFinished != null && prepared.Exists(work => work.IsPrefill))
             {
                 // The prompts (and the decode tokens that do not speculate) forward first and their requests' first tokens
@@ -2322,7 +2326,7 @@ namespace TensorSharp.Runtime.Scheduling
                 return results;
             }
             if (speculating != null)
-                TryRunBatchedSpeculativeSubset(speculating, results, ref handled);
+                TryRunBatchedSpeculativeSubset(speculating, results, ref handled, besideOthers);
             ForwardUnifiedApart(model, prepared, handled, results);
             if (speculating != null)
                 NoteParkedPlainSteps(results);
@@ -3161,6 +3165,10 @@ namespace TensorSharp.Runtime.Scheduling
             }
             return speculating;
         }
+
+        /// <summary>Whether the drafter of this request, which speculates already, loses nothing by a plain step it did not see.</summary>
+        private bool CanSkipItsDrafter(SequenceState seq)
+            => _fusedSpecCtx.TryGetValue(seq.RequestId, out var ctx) && ctx.Exec is { ReadsTokensAlone: true };
 
         private void CompleteUnified(SequenceState seq, int forwarded, int sampled, float[]? logits, long ticks,
             List<SequenceStepResult> results)
@@ -4017,8 +4025,9 @@ namespace TensorSharp.Runtime.Scheduling
         /// decode while a lone request verified a whole window per step.
         /// Greedy only. Returns false with nothing consumed when any sequence or the
         /// trunk declines; the caller then runs the batched decode.
+        /// <paramref name="besideOthers"/>: that decode runs in any case, for requests of the step that do not speculate.
         /// </summary>
-        private bool TryBatchedSpeculativeDecode(List<ScheduledSequenceWork> decodeWork, List<SequenceStepResult> results)
+        private bool TryBatchedSpeculativeDecode(List<ScheduledSequenceWork> decodeWork, List<SequenceStepResult> results, bool besideOthers)
         {
             int n = decodeWork.Count;
             if (!SpeculationEnabledThisStep || n < 1)
@@ -4517,6 +4526,23 @@ namespace TensorSharp.Runtime.Scheduling
                     return false;
                 }
             }
+            // No one here has a proposal, and the step forwards rows of requests that do not speculate as well: the anchors go with
+            // those, in one forward. In two of them, a spoken reply beside the request that writes its listener's words down took 122 ms
+            // a token of a 27B model on an M5 Pro where one takes 73, and its voice needs a token every 80. (Nothing was consumed: the
+            // anchors' draws are published.) The governors count the step, and take no sample of a time that holds others' rows: one that
+            // waits for just those samples gets its few steps apart, or nothing would be drafted again for as long as the others are there.
+            // (Not while somebody waits for the words: nobody drafts for those.)
+            bool measuresPlain = !Array.Exists(blocked, no => no)
+                && (solo ? ctxs[0].Exec.Governor.AwaitsPlainSteps : batchGovernor is { Cost.AwaitsPlainSteps: true });
+            if (besideOthers && longest == 0 && !suffix && !measuresPlain && Array.TrueForAll(ctxs, ctx => ctx.Exec.ReadsTokensAlone))
+            {
+                if (batchGovernor != null)
+                {
+                    batchGovernor.Requests = requestIds;
+                    batchGovernor.Cost.NoteExternalPlainSteps(1);
+                }
+                return false;
+            }
             // Size the draft-head buffers from the request's resolved limit. The actual verify uses the proposals below.
             int reservedRows = n == 1 && ending == null && longest > 0 && ctxs[0].Exec.SupportsBatchChain
                 ? Math.Min(window, Math.Min(ctxs[0].Seq.MaxNewTokens - ctxs[0].Seq.OutputTokens.Count,
@@ -4942,11 +4968,11 @@ namespace TensorSharp.Runtime.Scheduling
         /// a verify or commit that throws may have written their caches, so the
         /// requests fail instead of being re-served from that state).</summary>
         private bool TryRunBatchedSpeculativeSubset(
-            List<ScheduledSequenceWork> decodeWork, List<SequenceStepResult> results, ref HashSet<string>? handled)
+            List<ScheduledSequenceWork> decodeWork, List<SequenceStepResult> results, ref HashSet<string>? handled, bool besideOthers = false)
         {
             try
             {
-                if (!TryBatchedSpeculativeDecode(decodeWork, results))
+                if (!TryBatchedSpeculativeDecode(decodeWork, results, besideOthers))
                     return false;
             }
             catch (Exception ex)

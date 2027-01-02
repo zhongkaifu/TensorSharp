@@ -20,6 +20,22 @@ mkdirSync(output, { recursive: true });
 /** In the page, before its own scripts: writes down what goes over the call's connection, what the bar shows, and the agent's turns. */
 function watch() {
   const log = [], since = performance.now(), now = () => Math.round(performance.now() - since) / 1000, note = (what, more) => log.push([now(), what, more]);
+  const voice = { id: null }; // what the loudspeaker has of it
+  /** The loudspeaker is given a piece of an item, and has run dry or not. (The page's own player waits until it has `enough` seconds; for an app the page does that itself.) */
+  const plays = (id, samples, rate, enough) => {
+    if (!samples.length) return;
+    const at = performance.now() / 1000, edge = Math.round(0.04 * rate), loud = part => +part.reduce((most, v) => Math.max(most, Math.abs(v)), 0).toFixed(3);
+    if (id !== voice.id) Object.assign(voice, { id, over: -1, held: 0, seconds: 0, loud: 0, next: 0, dry: [] });
+    if (at > voice.over) {
+      if (!voice.held) voice.next = loud(samples.subarray(0, edge));
+      voice.held += samples.length / rate;
+      if (voice.held >= enough) {
+        if (voice.over >= 0) voice.dry.push([+voice.seconds.toFixed(2), +(at - voice.over).toFixed(3), Math.min(voice.loud, voice.next)]);
+        voice.over = at + voice.held; voice.seconds += voice.held; voice.held = 0;
+      }
+    } else { voice.over += samples.length / rate; voice.seconds += samples.length / rate; }
+    voice.loud = loud(samples.subarray(-edge));
+  };
   const tasks = []; // when the voice asked the agent for something that has not reached it yet
   let handed = -9; // when it got the last one (the bar shows it a moment later)
   window.__call = {
@@ -39,7 +55,8 @@ function watch() {
   window.WebSocket = class extends Real {
     constructor(...given) {
       super(...given);
-      if (!/\/realtime/.test(given[0])) return; // (An app's microphone and loudspeaker.)
+      this.sounds = /\/sound/.test(given[0]); // (An app's microphone and loudspeaker.)
+      if (!/\/realtime/.test(given[0])) return;
       this.logged = true;
       const heard = new Map(); // by item: when it began, how many seconds of it have come, how long a player has had nothing of it to play
       const words = new Map();
@@ -48,6 +65,7 @@ function watch() {
         if (type === 'response.output_audio.delta') {
           const at = performance.now() / 1000, { sound } = window.__call;
           sound.voice.push([at, event.item_id, event.delta]);
+          voice.comes = event.item_id;
           if (!heard.has(event.item_id)) { heard.set(event.item_id, { began: at, seconds: 0, still: 0, longest: 0, stands: [] }); note('< first audio', event.item_id); }
           const item = heard.get(event.item_id);
           const silence = Math.max(0, at - item.began - item.seconds - item.still);
@@ -65,7 +83,8 @@ function watch() {
         if (type === 'response.output_audio.done' && heard.has(event.item_id)) {
           const { seconds, still, longest, stands } = heard.get(event.item_id);
           const usual = [...words.get(event.item_id) ?? ''].reduce((sum, c) => sum + (c > '\u2e80' ? 0.22 : 0.065), 0);
-          note('< all audio', { seconds: +seconds.toFixed(2), usual: +usual.toFixed(2), still: +still.toFixed(2), longest: +longest.toFixed(2), stands });
+          // (still: how long a player that plays each piece as it comes has had nothing. dry: how long the real one had.)
+          note('< all audio', { seconds: +seconds.toFixed(2), usual: +usual.toFixed(2), still: +still.toFixed(2), longest: +longest.toFixed(2), stands, dry: voice.id === event.item_id ? voice.dry : null });
           return;
         }
         if (type === 'response.function_call_arguments.done' && event.name === 'ask_agent' && /"request"\s*:\s*"\s*[^\s"]/.test(event.arguments)) tasks.push(now());
@@ -80,6 +99,7 @@ function watch() {
       this.addEventListener('close', ({ code, reason }) => note('closed', { code, reason }));
     }
     send(data) {
+      if (this.sounds && typeof data !== 'string') plays(voice.comes, Float32Array.from(new Int16Array(data), v => v / 32768), 24000, 0);
       if (!this.logged) { super.send(data); return; }
       const event = JSON.parse(data);
       const { sound } = window.__call;
@@ -87,6 +107,15 @@ function watch() {
       if (event.type === 'conversation.item.truncate') sound.cuts.push([event.item_id, event.audio_end_ms]);
       if (event.type !== 'input_audio_buffer.append') note('> ' + event.type, event.item ? event.item.output ?? event.item.content ?? event.item.type : event.audio_end_ms ?? null);
       super.send(data);
+    }
+  };
+  const Player = window.AudioWorkletNode;
+  if (Player) window.AudioWorkletNode = class extends Player {
+    constructor(context, name, more) {
+      super(context, name, more);
+      if (name !== 'ts-play') return;
+      const post = this.port.postMessage.bind(this.port);
+      this.port.postMessage = message => { if (message.samples) plays(message.id, message.samples, context.sampleRate, 0.12); post(message); };
     }
   };
   const real = window.fetch;

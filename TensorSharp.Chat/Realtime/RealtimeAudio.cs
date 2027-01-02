@@ -92,9 +92,6 @@ namespace TensorSharp.Server.Realtime
     {
         internal const float Audible = 1e-3f;
 
-        /// <summary>Between two words a talker is hardly ever as still as before the first.</summary>
-        internal const float Quiet = 3e-3f;
-
         private readonly int _most, _kept;
         private int _cut;
         private bool _over;

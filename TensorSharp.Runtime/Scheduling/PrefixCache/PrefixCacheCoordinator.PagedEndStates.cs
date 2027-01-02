@@ -91,7 +91,8 @@ internal sealed partial class PrefixCacheCoordinator
     /// release its part of every one.</summary>
     private void ReleasePayloads(ReadOnlySpan<string> payloadKeys, ReleaseReason reason)
     {
-        if (_unsaved.Count > 0 && reason == ReleaseReason.Evicted) SaveReused(payloadKeys);
+        if ((_unsaved.Count > 0 || _saving is not null) && (reason == ReleaseReason.Evicted || _relievesDeficit))
+            SaveEvicted(payloadKeys, forMemory: reason != ReleaseReason.Evicted);
         foreach (string key in payloadKeys)
         {
             if (key != null && _pagedEndStates.Remove(key, out KvBlock[]? blocks))

@@ -44,7 +44,7 @@ namespace TensorSharp.Server
                 voice = new ReplyVoice(() => decoder.IsWaiting, decoder.Pause, policy.SecondsOf, request.Released, clock);
                 IAsyncEnumerable<ChatStreamUpdate> reply = calling == null ? Thoughtful("", decoder, clock, ct)
                     : UntilItThinksAsync(calling(decoder, voice.EndPassage, null, ct), policy, request, said => Thoughtful(said, decoder, clock, ct), ct,
-                        voice.EndPassage, JudgeOf(model, session, request, policy));
+                        voice.EndPassage, JudgeOf(model, session, request, policy), decoder.Hold);
                 await foreach (ChatStreamUpdate update in ConcludedInItsLanguageAsync(reply, policy, request.Said, LanguageOf, LikelyAsync, ct).ConfigureAwait(false))
                 {
                     if (update is { Done: false, Piece.Length: > 0 }) voice.Say(update.Piece);

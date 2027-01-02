@@ -23,5 +23,7 @@
   </ItemGroup>
   <ItemGroup>
     <Using Include="Xunit" />
+    <!-- What the app's compiler cannot compile before it runs, in the app's library as in TensorSharp's. -->
+    <Compile Include="..\..\..\InferenceWeb.Tests\AheadOfTimeCodeTests.cs" Link="AheadOfTimeCodeTests.cs" />
   </ItemGroup>
 </Project>

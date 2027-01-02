@@ -366,6 +366,11 @@ namespace TensorSharp.Runtime.Speculative
             return _specWins;
         }
 
+        /// <summary>Whether a round has measured speculation and waits for plain steps to hold against it. Nobody drafts until it has them, so a step
+        /// that could be timed by itself has to be.</summary>
+        internal bool AwaitsPlainSteps
+            => Enabled && _parkedRemaining == 0 && _recheckRemaining == 0 && _specSamples >= ProbeStepsThisRound && _plainSamples < PlainStepsThisRound;
+
         /// <summary>Record one completed decode step.</summary>
         public void Record(bool speculated, int tokensEmitted, long elapsedTicks)
         {

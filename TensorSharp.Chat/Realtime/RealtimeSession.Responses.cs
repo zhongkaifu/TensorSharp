@@ -143,12 +143,19 @@ namespace TensorSharp.Server.Realtime
             /// <summary>Where the last sound in it ends. Who has heard that has heard all of it: only silence follows.</summary>
             public double SoundSeconds { get; set; }
 
-            /// <summary>The samples at its end, so far, in which there is no voice.</summary>
-            public int QuietSamples { get; set; }
-
             /// <summary>The clock when the client began to play the speech: when it got the first of it, or had played what it got
             /// before. Null: there is none.</summary>
             public long? FirstAudioAt { get; set; }
+
+            /// <summary>The clock when the client has played all the speech it has. What comes later than that is heard later, too.</summary>
+            public long PlayedAt { get; set; }
+
+            /// <summary>So often the client had played all it had in the middle of a word, for so many seconds in all, and at the longest.</summary>
+            public int Breaks { get; set; }
+
+            public double BreakSeconds { get; set; }
+
+            public double LongestBreak { get; set; }
 
             /// <summary>How much of the speech the client says was heard, or null.</summary>
             public double? HeardUpTo { get; set; }
@@ -164,7 +171,7 @@ namespace TensorSharp.Server.Realtime
             /// <summary>About how much of the speech the user has heard, who hears it as it comes and is heard <paramref name="behind"/>
             /// seconds later.</summary>
             public double HeardSeconds(TimeProvider time, double behind)
-                => HeardUpTo ?? (FirstAudioAt is long first ? Math.Clamp(time.GetElapsedTime(first).TotalSeconds - behind, 0, SpeechSeconds) : 0);
+                => HeardUpTo ?? (FirstAudioAt == null ? 0 : Math.Clamp(SpeechSeconds - Math.Max(0, time.GetElapsedTime(time.GetTimestamp(), PlayedAt).TotalSeconds + behind), 0, SpeechSeconds));
         }
 
         private void Create(RealtimeResponseOptions asked, string eventId)
@@ -406,15 +413,39 @@ namespace TensorSharp.Server.Realtime
             OpenMessage(reply);
             int last = samples.AsSpan().LastIndexOfAnyExceptInRange(-LeadingSilence.Audible, LeadingSilence.Audible);
             if (last >= 0) reply.SoundSeconds = (reply.Speech.Count + last + 1) / (double)_model.SpeechRate;
-            int voiced = samples.AsSpan().LastIndexOfAnyExceptInRange(-LeadingSilence.Quiet, LeadingSilence.Quiet);
-            reply.QuietSamples = voiced < 0 ? reply.QuietSamples + samples.Length : samples.Length - 1 - voiced;
+            if (reply.FirstAudioAt != null) NoteBreak(reply, samples);
             reply.Speech.AddRange(samples);
             reply.SpeechSeconds = reply.Speech.Count / (double)_model.SpeechRate;
-            Send(reply, reply.ToWire.Add(samples));
             if (reply.FirstAudioAt == null) FirstSpoken(reply);
-            Plays(samples.Length / (double)_model.SpeechRate);
+            double seconds = samples.Length / (double)_model.SpeechRate;
+            reply.PlayedAt = Math.Max(reply.PlayedAt, _time.GetTimestamp()) + (long)(seconds * _time.TimestampFrequency);
+            Plays(seconds);
+            Send(reply, reply.ToWire.Add(samples));
             if (_toTranscribe.Count > 0) TranscribeBeside(reply);
         }
+
+        /// <summary>A shorter break is hardly heard: the client has a little more in hand than it is known here.</summary>
+        private const double LeastBreak = 0.05;
+
+        /// <summary>A voice that is so loud (of 1) within so many seconds on both sides of a break had it within a word. Else it is a pause: between two words, or where the voice had
+        /// said all there was.</summary>
+        private const float Loud = 0.02f;
+        private const double Beside = 0.04;
+
+        /// <summary>More of a reply's speech is here: in time, or the client had nothing to play meanwhile.</summary>
+        private void NoteBreak(Response reply, ReadOnlySpan<float> samples)
+        {
+            double late = _time.GetElapsedTime(reply.PlayedAt).TotalSeconds;
+            int beside = (int)(Beside * _model.SpeechRate);
+            if (late < LeastBreak || !IsLoud(CollectionsMarshal.AsSpan(reply.Speech)[^Math.Min(beside, reply.Speech.Count)..]) || !IsLoud(samples[..Math.Min(beside, samples.Length)])) return;
+            reply.Breaks++;
+            reply.BreakSeconds += late;
+            reply.LongestBreak = Math.Max(reply.LongestBreak, late);
+            if (_logger.IsEnabled(LogLevel.Debug))
+                _logger.LogDebug("realtime {SessionId}: the voice broke off for {Seconds:F2}s, {At:F1}s into the reply", Id, late, reply.SpeechSeconds);
+        }
+
+        private static bool IsLoud(ReadOnlySpan<float> samples) => samples.IndexOfAnyExceptInRange(-Loud, Loud) >= 0;
 
         private void FirstSpoken(Response reply)
         {
@@ -422,18 +453,16 @@ namespace TensorSharp.Server.Realtime
             if (reply.Asked.InConversation)
             {
                 // It is played once those before it have been.
-                _playing.RemoveAll(earlier => PlayedAt(earlier) <= reply.FirstAudioAt);
-                if (_playing.Count > 0) reply.FirstAudioAt = PlayedAt(_playing[^1]);
+                _playing.RemoveAll(earlier => earlier.PlayedAt <= reply.FirstAudioAt);
+                if (_playing.Count > 0) reply.FirstAudioAt = _playing[^1].PlayedAt;
                 _playing.Add(reply);
             }
+            reply.PlayedAt = reply.FirstAudioAt.Value;
             if (reply.SilentSince != 0 && _logger.IsEnabled(LogLevel.Information))
                 _logger.LogInformation("realtime {SessionId}: the reply is heard {Milliseconds:F0} ms after the user fell silent", Id,
                     _time.GetElapsedTime(reply.SilentSince).TotalMilliseconds);
             if (_toTranscribe.Count > 0) TranscribeWithin(reply);
         }
-
-        /// <summary>The clock when the client has played all the speech it has of a reply.</summary>
-        private long PlayedAt(Response reply) => reply.FirstAudioAt.Value + (long)(reply.SpeechSeconds * _time.TimestampFrequency);
 
         private void Send(Response reply, float[] samples)
         {
@@ -530,6 +559,9 @@ namespace TensorSharp.Server.Realtime
                 // It had no words of its own to go on with: the message that has those before it stays what was said.
                 reply.GoesOnFrom.Hidden = false;
             }
+            if (reply.LongestBreak >= 2 * LeastBreak)
+                _logger.LogWarning("realtime {SessionId}: the voice broke off within a word {Times} times in {Speech:F1}s, for {Seconds:F2}s in all and {Longest:F2}s at the longest: "
+                    + "the device did not write the reply and speak it in time", Id, reply.Breaks, reply.SpeechSeconds, reply.BreakSeconds, reply.LongestBreak);
             Emit(new RealtimeResponseDone(Told(reply, status) with { UserSpoke = userSpoke, Error = error, Usage = usage }));
             if (reply.Speech.Count > 0)
             {

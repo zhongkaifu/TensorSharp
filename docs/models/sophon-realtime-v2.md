@@ -118,6 +118,12 @@ rules are those of the project's own server unless this section says otherwise.
   are TensorSharp's own ([why](#the-end-of-a-turn)).
 - **Early replies.** The reply and the thought are begun 0.1 s into a pause and kept back until the turn is known to be
   over. If the user goes on within 2 s of its end, both are dropped and the two parts become one turn.
+- **A voice that does not break off.** On a Mac a token of the reply takes about as long to write and to speak as its
+  speech is heard: 61 and 24 ms on an M5 Pro, for 80 ms. So while the text is being written the voice has next to nothing
+  in hand. Once it has all the text of a passage it waits for nothing more and gets ahead of its listener, and there it
+  therefore speaks clause by clause. Where the next words have to wait, for a number that is not whole yet or until the
+  model has been asked something, the voice first says the words before them to their end: a short pause between two words
+  is heard as one, a break within a word is not. A device that keeps up, such as an A40, speaks longer passages.
 - **Talking over the model.** The reply stops as soon as the user is heard to speak, and the conversation keeps only the
   part they had heard. A short "mm-hm" does not count: the model recognises it, and the reply is taken up again.
 - **Functions.** In a session with functions the model answers or calls at once, without a thought. The project's server
@@ -181,8 +187,8 @@ A client that shows what the user said asks for it in the session:
 The model then writes down each spoken turn, in `conversation.item.input_audio_transcription.delta` and `.completed`. The
 first words come while the user still speaks: again and again the model writes down what was said so far, and the words
 that will stay are sent. The reply does not wait for the rest, which comes in its first seconds: once the voice is a little
-ahead of its listener, or pauses. Then the model writes down the whole turn once more, and `.completed` has the result. Show
-that in place of the deltas. In 23 of 146 recordings it put something right: 8 times only a mark or a capital letter, 8 times
+ahead of its listener, and 5 s after its first sound at the latest. Then the model writes down the whole turn once more,
+when the voice has the time, and `.completed` has the result. Show that in place of the deltas. In 23 of 146 recordings it put something right: 8 times only a mark or a capital letter, 8 times
 how a number is written, and 7 times a word.
 
 The words are in the language that was spoken. Measured with 115 clips that macOS voices spoke, without noise, on a Mac
@@ -190,7 +196,6 @@ The words are in the language that was spoken. Measured with 115 clips that macO
 were digits for words ("10" for "ten"), once the number itself was wrong ("1000" for "ten thousand"). A clip took about
 0.7 s. In 18 clips in eight other languages the errors were not counted, and real microphones and rooms with noise were not
 measured. Replies began as soon with transcripts as without, after about 0.6 s (median of the [short questions](#speed)).
-While the text is being written the voice of a Mac can stand still for 0.1 to 0.4 s.
 
 ## Voices from recordings
 

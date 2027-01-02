@@ -1019,7 +1019,8 @@ tool timeout (10 to 600 s in steps of 10, 120 by default); "Show reasoning by de
 (off); "Reasoning effort" (Model default; Low, Medium, High or Extra high: a new chat
 thinks at that level and a saved chat keeps its own — a model whose chat template reads the
 level renders it, Qwen 3.5 / Gemma 4 and the like stop reasoning at 1,024 tokens on Low and
-4,096 on Medium, and a level changes nothing on a model that does neither); "Speculative decoding" (on, applied to the running engine from the next
+4,096 on Medium, and a level changes nothing on a model that does neither; on Model default
+Sophon-Realtime v2 stops at 3,072 before each step, for somebody in a call may be waiting for it); "Speculative decoding" (on, applied to the running engine from the next
 reply — see "Speculative decoding" below); "Faster edits with small photos" (off: with it on, a
 MiniMax-H3-Image edit asks for a 512-pixel reference floor, so a reference photo smaller than 1024
 pixels keeps close to its own size; much faster, at some risk to the result — see

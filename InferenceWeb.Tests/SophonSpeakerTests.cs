@@ -320,6 +320,102 @@ public sealed class SophonSpeakerTests : IClassFixture<SophonSyntheticCompanion>
     public void AReplyFallsBehindItsListenerWhereAStepAndAFrameTakeLongerThanTheFrame(int step, int frame, bool falls)
         => Assert.Equal(falls, SophonSpeaker.FallsBehind(TimeSpan.FromMilliseconds(step), TimeSpan.FromMilliseconds(frame)));
 
+    /// <summary>One step that took long, as somebody else's prompt does, is no sign that the next one will.</summary>
+    [Theory]
+    [InlineData(0, 0, 0)]
+    [InlineData(0, 150, 150)]
+    [InlineData(20, 150, 20)]
+    [InlineData(150, 20, 20)]
+    [InlineData(150, 160, 150)]
+    [InlineData(150, 0, 0)]
+    public void TheNextStepIsLikelyToTakeTheLessOfTheLastTwo(int before, int last, int next)
+        => Assert.Equal(next, SophonSpeaker.NextStep(TimeSpan.FromMilliseconds(before), TimeSpan.FromMilliseconds(last)).TotalMilliseconds);
+
+    /// <summary>The language of a segment goes by the text before it as well, where that goes on in it. Where a few words do not tell, the conversation does.</summary>
+    [Theory]
+    [InlineData("OpenAI的", null, null, "en")]
+    [InlineData("你可以先学一门编程语言，OpenAI的", null, "zh", "zh")]
+    [InlineData("おすすめは京都です。一方、大阪", null, null, "ja")]
+    [InlineData("東京都内", null, null, "zh")]
+    [InlineData("東京都内", null, "zh", "zh")]
+    [InlineData("東京都内", null, "ja", "ja")]
+    [InlineData("東京都内", "ja", "zh", "ja")]
+    [InlineData("NBA的", null, null, "en")]
+    [InlineData("NBA的", null, "zh", "zh")]
+    [InlineData("NBA的", "zh", "en", "zh")]
+    [InlineData("NBA的", null, "en", "en")]
+    [InlineData("NBA는", null, "ko", "ko")]
+    [InlineData("「こんにちは」", null, "zh", "ja")]
+    [InlineData("你好", null, "en", "zh")]
+    [InlineData("你好，我是你的助手，很高兴认识你。", null, "ja", "zh")]
+    [InlineData("It is", null, "ja", "en")]
+    [InlineData("15", null, "ja", "ja")]
+    [InlineData("15", null, null, "zh")]
+    public void ASegmentIsSpokenInTheLanguageOfItsText(string text, string asked, string likely, string language)
+        => Assert.Equal(language, SophonSpeaker.LanguageOf(text, asked, likely));
+
+    /// <summary>What a voice waits for says whether its words are to be said to their end first: that of a large model does so at once where the writer waits, before a number with little left
+    /// to hear, and between any two words where the next would come too late. One that keeps up does it for nothing but what is not said.</summary>
+    [Theory]
+    [InlineData(true, true, 1.0, 0.09, "ForWriter")]
+    [InlineData(true, false, 0.2, 0.09, null)]
+    [InlineData(true, false, 0.12, 0.09, "ForNumber")]
+    [InlineData(true, false, 0.08, 0.09, "ForWords")]
+    [InlineData(true, false, 0.2, 0.3, "ForWords")]
+    [InlineData(false, true, 0.2, 0.3, null)]
+    [InlineData(false, true, 0.12, 0.3, "ForAside")]
+    public void AVoiceSaysItsWordsToTheirEndForWhatItWaitsFor(bool isBehind, bool writerWaits, double lead, double next, string what)
+        => Assert.Equal(what, SophonSpeaker.WaitsFor(isBehind, writerWaits, lead, next)?.ToString());
+
+    /// <summary>Beside a large model the next word may come too late, or not at all for a while: the voice does not stop within the last one it has. Beside a small one it waits for
+    /// the rest of the text.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AVoiceThatIsBehindDoesNotBreakOffWithinAWord(bool isBehind)
+    {
+        // (One word of it is left when the voice has read all that it may: it wants a token more than it says.)
+        const string Words = "You and I";
+        using Qwen3Model model = Load(BackendType.Cpu);
+        await Listen(Say(model, 2, frames: 4));
+        int tokens = model.Tokenizer.Encode(Words, addSpecial: false).Count;
+        using var over = new CancellationTokenSource();
+        var engine = new Thread(() =>
+        {
+            while (isBehind && !over.IsCancellationRequested)
+            {
+                GpuLockWaiters.StepDue(model.GpuComputeLock);
+                GpuLockWaiters.YieldToWaiters(model.GpuComputeLock, TimeSpan.FromSeconds(1));
+                lock (model.GpuComputeLock)
+                {
+                    GpuLockWaiters.StepBegun(model.GpuComputeLock);
+                    Thread.Sleep(150);
+                    GpuLockWaiters.StepEnded(model.GpuComputeLock);
+                }
+            }
+        });
+        engine.Start();
+        try
+        {
+            while (isBehind && GpuLockWaiters.LastStep(model.GpuComputeLock) == TimeSpan.Zero) await Task.Delay(5);
+            ISpokenText speech = Start(model, 1, frames: 400);
+            speech.Append(Words);
+            int first = await Still(speech);
+            _output.WriteLine($"{tokens} tokens: {first} frames before more text comes");
+            if (isBehind) Assert.True(first > tokens, $"{first} frames of {tokens} tokens");
+            else Assert.InRange(first, 1, tokens);
+            speech.Append(" of mine.");
+            speech.Complete();
+            await Listen(speech);
+            Assert.True(speech.Frames.Count > first);
+        }
+        finally
+        {
+            over.Cancel();
+            engine.Join();
+        }
+    }
+
     /// <summary>The less its listener has left to hear, the more; what begins is not known to be late yet.</summary>
     [Theory]
     [InlineData(0, false, 2)]

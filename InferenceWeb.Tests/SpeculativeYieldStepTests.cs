@@ -80,7 +80,7 @@ public partial class SpeculativeExecutionTests
         for (int i = 0; i < steps; i++)
         {
             var results = new List<SequenceStepResult>();
-            if (!(bool)step.Invoke(executor, new object[] { work, results })!)
+            if (!(bool)step.Invoke(executor, new object[] { work, results, false })!)
             {
                 // Declined with nothing consumed (a parked request whose drafter picks up after a gap): the step is the
                 // plain decode the unified forward runs, at plain decoding's cost.

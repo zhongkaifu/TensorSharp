@@ -3699,7 +3699,8 @@ namespace TensorSharp.Chat
             // guarded, and the frames for each update are yielded outside it.
             IAsyncEnumerator<ChatStreamUpdate> stream = _svc
                 .ChatStreamWithSkillsAsync(chatSession, messages, maxTokens, generationToken, samplingConfig,
-                    uiTools, uiThink, skillPlan, webUiLogger, thinkingTokenLimit: knowledge == null ? null : 512)
+                    uiTools, uiThink, skillPlan, webUiLogger, thinkingTokenLimit: knowledge != null ? 512
+                        : uiThink && reasoningEffort == null ? _options.ThinkingLimit : null)
                 .GetAsyncEnumerator(generationToken);
             // A pull still in flight when a consumer stops reading during a spoken turn's audio frames: the generation's
             // enumerator may only be disposed once it has completed.

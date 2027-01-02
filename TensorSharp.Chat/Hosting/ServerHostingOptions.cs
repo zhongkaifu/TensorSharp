@@ -256,6 +256,16 @@ namespace TensorSharp.Server.Hosting
                 SamplingDefaults = defaults;
         }
 
+        /// <summary>
+        /// How many tokens the model may think before each step of a chat that names no level of effort, or null for as many as
+        /// it likes. An app moves it with the model (<see cref="RepointThinkingLimit"/>); a server's operator has
+        /// <c>TS_THINKING_BUDGET</c>, which goes before it and holds whatever a chat names.
+        /// </summary>
+        public int? ThinkingLimit { get; private set; }
+
+        /// <summary>Move <see cref="ThinkingLimit"/> to that of the model an app has loaded; 0 for one without.</summary>
+        public void RepointThinkingLimit(int tokens) => ThinkingLimit = tokens > 0 ? tokens : null;
+
         /// <summary>The sampling a request to <paramref name="model"/> falls back to (<see cref="SamplingDefaults.ForModel"/>).</summary>
         public SamplingDefaults SamplingDefaultsFor(TensorSharp.Models.ModelBase model)
             => SamplingDefaults.ForModel(model?.Config?.RecommendedSampling);

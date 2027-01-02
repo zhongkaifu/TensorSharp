@@ -241,12 +241,13 @@
 
   const RATE = 24000; // of the live conversation's sound, both ways
   const ENOUGH = 0.12; // seconds of an answer that have come when it begins, or goes on after a gap: the next piece may take that long
+  const SOFT = 0.005; // seconds in which a voice that has nothing more to play for now falls silent, and begins again: cut off, it would click
 
   // The call's voice. It knows to the sample how much of each item was played: what the user did not hear was never said.
   const PLAY = `registerProcessor('ts-play', class extends AudioWorkletProcessor {
     constructor() {
       super();
-      this.items = []; this.got = 0; this.told = 0; this.loud = 0; this.count = 0; this.waits = true;
+      this.items = []; this.got = 0; this.told = 0; this.loud = 0; this.count = 0; this.waits = true; this.gain = 0;
       this.port.onmessage = ({ data }) => {
         if (data.clear) { this.clearing = data.clear; this.faded = 0; return; }
         this.got++;
@@ -267,7 +268,10 @@
           continue;
         }
         const piece = item.pieces[0], some = Math.min(sound.length - at, piece.length - item.at);
-        sound.set(piece.subarray(item.at, item.at + some), at);
+        for (let i = 0; i < some; i++) {
+          this.gain = Math.min(1, this.gain + 1 / (${SOFT} * sampleRate), last ? (item.held - i) / (${SOFT} * sampleRate) : 1);
+          sound[at + i] = piece[item.at + i] * this.gain;
+        }
         at += some; item.at += some; item.held -= some; item.played += some;
         if (item.at === piece.length) { item.pieces.shift(); item.at = 0; }
       }
@@ -276,7 +280,7 @@
         for (let i = 0; i < sound.length; i++) sound[i] *= Math.max(0, 1 - this.faded++ / fade);
         if (this.faded >= fade || !this.items.length) {
           this.port.postMessage({ cleared: this.clearing, items: this.items.map(item => ({ id: item.id, seconds: item.played / sampleRate })) });
-          this.items = []; this.clearing = 0; this.waits = true;
+          this.items = []; this.clearing = 0; this.waits = true; this.gain = 0;
         }
       }
       for (const v of sound) this.loud += v * v;
@@ -402,9 +406,13 @@
     let socket = null, listens = false, silent = false, clears = 0, cleared = 0;
     // In samples since the last clear(): what there was to play, what the app was given of it, and what was heard.
     let made = 0, sent = 0, played = 0, items = [], waiting = [], levels = [];
+    // When the loudspeaker has played what the app was given, by the clock. What the app says was heard comes later, by as much as the loudspeaker is behind: a voice that has run dry
+    // would go on with each piece as it comes, and break off after each.
+    let dry = 0;
     const give = () => {
-      const last = items[items.length - 1];
-      if (!listens || !waiting.length || played === sent && made - sent < ENOUGH * RATE && last && !last.whole) return;
+      const last = items[items.length - 1], at = now();
+      if (!listens || !waiting.length || at > dry - 0.01 && made - sent < ENOUGH * RATE && last && !last.whole) return;
+      dry = Math.max(dry, at) + (made - sent) / RATE;
       waiting.splice(0).forEach(samples => socket.send(toPcm(samples)));
       sent = made;
     };
@@ -431,7 +439,7 @@
       clear: () => new Promise(resolve => {
         const unheard = items, before = played, clear = ++clears;
         const tell = heard => resolve(unheard.map(({ id, from, to }) => ({ id, seconds: Math.max(0, Math.min(to, heard) - from) / RATE })));
-        items = []; waiting = []; levels = []; made = sent = played = 0;
+        items = []; waiting = []; levels = []; made = sent = played = dry = 0;
         settle();
         if (!listens) { cleared = clear; tell(before); return; }
         clearing.set(clear, tell); socket.send(JSON.stringify({ clear }));
@@ -465,7 +473,7 @@
         mine.onclose = () => {
           if (mine !== socket) return;
           const listened = listens;
-          listens = false; cleared = clears; made = sent = played = 0; items = []; waiting = [];
+          listens = false; cleared = clears; made = sent = played = dry = 0; items = []; waiting = [];
           settle();
           if (closed) return;
           if (listened) { if (ended) ended(problem); }

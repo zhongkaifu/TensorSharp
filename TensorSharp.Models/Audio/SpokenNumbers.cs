@@ -155,7 +155,8 @@ namespace TensorSharp.Models.Audio
             ReadOnlySpan<char> word = rest[at..];
             if (!char.IsLetter(word[0])) return false;
             if (!IsLatin(word[0])) return word.Length < 2;
-            if (word[0] is ('x' or 'X') && word[1..].Trim(" (" + Heads).IsEmpty) return true;
+            // (... and the letters before its dollars: 2x US$20.)
+            if (word[0] is ('x' or 'X') && word[1..].Trim(" (" + Heads) is { Length: <= 2 } country && !country.ContainsAnyExceptInRange('A', 'Z')) return true;
             foreach (char c in word)
                 if (!IsLatin(c) && c is not ('.' or '/' or '%' or '\'' or '’' or '$')) return false;
             return true;

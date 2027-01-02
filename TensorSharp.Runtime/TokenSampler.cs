@@ -760,20 +760,20 @@ namespace TensorSharp.Runtime
             // Adding 1.5 * 2^52 rounds to a whole number and leaves it, here with the exponent's bias, in the low bits.
             var whole = new Vector<double>(6755399441055744.0 + 1023);
             x = Vector.Max(x, new Vector<double>(-700.0));
-            Vector<double> bits = Vector.MultiplyAddEstimate(x, new Vector<double>(1.4426950408889634), whole), n = bits - whole;
-            Vector<double> r = Vector.MultiplyAddEstimate(n, new Vector<double>(-0.693145751953125), x);          // ln 2, its upper bits
-            r = Vector.MultiplyAddEstimate(n, new Vector<double>(-1.42860682030941723212e-6), r);                // and the rest
-            Vector<double> p = Vector.MultiplyAddEstimate(r, new Vector<double>(1.0 / 39916800), new Vector<double>(1.0 / 3628800));
-            p = Vector.MultiplyAddEstimate(p, r, new Vector<double>(1.0 / 362880));
-            p = Vector.MultiplyAddEstimate(p, r, new Vector<double>(1.0 / 40320));
-            p = Vector.MultiplyAddEstimate(p, r, new Vector<double>(1.0 / 5040));
-            p = Vector.MultiplyAddEstimate(p, r, new Vector<double>(1.0 / 720));
-            p = Vector.MultiplyAddEstimate(p, r, new Vector<double>(1.0 / 120));
-            p = Vector.MultiplyAddEstimate(p, r, new Vector<double>(1.0 / 24));
-            p = Vector.MultiplyAddEstimate(p, r, new Vector<double>(1.0 / 6));
-            p = Vector.MultiplyAddEstimate(p, r, new Vector<double>(0.5));
-            p = Vector.MultiplyAddEstimate(p, r, Vector<double>.One);
-            p = Vector.MultiplyAddEstimate(p, r, Vector<double>.One);
+            Vector<double> bits = Fused.MultiplyAdd(x, new Vector<double>(1.4426950408889634), whole), n = bits - whole;
+            Vector<double> r = Fused.MultiplyAdd(n, new Vector<double>(-0.693145751953125), x);          // ln 2, its upper bits
+            r = Fused.MultiplyAdd(n, new Vector<double>(-1.42860682030941723212e-6), r);                // and the rest
+            Vector<double> p = Fused.MultiplyAdd(r, new Vector<double>(1.0 / 39916800), new Vector<double>(1.0 / 3628800));
+            p = Fused.MultiplyAdd(p, r, new Vector<double>(1.0 / 362880));
+            p = Fused.MultiplyAdd(p, r, new Vector<double>(1.0 / 40320));
+            p = Fused.MultiplyAdd(p, r, new Vector<double>(1.0 / 5040));
+            p = Fused.MultiplyAdd(p, r, new Vector<double>(1.0 / 720));
+            p = Fused.MultiplyAdd(p, r, new Vector<double>(1.0 / 120));
+            p = Fused.MultiplyAdd(p, r, new Vector<double>(1.0 / 24));
+            p = Fused.MultiplyAdd(p, r, new Vector<double>(1.0 / 6));
+            p = Fused.MultiplyAdd(p, r, new Vector<double>(0.5));
+            p = Fused.MultiplyAdd(p, r, Vector<double>.One);
+            p = Fused.MultiplyAdd(p, r, Vector<double>.One);
             return p * Vector.AsVectorDouble(Vector.ShiftLeft(Vector.AsVectorInt64(bits), 52));
         }
 
