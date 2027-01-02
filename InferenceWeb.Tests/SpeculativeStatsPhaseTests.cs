@@ -387,7 +387,7 @@ public partial class SpeculativeExecutionTests
         {
             var work = new List<ScheduledSequenceWork> { new(seq, 1, isNewAdmission: false, isPrefill: false) };
             var results = new List<SequenceStepResult>();
-            Assert.True((bool)step.Invoke(executor, new object[] { work, results })!);
+            Assert.True((bool)step.Invoke(executor, new object[] { work, results, false })!);
             Assert.Null(Assert.Single(results).Error);
         }
 
@@ -458,7 +458,7 @@ public partial class SpeculativeExecutionTests
         var step = typeof(BatchExecutor).GetMethod("TryBatchedSpeculativeDecode", BindingFlags.Instance | BindingFlags.NonPublic)!;
         var work = new List<ScheduledSequenceWork> { new(seq, 1, isNewAdmission: false, isPrefill: false) };
         var results = new List<SequenceStepResult>();
-        Assert.True((bool)step.Invoke(executor, new object[] { work, results })!);
+        Assert.True((bool)step.Invoke(executor, new object[] { work, results, false })!);
         Assert.Null(Assert.Single(results).Error);
 
         var verify = Assert.Single(verifies);
@@ -515,7 +515,7 @@ public partial class SpeculativeExecutionTests
         for (int i = 0; i < 2; i++)
         {
             var results = new List<SequenceStepResult>();
-            Assert.True((bool)step.Invoke(executor, new object[] { work, results })!);
+            Assert.True((bool)step.Invoke(executor, new object[] { work, results, false })!);
             Assert.All(results, result => Assert.Null(result.Error));
         }
         Assert.Equal(2, verifies.Count);
@@ -560,7 +560,7 @@ public partial class SpeculativeExecutionTests
         {
             var work = new List<ScheduledSequenceWork> { new(seq, 1, isNewAdmission: false, isPrefill: false) };
             var results = new List<SequenceStepResult>();
-            Assert.True((bool)step.Invoke(executor, new object[] { work, results })!);
+            Assert.True((bool)step.Invoke(executor, new object[] { work, results, false })!);
             Assert.Null(Assert.Single(results).Error);
         }
 
@@ -614,7 +614,7 @@ public partial class SpeculativeExecutionTests
         {
             var work = new List<ScheduledSequenceWork> { new(seq, 1, isNewAdmission: false, isPrefill: false) };
             var results = new List<SequenceStepResult>();
-            Assert.True((bool)step.Invoke(executor, new object[] { work, results })!);
+            Assert.True((bool)step.Invoke(executor, new object[] { work, results, false })!);
             Assert.Null(Assert.Single(results).Error);
         }
 
@@ -657,7 +657,7 @@ public partial class SpeculativeExecutionTests
         {
             var work = new List<ScheduledSequenceWork> { new(seq, 1, isNewAdmission: false, isPrefill: false) };
             var results = new List<SequenceStepResult>();
-            Assert.True((bool)step.Invoke(executor, new object[] { work, results })!);
+            Assert.True((bool)step.Invoke(executor, new object[] { work, results, false })!);
             Assert.Null(Assert.Single(results).Error);
         }
 
@@ -713,7 +713,7 @@ public partial class SpeculativeExecutionTests
         for (int i = 0; i < 2; i++)
         {
             var results = new List<SequenceStepResult>();
-            Assert.True((bool)step.Invoke(executor, new object[] { work, results })!);
+            Assert.True((bool)step.Invoke(executor, new object[] { work, results, false })!);
             Assert.Null(Assert.Single(results).Error);
         }
 
@@ -764,7 +764,7 @@ public partial class SpeculativeExecutionTests
                 new(b, 1, isNewAdmission: false, isPrefill: false),
             };
             var results = new List<SequenceStepResult>();
-            Assert.True((bool)step.Invoke(executor, new object[] { work, results })!);
+            Assert.True((bool)step.Invoke(executor, new object[] { work, results, false })!);
             Assert.All(results, r => Assert.Null(r.Error));
         }
 

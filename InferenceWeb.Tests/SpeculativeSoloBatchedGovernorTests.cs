@@ -57,7 +57,7 @@ public partial class SpeculativeExecutionTests
         var work = new List<ScheduledSequenceWork> { new(sampled, 1, false, false), new(other, 1, false, false) };
         var results = new List<SequenceStepResult>();
         var step = typeof(BatchExecutor).GetMethod("TryBatchedSpeculativeDecode", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        Assert.Equal(!decline, (bool)step.Invoke(executor, new object[] { work, results })!);
+        Assert.Equal(!decline, (bool)step.Invoke(executor, new object[] { work, results, false })!);
         if (!decline)
         {
             Assert.Equal(first, Assert.Single(sampled.OutputTokens));
@@ -120,7 +120,7 @@ public partial class SpeculativeExecutionTests
         for (int i = 0; i < steps; i++)
         {
             var results = new List<SequenceStepResult>();
-            Assert.True((bool)step.Invoke(executor, new object[] { work, results })!);
+            Assert.True((bool)step.Invoke(executor, new object[] { work, results, false })!);
             Assert.Equal(width, results.Count);
             Assert.All(results, result => Assert.Null(result.Error));
         }
@@ -164,7 +164,7 @@ public partial class SpeculativeExecutionTests
         {
             int before = seq.OutputTokens.Count, drafts = model.DraftStepCalls;
             var results = new List<SequenceStepResult>();
-            Assert.True((bool)step.Invoke(executor, new object[] { new List<ScheduledSequenceWork> { new(seq, 1, false, false) }, results })!);
+            Assert.True((bool)step.Invoke(executor, new object[] { new List<ScheduledSequenceWork> { new(seq, 1, false, false) }, results, false })!);
             Assert.All(results, r => Assert.Null(r.Error));
             if (before < urgent) Assert.Equal((1, drafts), (seq.OutputTokens.Count - before, model.DraftStepCalls));
         }
@@ -218,7 +218,7 @@ public partial class SpeculativeExecutionTests
             int[] before = work.ConvertAll(w => w.Sequence.OutputTokens.Count).ToArray();
             handed.Clear();
             var results = new List<SequenceStepResult>();
-            Assert.Equal(!decline, (bool)step.Invoke(executor, new object[] { work, results })!);
+            Assert.Equal(!decline, (bool)step.Invoke(executor, new object[] { work, results, false })!);
             Assert.Equal(width, handed.Count);
             for (int lane = 0; lane < width; lane++)
             {
@@ -275,7 +275,7 @@ public partial class SpeculativeExecutionTests
         {
             int before = model.DraftStepCalls;
             var results = new List<SequenceStepResult>();
-            Assert.True((bool)step.Invoke(executor, new object[] { new List<ScheduledSequenceWork> { new(seq, 1, false, false) }, results })!);
+            Assert.True((bool)step.Invoke(executor, new object[] { new List<ScheduledSequenceWork> { new(seq, 1, false, false) }, results, false })!);
             Assert.All(results, r => Assert.Null(r.Error));
             draftedAt.Add(model.DraftStepCalls > before);
         }

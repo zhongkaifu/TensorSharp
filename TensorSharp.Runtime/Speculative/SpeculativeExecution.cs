@@ -522,9 +522,13 @@ namespace TensorSharp.Runtime.Speculative
         /// <summary>A step of several requests ran with this request's drafter parked by their governor.</summary>
         internal void NoteBatchParkedStep() => Stats.ParkedSteps++;
 
+        /// <summary>Whether this request's drafter loses nothing by plain decode steps it did not see: it reads tokens alone, and
+        /// <see cref="CatchUp"/> hands it those. (A learned head needs the trunk's row of the last one: a step that only takes it.)</summary>
+        internal bool ReadsTokensAlone => !NeedsHidden;
+
         /// <summary>Whether this request's drafter picks up after plain decode steps it did not see (so a park can run
         /// them): a lookup, or a per-token head without state of its own.</summary>
-        private bool CanParkOnPlainDecode
+        internal bool CanParkOnPlainDecode
             => CanSeedCommitted && (!NeedsHidden || (_speculator.DraftsPerToken && _speculator.CanArmAfterPrefixReuse));
 
         /// <summary>

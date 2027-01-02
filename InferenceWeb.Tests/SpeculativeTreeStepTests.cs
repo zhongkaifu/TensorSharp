@@ -274,7 +274,7 @@ public partial class SpeculativeExecutionTests
         for (int i = 0; i < steps; i++)
         {
             var results = new List<SequenceStepResult>();
-            Assert.True((bool)step.Invoke(executor, new object[] { work, results })!, $"step {i} was declined");
+            Assert.True((bool)step.Invoke(executor, new object[] { work, results, false })!, $"step {i} was declined");
             Assert.All(results, result => Assert.Null(result.Error));
             if (work.Exists(w => w.Sequence.OutputTokens.Count >= maxNew - 40)) break;
         }
@@ -442,7 +442,7 @@ public partial class SpeculativeExecutionTests
             model.Begin(seq.RequestId, Enumerable.Range(1, 6));
             var step = typeof(BatchExecutor).GetMethod("TryBatchedSpeculativeDecode", BindingFlags.Instance | BindingFlags.NonPublic)!;
             for (int i = 0; i < 60 && !seq.OutputTokens.Contains(token); i++)
-                Assert.True((bool)step.Invoke(executor, new object[] { new List<ScheduledSequenceWork> { new(seq, 1, false, false) }, new List<SequenceStepResult>() })!);
+                Assert.True((bool)step.Invoke(executor, new object[] { new List<ScheduledSequenceWork> { new(seq, 1, false, false) }, new List<SequenceStepResult>(), false })!);
             Assert.Empty(model.ProtocolViolations);
             return seq;
         }
