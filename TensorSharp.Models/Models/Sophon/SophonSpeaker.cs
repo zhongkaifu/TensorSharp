@@ -182,7 +182,7 @@ namespace TensorSharp.Models.Sophon
 
         // ================================================================ a reply
 
-        private enum Edit { Append, Retract, EndPassage, Complete }
+        private enum Edit { Append, Retract, EndPassage, Hold, Complete }
 
         private sealed class Reply : ISpokenText
         {
@@ -220,10 +220,36 @@ namespace TensorSharp.Models.Sophon
             private double _heardUntil;
 
             /// <summary>Its text comes more slowly than it is said.</summary>
-            public bool IsBehind;
+            public bool IsBehind { get; private set; }
 
-            /// <summary>With less than this left to hear, a voice whose text is held back says its words to their end (<see cref="SophonSpeechText.EndBeforeAside"/>).</summary>
-            private const double LastWordsSeconds = 0.15;
+            /// <summary>A step of the engine takes so many seconds, and a frame of the voice behind it.</summary>
+            private double _step, _frame;
+
+            /// <summary>When the step is over that is to bring more of the text.</summary>
+            private double _textAt;
+
+            /// <summary>The writer holds back what comes next.</summary>
+            private bool _textWaits;
+
+            /// <summary>The engine's last step took <paramref name="step"/>, and a frame behind it <paramref name="frame"/>.</summary>
+            public void TakesTurns(TimeSpan step, TimeSpan frame)
+            {
+                IsBehind = FallsBehind(step, frame);
+                (_step, _frame) = (step.TotalSeconds, frame.TotalSeconds);
+                _textAt = Now + _step;
+            }
+
+            /// <summary>So many seconds from now it has to be asked again what the voice waits for, should no text come. Null: not for that.</summary>
+            public double? LooksAgainIn
+            {
+                get
+                {
+                    if (Done || Cancelled || Slot == null || CanGoOn) return null;
+                    double now = Now, next = _heardUntil - LastWordsSeconds;
+                    if (IsBehind && (next <= now || _textAt < next)) next = _textAt;
+                    return next > now ? next - now : null;
+                }
+            }
 
             public Reply(SophonSpeaker speaker, Style style)
             {
@@ -252,6 +278,8 @@ namespace TensorSharp.Models.Sophon
             }
 
             public void EndPassage() => Write(Edit.EndPassage, null);
+
+            public void Hold() => Write(Edit.Hold, null);
 
             public void Complete() => Write(Edit.Complete, null);
 
@@ -304,10 +332,13 @@ namespace TensorSharp.Models.Sophon
 
             public void ReadEdits()
             {
+                if (_taken.Count > 0 || Now >= _textAt) _textAt = Now + _step;
                 foreach ((Edit kind, string text) in _taken)
                 {
+                    _textWaits = kind == Edit.Hold;
                     switch (kind)
                     {
+                        case Edit.Hold: break;
                         case Edit.Append: Text.Append(text); break;
                         case Edit.Retract: Text.Retract(text); break;
                         case Edit.EndPassage: Text.EndPassage(); break;
@@ -315,8 +346,10 @@ namespace TensorSharp.Models.Sophon
                     }
                 }
                 _taken.Clear();
+                Text.EndsSoonFrom = IsBehind && InHand < CodecSlackSeconds ? Frame + 1 : int.MaxValue;
                 Text.Update();
-                if (Slot != null && !CanGoOn && Lead < LastWordsSeconds) Text.EndBeforeAside();
+                if (HasSpoken && Slot != null && !CanGoOn && WaitsFor(IsBehind, _textWaits, _heardUntil - Now, _textAt + _frame - Now) is { } what)
+                    Text.EndBeforeWait(what, Frame);
                 bool waits = !CanGoOn;
                 lock (_speaker._gate) _isWaiting = waits && _edits.Count == 0;
             }
@@ -332,6 +365,9 @@ namespace TensorSharp.Models.Sophon
 
             /// <summary>How much of the speech somebody who hears it as it comes has still to hear.</summary>
             public double Lead => Math.Max(0, _heardUntil - Now);
+
+            /// <summary>... with that of the frames whose text is here.</summary>
+            private double InHand => Lead + Math.Max(0, Text.Tokens.Count - Frame - 2) * (SophonCodecDecoder.SamplesPerFrame / (double)SophonCodecDecoder.SampleRate);
 
             private static double Now => Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
 
@@ -483,8 +519,11 @@ namespace TensorSharp.Models.Sophon
                 List<Reply> round = Choose(active, engineSteps, out bool held);
                 if (round.Count == 0)
                 {
+                    int wait = held ? HeldMs : Timeout.Infinite;
+                    foreach (Reply r in active)
+                        if (r.LooksAgainIn is double seconds && (int)Math.Ceiling(seconds * 1000) is var ms && (wait == Timeout.Infinite || ms < wait)) wait = ms;
                     lock (_gate)
-                        if (!_changed && !_disposed) Monitor.Wait(_gate, held ? HeldMs : Timeout.Infinite);
+                        if (!_changed && !_disposed) Monitor.Wait(_gate, wait);
                     continue;
                 }
                 try { _computeGate?.Invoke()?.Wait(_stop.Token); }
@@ -531,7 +570,7 @@ namespace TensorSharp.Models.Sophon
             {
                 Round(round);
                 TimeSpan now = Stopwatch.GetElapsedTime(began);
-                foreach (Reply r in round) r.IsBehind = FallsBehind(longest, now - before);
+                foreach (Reply r in round) r.TakesTurns(longest, now - before);
                 double lead = LeadWorthATurn(2 * now - before, longest);
                 if (lead == 0) return;
                 before = now;
@@ -545,6 +584,20 @@ namespace TensorSharp.Models.Sophon
         /// <summary>A turn that one more round ends at <paramref name="end"/> goes on for the replies with less than this left to hear, beside an
         /// engine whose last step took <paramref name="step"/>.</summary>
         internal static double LeadWorthATurn(TimeSpan end, TimeSpan step) => end <= step ? UrgentSeconds : end <= MostSteps * step ? LeastLeadSeconds : 0;
+
+        /// <summary>With less than this left to hear, a voice that waits for what is not text, or for a number, says its words to their end.</summary>
+        private const double LastWordsSeconds = 0.15;
+
+        /// <summary>What a voice waits for that it says its words to their end before (<see cref="SophonSpeechText.EndBeforeWait"/>), or null. Beside a large model that is a number,
+        /// whose words are known some steps later, and whatever its writer waits for; and any word, where that can no longer come in time. Between two words a wait is heard as a
+        /// pause, within one as a break.</summary>
+        /// <param name="lead">So many seconds are left to hear.</param>
+        /// <param name="next">So many it takes until there can be more: what is left of the step that writes it, and its frame.</param>
+        internal static SophonSpeechText.Wait? WaitsFor(bool isBehind, bool writerWaits, double lead, double next)
+            => isBehind && writerWaits ? SophonSpeechText.Wait.ForWriter
+            : isBehind && lead < next ? SophonSpeechText.Wait.ForWords
+            : lead >= LastWordsSeconds ? null
+            : isBehind ? SophonSpeechText.Wait.ForNumber : SophonSpeechText.Wait.ForAside;
 
         /// <summary>A reply whose text is being written gets a frame after each step of the engine: whether the two take longer than the frame is heard.</summary>
         internal static bool FallsBehind(TimeSpan step, TimeSpan frame)

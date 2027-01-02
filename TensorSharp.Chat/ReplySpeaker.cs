@@ -236,6 +236,13 @@ namespace TensorSharp.Server
             }
         }
 
+        /// <summary>What comes next waits until something is known (<see cref="ISpokenText.Hold"/>).</summary>
+        public void Hold()
+        {
+            lock (_gate)
+                if (!_closed) _speech?.Hold();
+        }
+
         /// <summary>No more text: the rest is spoken, then <see cref="Completion"/> ends.</summary>
         public void Complete()
         {

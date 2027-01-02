@@ -16,13 +16,16 @@ namespace TensorSharp.Models.Sophon
     /// <param name="Seek">From here on it ends at the next of <paramref name="Ends"/>, or of <paramref name="SpacedEnds"/> with a space
     /// after it ("3.5" is no sentence end): seconds of speech, estimated, or characters.</param>
     /// <param name="Force">From here on at any clause end near, or where it is.</param>
-    internal sealed record SophonSegments(double Seek, double Force, bool InCharacters, string Ends, string SpacedEnds)
+    /// <param name="Soon">Where it is to end soon (<see cref="SophonSpeechText.EndsSoonFrom"/>): with a clause, once it has this many seconds of speech, estimated.</param>
+    internal sealed record SophonSegments(double Seek, double Force, bool InCharacters, string Ends, string SpacedEnds, double Soon)
     {
-        /// <summary>A talker whose speech degrades after about a minute.</summary>
-        public static readonly SophonSegments Flash = new(25, 40, false, "。！？!?；;…\n", ".");
+        /// <summary>A talker whose speech degrades after about a minute. (How it speaks in shorter ones was not measured.)</summary>
+        public static readonly SophonSegments Flash = new(25, 40, false, "。！？!?；;…\n", ".", double.PositiveInfinity);
 
-        /// <summary>One that skips the end of a text much longer than this, or cuts it.</summary>
-        public static readonly SophonSegments V2 = new(150, 300, true, "，。！？!?；;…\n", ",.");
+        /// <summary>One that skips the end of a text much longer than this, or cuts it. Clause by clause it speaks as well as in one piece: in half an hour of each, 5,620
+        /// words, the 27B heard 0.7% and 0.4% otherwise than written, and 0.3% of both apart from a made-up name and from how it writes numbers. They took as long. A segment
+        /// that ends between two words adds a pause of 0.2 s there.</summary>
+        public static readonly SophonSegments V2 = new(150, 300, true, "，。！？!?；;…\n", ",.", 1.2);
     }
 
     /// <summary>
@@ -31,7 +34,8 @@ namespace TensorSharp.Models.Sophon
     /// (<see cref="SophonSegments"/>), so a long text is cut, and a passage (<see cref="EndPassage"/>: nothing follows for a while) ends one too.
     /// <para>
     /// The rules are the project's (its thinker-to-talker step and segmenter). They look at the text only, never at how much of
-    /// it has been spoken, so a reply is spoken the same however fast its text comes: but for <see cref="EndBeforeAside"/>, where it would stand still.
+    /// it has been spoken, so a reply is spoken the same however fast its text comes: but for <see cref="EndBeforeWait"/> and <see cref="EndsSoonFrom"/>, where it would
+    /// stand still.
     /// </para>
     /// Not thread safe: the speaker's worker owns it.
     /// </summary>
@@ -41,6 +45,12 @@ namespace TensorSharp.Models.Sophon
 
         /// <summary>A segment has no more tokens than this (a text of marks alone takes no time by the estimate).</summary>
         private const int MostTokens = 600;
+
+        /// <summary>Marks that close what is before them: the talker does not begin with one where a segment ended before it.</summary>
+        private const string Closing = "，。、！？；：…”’）」』】》,.!?;:)]}";
+
+        /// <summary>A word of more letters is not cut short by its point.</summary>
+        private const int LongestAbbreviation = 4;
 
         /// <summary>An aside in brackets longer than this is text.</summary>
         private const int LongestTag = 40;
@@ -55,6 +65,7 @@ namespace TensorSharp.Models.Sophon
         private readonly List<Passage> _passages = new() { new Passage() };
         private readonly List<int> _tokens = new();
         private bool _complete, _changed;
+        private int _soon = int.MaxValue;
 
         private sealed class Passage
         {
@@ -82,6 +93,21 @@ namespace TensorSharp.Models.Sophon
 
         /// <summary><see cref="Tokens"/> is the whole segment.</summary>
         public bool SegmentEnded { get; private set; }
+
+        /// <summary>
+        /// The segment is to end with the first clause that ends at this token or after it, counted from 1 (<see cref="int.MaxValue"/>: as it does by itself). The talker reads a token a
+        /// frame but takes about three frames to say it: as long as the text is being written it can do no more than keep up. Once it has all of a segment it waits
+        /// for nothing, and gets ahead of its listener. Tokens before this one the talker has read; later ones it may have been given, and they go back.
+        /// </summary>
+        public int EndsSoonFrom
+        {
+            get => _soon;
+            set
+            {
+                _changed |= value != int.MaxValue && _soon == int.MaxValue;
+                _soon = value;
+            }
+        }
 
         /// <summary>The segment is the last one: the text is complete and nothing follows it.</summary>
         public bool Finished => SegmentEnded && _complete && _passages.Count == 0;
@@ -150,9 +176,10 @@ namespace TensorSharp.Models.Sophon
                 List<int> ids = TokensOf(passage, out string speakable);
                 if (passage.Ended && _tokens.Count == 0 && !HasSomethingToSay(speakable)) ids.Clear();
                 int stable = passage.Ended ? ids.Count : Math.Max(0, ids.Count - 1);
-                (int count, bool ended) = Segment(_segments, ids, stable, passage.Ended, Piece);
+                (int count, bool ended) = Segment(_segments, ids, stable, passage.Ended, Piece, _soon);
                 for (int i = _tokens.Count; i < count; i++) _tokens.Add(ids[i]);
                 if (!ended) return;
+                if (count < _tokens.Count) _tokens.RemoveRange(count, _tokens.Count - count);
                 passage.Spoken += _decode(ids.GetRange(0, Math.Min(count, ids.Count))).Length;
                 if (passage.Ended && count >= ids.Count) _passages.RemoveAt(0);
                 if (_tokens.Count > 0)
@@ -165,26 +192,58 @@ namespace TensorSharp.Models.Sophon
         }
 
         /// <summary>
-        /// The talker has nothing left to say: where that is because an aside, code or a table is being written, which it does not say, the words before that are a
-        /// segment, spoken to their end. Else the voice would break off within the last of them ("apples ($1.20 each) and pears").
+        /// The talker has nothing left to say, and what comes next takes a while: the words before that are a segment, spoken to their end. Else the voice would break off within the
+        /// last of them ("apples ($1.20 each) and pears"). That is so where an aside, code or a table is being written, which it does not say.
         /// </summary>
-        public void EndBeforeAside()
+        /// <param name="wait">What else it may be that is waited for.</param>
+        /// <param name="read">So many tokens the talker has read: they stay.</param>
+        public void EndBeforeWait(Wait wait = Wait.ForAside, int read = 0)
         {
             if (SegmentEnded || _tokens.Count == 0 || _passages.Count != 1 || _passages[0].Ended) return;
             Passage passage = _passages[0];
             string text = passage.Text.ToString();
-            if (Speakable(text + "a", final: false).Length > Speakable(text, final: false).Length || HoldsNumber(text)) return;
+            bool isSaid = Speakable(text + "a", final: false).Length > Speakable(text, final: false).Length, isNumber = HoldsNumber(text, out bool isOwnWord);
+            if (isNumber ? wait < Wait.ForNumber || !isOwnWord : isSaid && wait < Wait.ForWords) return;
             List<int> ids = TokensOf(passage, out _);
-            while (ids.Count > _tokens.Count && string.IsNullOrWhiteSpace(Piece(ids[^1]))) ids.RemoveAt(ids.Count - 1);
-            for (int i = _tokens.Count; i < ids.Count; i++) _tokens.Add(ids[i]);
-            passage.Spoken += _decode(ids).Length;
+            int count = isSaid && !isNumber && wait == Wait.ForWords ? WholeWords(ids, read) : ids.Count;
+            // (The space behind the last word says that it is whole, and nothing else.)
+            while (count > Math.Max(1, read) && string.IsNullOrWhiteSpace(Piece(ids[count - 1]))) count--;
+            if (count == 0) return;
+            if (count < _tokens.Count) _tokens.RemoveRange(count, _tokens.Count - count);
+            for (int i = _tokens.Count; i < count; i++) _tokens.Add(ids[i]);
+            passage.Spoken += _decode(ids.GetRange(0, count)).Length;
             SegmentEnded = true;
+        }
+
+        /// <summary>What a voice waits for that has said all it has.</summary>
+        public enum Wait
+        {
+            /// <summary>What is not said.</summary>
+            ForAside,
+
+            /// <summary>... or a number, whose words are known once it is whole ("So the answer is ... three hundred ninety-one.").</summary>
+            ForNumber,
+
+            /// <summary>... or words, of which the last one that is here may not be whole.</summary>
+            ForWords,
+
+            /// <summary>... or anything: the writer holds it back, behind a whole word.</summary>
+            ForWriter,
+        }
+
+        /// <summary>As many of <paramref name="ids"/> as are whole words, and no fewer than <paramref name="read"/>; 0 where there is no such place.</summary>
+        private int WholeWords(List<int> ids, int read)
+        {
+            int count = ids.Count;
+            while (count >= Math.Max(1, read) && WordPieces.GoOn(Piece(ids[count - 1]), count < ids.Count ? Piece(ids[count]) : "")) count--;
+            return count >= Math.Max(1, read) ? count : 0;
         }
 
         /// <summary>Go on to the segment after the one that ended.</summary>
         public void NextSegment()
         {
             _tokens.Clear();
+            _soon = int.MaxValue;
             SegmentEnded = false;
             _changed = true;
             Update();
@@ -196,7 +255,7 @@ namespace TensorSharp.Models.Sophon
             speakable = passage.Speakable ?? Words(passage.Text.ToString(), passage.Ended);
             if (passage.Ended) passage.Speakable = speakable;
             int from = Math.Min(passage.Spoken, speakable.Length);
-            while (from < speakable.Length && char.IsWhiteSpace(speakable[from])) from++;
+            while (from < speakable.Length && (char.IsWhiteSpace(speakable[from]) || Closing.Contains(speakable[from]))) from++;
             // The characters a segment starts after are spoken for: its tokens' text is counted from here.
             if (_tokens.Count == 0) passage.Spoken = from;
             speakable = speakable[from..];
@@ -218,9 +277,13 @@ namespace TensorSharp.Models.Sophon
         private string Words(string text, bool final) => BpeTokenizer.NormalizeNfc(_numbers.Read(Speakable(text, final), final));
 
         /// <summary>The text ends with a number that waits for what follows it.</summary>
-        private bool HoldsNumber(string text)
+        private bool HoldsNumber(string text) => HoldsNumber(text, out _);
+
+        /// <param name="isOwnWord">It is no part of the word before it, as in "GPT-4" and 第3.</param>
+        private bool HoldsNumber(string text, out bool isOwnWord)
         {
-            _numbers.Read(Speakable(text, final: false), final: false, out bool holds);
+            string before = _numbers.Read(Speakable(text, final: false), final: false, out bool holds);
+            isOwnWord = before.Length == 0 || before[^1] is var last && last != '第' && (char.IsWhiteSpace(last) || !char.IsAscii(last) || ",.:;!?".Contains(last));
             return holds;
         }
 
@@ -239,7 +302,8 @@ namespace TensorSharp.Models.Sophon
         /// <paramref name="final"/>) are known to be the segment's, and whether it ends there. A segment whose end depends on
         /// tokens that are not here yet hands out none past the first place it could end at.
         /// </summary>
-        internal static (int Count, bool Ended) Segment(SophonSegments segments, IReadOnlyList<int> ids, int stable, bool final, Func<int, string> piece)
+        /// <param name="soon">From this token on, counted from 1, it ends with its first clause (<see cref="SophonSegments.Soon"/>).</param>
+        internal static (int Count, bool Ended) Segment(SophonSegments segments, IReadOnlyList<int> ids, int stable, bool final, Func<int, string> piece, int soon = int.MaxValue)
         {
             var clock = new Clock();
             int characters = 0;
@@ -250,6 +314,8 @@ namespace TensorSharp.Models.Sophon
                 double seconds = clock.Add(text), length = segments.InCharacters ? characters : seconds;
                 bool last = j + 1 >= stable;
                 if (j + 1 >= MostTokens && !(last && final)) return (j + 1, true);
+                // (A token is settled once another follows it.)
+                if (j + 1 >= soon && !final && seconds >= segments.Soon && j + 1 < ids.Count && EndsClause(ids, j, piece)) return (j + 1, true);
                 if (length < segments.Seek) continue;
                 if (last && final) break;
                 if (EndsIn(text, segments.Ends)) return (j + 1, true);
@@ -262,6 +328,24 @@ namespace TensorSharp.Models.Sophon
                 return (j + 1, reach == j + ForceReach || final);
             }
             return (stable, final);
+        }
+
+        /// <summary>A clause ends with token <paramref name="at"/>, and what follows is spoken as well behind a pause: nothing ends in the middle of a number, or of "Dr. Lee".</summary>
+        private static bool EndsClause(IReadOnlyList<int> ids, int at, Func<int, string> piece)
+        {
+            string text = piece(ids[at]), next = piece(ids[at + 1]);
+            if (EndsIn(text, "，。！？!?；;：…\n")) return true;
+            if (!EndsIn(text, ",:.") || next.Length == 0 || !char.IsWhiteSpace(next[0])) return false;
+            if (text.TrimEnd(' ')[^1] != '.') return true;
+            int letters = 0;
+            for (int i = at; i >= 0; i--)
+            {
+                string word = i == at ? text.TrimEnd(' ', '.') : piece(ids[i]);
+                int start = word.LastIndexOf(' ') + 1;
+                letters += word.Length - start;
+                if (start > 0) break;
+            }
+            return letters > LongestAbbreviation;
         }
 
         private static bool EndsIn(string piece, string marks)

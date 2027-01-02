@@ -148,6 +148,50 @@ public sealed class SophonSpeechTextTests
         Assert.All(whole.SkipLast(1), s => Assert.InRange(s.Length, 150, 175));
     }
 
+    /// <summary>A voice with little in hand ends its segment with the next clause, for with all of a segment's text it waits for no more: one of a few letters goes with the
+    /// next, and nothing ends within a number or behind "Dr.". How the text comes does not matter.</summary>
+    [Theory]
+    [InlineData("好的，北京的历史很长，有300万人住在那里，都城。就这样。", "好的，北京的历史很长，", "有三百万人住在那里，", "都城。就这样。")]
+    [InlineData("配料如下：三个鸡蛋，还有一杯牛奶和糖。好的。", "配料如下：三个鸡蛋，", "还有一杯牛奶和糖。", "好的。")]
+    [InlineData("Well, I think Dr. Lee said so. It costs 1,000 now, or 3.5 then. Is that all?", "Well, I think Dr. Lee said so. It costs one thousand now,", "or three point five then. Is that all?")]
+    [InlineData("There are three things: one, two and three. Fine.", "There are three things:", "one, two and three.", "Fine.")]
+    public void AVoiceWithLittleInHandIsCutAtItsClauses(string text, params string[] cut)
+    {
+        Assert.Equal(cut, Segments(text, segments: SophonSegments.V2, soon: true));
+        Assert.Equal(cut, Segments(text, () => 1, SophonSegments.V2, soon: true));
+        Assert.Single(Segments(text, () => 1, SophonSegments.V2));
+    }
+
+    /// <summary>... with one that the talker has not read into: what it was given of later ones goes back. A voice that has enough again goes on in the segment it is in.</summary>
+    [Fact]
+    public void WhatTheTalkerHasReadStaysInItsSegment()
+    {
+        var speech = new SophonSpeechText(Encode, Decode, SophonSegments.V2);
+        speech.Append("今天的天气真是太好了，我们去公园吧，好不好？那");
+        speech.Update();
+        Assert.False(speech.SegmentEnded);
+        int first = Encode("今天的天气真是太好了，").Count;
+        Assert.True(speech.Tokens.Count > first);
+        speech.EndsSoonFrom = first + 1;
+        speech.Update();
+        Assert.Equal("今天的天气真是太好了，我们去公园吧，", Decode(speech.Tokens.ToList()));
+        Assert.True(speech.SegmentEnded);
+
+        speech.NextSegment();
+        speech.Append("就走，现在就走，一起走。");
+        speech.Update();
+        Assert.Equal("好不好？那就走，现在就走，一起走", Decode(speech.Tokens.ToList()));
+        Assert.False(speech.SegmentEnded);
+        speech.EndsSoonFrom = 1;
+        speech.EndsSoonFrom = int.MaxValue;
+        speech.Update();
+        Assert.False(speech.SegmentEnded);
+        speech.Complete();
+        speech.Update();
+        Assert.Equal("好不好？那就走，现在就走，一起走。", Decode(speech.Tokens.ToList()));
+        Assert.True(speech.SegmentEnded);
+    }
+
     /// <summary>Marks that lead nowhere cost no more than other text: a long one is cleaned in one pass.</summary>
     [Fact]
     public void ALongTextFullOfMarksIsSpoken()
@@ -215,7 +259,7 @@ public sealed class SophonSpeechTextTests
         speech.Append("一共是15");
         speech.Update();
         Assert.Equal("一共", Decode(speech.Tokens.ToList()));
-        speech.EndBeforeAside();
+        speech.EndBeforeWait();
         Assert.False(speech.SegmentEnded);
         speech.Append(",6");
         speech.Append("96元。");
@@ -245,12 +289,12 @@ public sealed class SophonSpeechTextTests
     public void WordsAreSaidToTheirEndBeforeAnAside(string first, string second, string before, string after)
     {
         var speech = new SophonSpeechText(Encode, Decode);
-        speech.EndBeforeAside();
+        speech.EndBeforeWait();
         Assert.False(speech.SegmentEnded);
         speech.Append(first);
         speech.Update();
         Assert.False(speech.SegmentEnded);
-        speech.EndBeforeAside();
+        speech.EndBeforeWait();
         Assert.True(speech.SegmentEnded);
         Assert.Equal(before, Decode(speech.Tokens.ToList()));
 
@@ -263,7 +307,68 @@ public sealed class SophonSpeechTextTests
         Assert.True(speech.Finished);
     }
 
-    /// <summary>... which text that is only slow does not do.</summary>
+    /// <summary>A voice that is behind does not catch up with a number that is being written, either. What the number is a part of waits with it.</summary>
+    [Theory]
+    [InlineData("So the answer is 3", "91.", "So the answer is", "three hundred ninety-one.")]
+    [InlineData("一共是15", "个。", "一共是", "十五个。")]
+    [InlineData("Seats: 12", " of them.", "Seats:", "twelve of them.")]
+    [InlineData("It runs on GPT-4", " now.", null, "It runs on GPT-four now.")]
+    [InlineData("这是第3", "次。", null, "这是第三次。")]
+    public void WordsAreSaidToTheirEndBeforeANumber(string first, string second, string before, string after)
+    {
+        var speech = new SophonSpeechText(Encode, Decode);
+        speech.Append(first);
+        speech.Update();
+        speech.EndBeforeWait(SophonSpeechText.Wait.ForAside);
+        Assert.False(speech.SegmentEnded);
+        speech.EndBeforeWait(SophonSpeechText.Wait.ForNumber);
+        Assert.Equal(before != null, speech.SegmentEnded);
+        if (before != null)
+        {
+            Assert.Equal(before, Decode(speech.Tokens.ToList()));
+            speech.NextSegment();
+        }
+        speech.Append(second);
+        speech.Complete();
+        speech.Update();
+        Assert.Equal(after, Decode(speech.Tokens.ToList()));
+        Assert.True(speech.Finished);
+    }
+
+    /// <summary>... nor with a word that comes too late: it ends behind a whole one, unless it has read into the last. Where the writer holds the next one back, the last is whole.</summary>
+    [Theory]
+    [InlineData("I will look", 0, "I will", "look at it.")]
+    [InlineData("I will look ", 11, "I will look", "at it.")]
+    [InlineData("I will look", 7, "I will ", "look at it.")]
+    [InlineData("I will look", 8, null, null)]
+    [InlineData("Look", 0, null, null)]
+    [InlineData("I will look,", 3, "I will look,", "at it.")]
+    [InlineData("It's Tom's", 0, "It's", "Tom's at it.")]
+    [InlineData("我来看", 2, "我来看", "at it.")]
+    [InlineData("좋은 날", 0, "좋은", "날 at it.")]
+    public void SlowWordsAreSaidToTheirEnd(string text, int read, string before, string after)
+    {
+        foreach (SophonSpeechText.Wait wait in new[] { SophonSpeechText.Wait.ForWords, SophonSpeechText.Wait.ForWriter })
+        {
+            var speech = new SophonSpeechText(Encode, Decode);
+            speech.Append(text);
+            speech.Update();
+            speech.EndBeforeWait(SophonSpeechText.Wait.ForNumber, read);
+            Assert.False(speech.SegmentEnded);
+            speech.EndBeforeWait(wait, read);
+            bool held = wait == SophonSpeechText.Wait.ForWriter;
+            Assert.Equal(held || before != null, speech.SegmentEnded);
+            if (!speech.SegmentEnded) continue;
+            Assert.Equal(held ? text.TrimEnd() : before, Decode(speech.Tokens.ToList()));
+            speech.Append(" at it.");
+            speech.Complete();
+            speech.NextSegment();
+            Assert.Equal(held ? "at it." : after, Decode(speech.Tokens.ToList()));
+            Assert.True(speech.Finished);
+        }
+    }
+
+    /// <summary>... which a voice that keeps up does not do for text that is only slow.</summary>
     [Theory]
     [InlineData("I will look")]
     [InlineData("**重点")]
@@ -275,7 +380,7 @@ public sealed class SophonSpeechTextTests
         speech.Append(text);
         speech.Update();
         Assert.NotEmpty(speech.Tokens);
-        speech.EndBeforeAside();
+        speech.EndBeforeWait();
         Assert.False(speech.SegmentEnded);
     }
 
@@ -288,7 +393,7 @@ public sealed class SophonSpeechTextTests
             var speech = new SophonSpeechText(Encode, Decode);
             speech.Append("苹果很多（三个");
             speech.Update();
-            speech.EndBeforeAside();
+            speech.EndBeforeWait();
             speech.Append("）和梨。我查");
             speech.Retract("我查");
             if (begun) speech.NextSegment();
@@ -301,7 +406,7 @@ public sealed class SophonSpeechTextTests
             speech = new SophonSpeechText(Encode, Decode);
             speech.Append("苹果很多（三个");
             speech.Update();
-            speech.EndBeforeAside();
+            speech.EndBeforeWait();
             speech.Retract("很多（三个");
             if (begun) speech.NextSegment();
             speech.Append("也有梨。");
@@ -341,18 +446,22 @@ public sealed class SophonSpeechTextTests
 
     /// <summary>The segments a text is spoken in, given out whole, or in pieces of the lengths <paramref name="piece"/> says while
     /// the talker takes what is ready.</summary>
-    private static string[] Segments(string text, Func<int> piece = null, SophonSegments segments = null)
+    private static string[] Segments(string text, Func<int> piece = null, SophonSegments segments = null, bool soon = false)
     {
         var speech = new SophonSpeechText(Encode, Decode, segments);
         var cut = new List<string>();
         void Take()
         {
-            speech.Update();
-            while (speech.SegmentEnded && speech.Tokens.Count > 0)
+            for (Update(); speech.SegmentEnded && speech.Tokens.Count > 0; Update())
             {
                 cut.Add(Decode(speech.Tokens.ToList()));
                 speech.NextSegment();
             }
+        }
+        void Update()
+        {
+            if (soon) speech.EndsSoonFrom = 1;
+            speech.Update();
         }
         for (int at = 0; at < text.Length;)
         {

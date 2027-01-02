@@ -35,6 +35,10 @@ namespace TensorSharp.Models.Audio
         /// <summary>Nothing follows for a while (a tool call does): what is here is spoken to its end now.</summary>
         void EndPassage();
 
+        /// <summary>What comes next is held back until something is known, and goes on behind what is here: speech that would stand still before it says its words to their
+        /// end first.</summary>
+        void Hold() { }
+
         /// <summary>The text is complete.</summary>
         void Complete();
 

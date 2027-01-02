@@ -192,9 +192,10 @@ namespace TensorSharp.Server
         /// <param name="pause">Has what speaks the reply say its words to their end: called where those that follow wait.</param>
         /// <param name="judge">Finds out how sure its model is that what the user wants has to be worked out: asked where the reply goes on, or states a number, and does not show it. An
         /// answer that has not is given as it comes, however long it is. Null: each that gives cause to is thought about.</param>
+        /// <param name="hold">Has what speaks the reply know that the words wait for that.</param>
         internal static async IAsyncEnumerable<ChatStreamUpdate> UntilItThinksAsync(IAsyncEnumerable<ChatStreamUpdate> reply, SpokenThoughtPolicy policy,
             RealtimeReplyRequest request, Func<string, IAsyncEnumerable<ChatStreamUpdate>> thinking, [EnumeratorCancellation] CancellationToken cancellationToken,
-            Action pause = null, Func<CancellationToken, Task<double>> judge = null)
+            Action pause = null, Func<CancellationToken, Task<double>> judge = null, Action hold = null)
         {
             string think = policy.ThinkFunction.Name;
             var said = new StringBuilder();
@@ -253,7 +254,12 @@ namespace TensorSharp.Server
                         if (!called && judge != null && answer.IsUnclear)
                         {
                             // (The words that follow are being written meanwhile.)
-                            judged ??= judge(over.Token);
+                            if (judged == null)
+                            {
+                                // (Before the model is asked: that may take longer than the voice has left to say.)
+                                hold?.Invoke();
+                                judged = judge(over.Token);
+                            }
                             if (answer.NeedsThought || judged.IsCompleted)
                             {
                                 foreach (ChatStreamUpdate next in answer.Judge(await judged.ConfigureAwait(false)))

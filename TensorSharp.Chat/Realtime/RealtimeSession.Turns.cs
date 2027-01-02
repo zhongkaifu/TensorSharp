@@ -56,12 +56,9 @@ namespace TensorSharp.Server.Realtime
         /// <summary>... The little that is left of what was written down while they spoke, and a turn of no more seconds than that, with less.</summary>
         internal const double LittleAhead = 0.4, LittleToWrite = 4.0;
 
-        /// <summary>Where the voice pauses by itself, as it does between two clauses, nobody hears that it stands still for so much longer.</summary>
-        internal const double Pausing = 0.08, Unheard = 0.3;
-
-        /// <summary>The voice never gets that far ahead where the device is slow: so long after its first sound nothing is waited for any more, and after half of that a
-        /// pause is enough for all of the turn. Nor is anything once the voice has stood still for a while: the model thinks, or works. Where no words are written while the user
-        /// speaks, the client has none yet, and waits half as long.</summary>
+        /// <summary>The voice may never get that far ahead where the device is slow: so long after its first sound a client that lacks words gets them all the same, and after half
+        /// of that the little more is enough for all of the turn. Nor is anything waited for once the voice has stood still for a while: the model thinks, or works. Where no words are
+        /// written while the user speaks, the client has none yet, and waits half as long.</summary>
         internal static readonly TimeSpan WritesWithin = TimeSpan.FromSeconds(5), StandsStill = TimeSpan.FromSeconds(0.5);
         private TimeSpan Within => _model.WritesAlong ? WritesWithin : WritesWithin / 2;
 
@@ -854,18 +851,19 @@ namespace TensorSharp.Server.Realtime
         /// spoken, and then, where it has nothing else to do at the same time, all of them anew. (The model makes more of a whole sentence than of its
         /// beginning: <see cref="SpokenWords.Sure"/>.)</summary>
         /// <param name="enough">With so many seconds all of them are.</param>
-        private void TranscribeWaiting(double ahead = double.PositiveInfinity, double enough = WellAhead)
+        /// <param name="isLate">What the client lacks is not waited for any longer.</param>
+        private void TranscribeWaiting(double ahead = double.PositiveInfinity, double enough = WellAhead, bool isLate = false)
         {
             _toTranscribe.RemoveAll(next =>
             {
                 (Entry question, RealtimeTranscription options) = next;
                 Transcript said = question.Transcript;
-                if (!said.Ends && ahead >= LittleAhead && _model.WritesAlong && question.Seconds - (said.Last?.Share ?? 0) * said.Until / Rate <= LittleToWrite)
+                if (!said.Ends && (ahead >= LittleAhead || isLate) && _model.WritesAlong && question.Seconds - (said.Last?.Share ?? 0) * said.Until / Rate <= LittleToWrite)
                 {
                     said.Ends = true;
                     WriteOn(question.Item.Id, said, question.Sound, options);
                 }
-                if (ahead < enough && said is not { Ends: true, Last.IsWhole: true }) return false;
+                if (ahead < enough && said is not { Ends: true, Last.IsWhole: true } && (said.Ends || !isLate)) return false;
                 if (ahead < double.PositiveInfinity && said is { Ends: true, IsWriting: true, Last.IsWhole: false }) return false;
                 ForgetPart(said);
                 Transcribe(question, options);
@@ -875,22 +873,19 @@ namespace TensorSharp.Server.Realtime
 
         /// <summary>... beside a reply that is being spoken.</summary>
         private void TranscribeBeside(Response reply)
-        {
-            TimeSpan since = _time.GetElapsedTime(reply.FirstAudioAt.Value);
-            bool pauses = reply.QuietSamples >= Pausing * _model.SpeechRate;
-            TranscribeWaiting(reply.SpeechSeconds - since.TotalSeconds + (pauses ? Unheard : 0), since < Within / 2 ? WellAhead : LittleAhead);
-        }
+            => TranscribeWaiting(_time.GetElapsedTime(_time.GetTimestamp(), reply.PlayedAt).TotalSeconds,
+                _time.GetElapsedTime(reply.FirstAudioAt.Value) < Within / 2 ? WellAhead : LittleAhead);
 
-        /// <summary>... once its voice stands still, or at the latest (<see cref="Within"/>).</summary>
+        /// <summary>... once its voice stands still; and what the client lacks of them at the latest after a while (<see cref="Within"/>). Better ones can wait: the voice would break
+        /// off for them.</summary>
         private void TranscribeWithin(Response reply)
         {
-            long now = _time.GetTimestamp(), last = reply.FirstAudioAt.Value + Ticks(Within), silent = PlayedAt(reply) + Ticks(StandsStill);
-            if (now >= Math.Min(last, silent))
-            {
-                TranscribeWaiting();
-                return;
-            }
-            Task passed = Task.Delay(_time.GetElapsedTime(now, Math.Min(last, silent)), _time, _ending.Token);
+            long now = _time.GetTimestamp(), last = reply.FirstAudioAt.Value + Ticks(Within), silent = reply.PlayedAt + Ticks(StandsStill);
+            if (now >= silent) TranscribeWaiting();
+            else if (now >= last) TranscribeWaiting(0, isLate: true);
+            if (_toTranscribe.Count == 0) return;
+            long next = _toTranscribe.TrueForAll(waiting => waiting.Question.Transcript.Ends) ? silent : Math.Min(last, silent);
+            Task passed = Task.Delay(_time.GetElapsedTime(now, next), _time, _ending.Token);
             Start(async () =>
             {
                 await passed.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);

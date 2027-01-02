@@ -821,6 +821,27 @@ public sealed class LiveReplyTests : IDisposable
         }
     }
 
+    /// <summary>What speaks the reply learns that its words wait before the model is asked: that may take longer than there is left to hear.</summary>
+    [Fact]
+    public async Task TheVoiceLearnsThatTheWordsWaitBeforeTheModelIsAsked()
+    {
+        static async IAsyncEnumerable<ChatStreamUpdate> Told(params string[] pieces)
+        {
+            foreach (string piece in pieces) yield return ChatStreamUpdate.Parsed(piece, null, null);
+            await Task.CompletedTask;
+        }
+        var order = new List<string>();
+        Task<double> Judge(CancellationToken stop)
+        {
+            order.Add("asked");
+            return Task.FromResult(0.0);
+        }
+        await foreach (ChatStreamUpdate update in ChatGenerationPipeline.UntilItThinksAsync(Told("You", " have", " 5", " instruments", "."), SophonThoughts.Policy,
+            new RealtimeReplyRequest { History = Ask("Is it so?"), TurnSeconds = 3 }, said => Told(), CancellationToken.None, judge: Judge, hold: () => order.Add("waits")))
+            order.Add(update.Piece);
+        Assert.Equal("You| have|waits|asked| 5| instruments|.", string.Join('|', order));
+    }
+
     /// <summary>One that goes on after it has explained for long is asked about before it does.</summary>
     [Theory]
     [InlineData(true, " one does.")]

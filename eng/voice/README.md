@@ -40,7 +40,9 @@ A line for each call says how long after each of the user's clips the voice was 
 because speech came later than it was played, in all and at once. A voice that says nothing for more than 15 seconds in the middle of an
 answer fails the call (`--silence SECONDS`): one that thinks for long says so. So does one that takes more than twice as long as its words
 usually do: a voice that draws them out. Nothing else is judged of what the voice says but the `answer` that a step asks for: read the rest. `NAME.json` has everything with its time: what went over the call's connection, what the
-bar showed, what the agent was asked and answered and which tools it used, the chat's messages, and errors of the page. With `--sound`
+bar showed, what the agent was asked and answered and which tools it used, the chat's messages, and errors of the page. Each `all audio` in
+it lists where the voice stood still, as `[seconds into the answer, for how long, how loud the quieter side of it is]`: in `stands` for a
+player that plays each piece as it comes, in `dry` for the page's own, or TensorAgent's loudspeaker. With `--sound`
 `NAME.wav` is the call as the user hears it, themselves on the left and the voice on the right.
 
 TensorAgent's page wants its cookie: `eng/validation/TensorAgentHost` prints an entry URL with a token, which sets it (`--url`).

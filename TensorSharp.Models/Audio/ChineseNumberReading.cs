@@ -14,7 +14,7 @@ namespace TensorSharp.Models.Audio
     /// <summary>
     /// A TTS front end for Chinese: the Arabic numerals of a text written out as Mandarin reads them, so a speech model that
     /// reads Chinese characters well and digits poorly (LFM3-Omni reads "2024年10月1日" and "199元" as noise) says them.
-    /// Dates (2024-10-01, 2024年10月1日: the year digit by digit), clock times (3:30 -> 三点三十分), scores (3:1 -> 三比一), percentages
+    /// Dates (2024-10-01, 2024年10月1日: the year digit by digit; 5000年的历史: 五千年), clock times (3:30 -> 三点三十分), scores (3:1 -> 三比一), percentages
     /// (百分之五十), fractions (1/3 -> 三分之一), currency signs (¥ $ € £), decimals (三点一四), thousands separators, ranges
     /// (1-5 -> 一到五), "2" before a measure word (两个; 第2个 stays 第二个), plain integers (一万零五; codes, telephone numbers and runs of
     /// 10 digits or more digit by digit, unless their thousands are marked or they are round), degrees, a leading minus and the arithmetic signs (25 × 3 = 75 -> 二十五乘三等于七十五;
@@ -29,6 +29,8 @@ namespace TensorSharp.Models.Audio
 
         private static readonly Regex Date = new(@"(?<!\d)(\d{4})[ \t]*[-/.年][ \t]*(\d{1,2})[ \t]*[-/.月][ \t]*(\d{1,2})(?!\d)[ \t]*日?", RegexOptions.Compiled);
         private static readonly Regex Year = new(@"(?<!\d)(\d{4})(?=[ \t]*(?:[到至][ \t]*\d{4}[ \t]*)?年)", RegexOptions.Compiled);
+        // Years that are counted, not named: 5000年的历史, 已有2000年, 近1000年来. (经历了1900年, 还有2000年的奥运会, 到2300年 and 公元前2500年 are names, and what may be one is read as one.)
+        private static readonly Regex CountedYears = new(@"(?<!\d)(?:(?<!公元前?[ \t]*)(?:(?<!到[ \t]*)2[2-9]|[3-9]\d)00|(?<=(?:已有|拥有|具有|约有|有着|近|每|长达|整整|历时|过去的?|距今(?:大?约|已有?|有)?)[ \t]*)\d\d00)(?=[ \t]*(?:[到至][ \t]*\d{4}[ \t]*)?年(?![ \t]*\d))", RegexOptions.Compiled);
         private static readonly Regex Born = new(@"(?<!\d)([015-9][05])(?=后)", RegexOptions.Compiled);
         private static readonly Regex Telephone = new(@"(?<![\d-])(?:\+\d{1,3}(?:[- ]?\d{2,5}){2,5}|\d{3,4}-\d{7,8}|0\d{2,3} \d{7,8}|\d{3}[- ]\d{3,4}[- ]\d{4})(?![\d-])", RegexOptions.Compiled);
         // What names a thing: 订单号是1806, 验证码：384756 (5月1号1000人 does not).
@@ -63,6 +65,7 @@ namespace TensorSharp.Models.Audio
             string sum = t;
             t = Dash.Replace(t, m => SpokenNumbers.IsMinus(sum, m.Index, m.Index + m.Length, out _) ? "减" : "到");
             t = Below.Replace(t, "负");
+            t = CountedYears.Replace(t, m => Number(m.Value));
             t = Year.Replace(t, m => DigitByDigit(m.Groups[1].Value));
             t = Born.Replace(t, m => DigitByDigit(m.Value));
             t = Code.Replace(t, m => DigitByDigit(m.Value));

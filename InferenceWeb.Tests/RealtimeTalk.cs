@@ -461,13 +461,17 @@ internal sealed class RealtimeTalk : IAsyncDisposable
         while (!(await Read() is RealtimeError { Code: "fence" } fence && fence.Param == mark)) { }
     }
 
-    /// <summary>The model's answer has reached the session, which has logged <paramref name="words"/> of it.</summary>
-    public async Task Noted(string words)
+    /// <summary>The model's answer has reached the session, which has logged <paramref name="words"/> of it: what it logged.</summary>
+    public async Task<string> Noted(string words)
     {
         using var patience = new CancellationTokenSource(Patience);
-        await _notes.Until(words, patience.Token);
+        string line = await _notes.Until(words, patience.Token);
         await Settle();
+        return line;
     }
+
+    /// <summary>Everything that the session has logged so far.</summary>
+    public IReadOnlyCollection<string> Log => _notes.All;
 
     /// <summary>The next event of a kind after the last that was waited for: one that was told, or is told soon.</summary>
     public async Task<T> Next<T>(Func<T, bool> wanted = null) where T : RealtimeEvent
@@ -537,16 +541,22 @@ internal sealed class RealtimeTalk : IAsyncDisposable
     {
         private readonly Channel<string> _lines = Channel.CreateUnbounded<string>();
 
+        public ConcurrentQueue<string> All { get; } = new();
+
         public IDisposable BeginScope<TState>(TState state) where TState : notnull => null;
 
         public bool IsEnabled(LogLevel logLevel) => true;
 
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception exception, Func<TState, Exception, string> formatter)
-            => _lines.Writer.TryWrite(formatter(state, exception));
-
-        public async Task Until(string words, CancellationToken cancellationToken)
         {
-            while (!(await _lines.Reader.ReadAsync(cancellationToken)).Contains(words, StringComparison.Ordinal)) { }
+            All.Enqueue(formatter(state, exception));
+            _lines.Writer.TryWrite(formatter(state, exception));
+        }
+
+        public async Task<string> Until(string words, CancellationToken cancellationToken)
+        {
+            while (true)
+                if (await _lines.Reader.ReadAsync(cancellationToken) is var line && line.Contains(words, StringComparison.Ordinal)) return line;
         }
     }
 }

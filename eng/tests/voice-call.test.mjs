@@ -89,7 +89,7 @@ function phone({ app = false, listens = () => null, connects = () => true, sees 
   };
   class Socket {
     constructor(url) {
-      this.url = String(url); this.sent = []; this.readyState = 0;
+      this.url = String(url); this.sent = []; this.sounds = []; this.readyState = 0;
       const mine = this.url.includes('/v1/realtime') ? sockets : it.app.sockets, time = mine.push(this) - 1;
       setImmediate(() => {
         if (!(mine === sockets ? connects(time) : it.app.accepts(time))) { this.close(); return; }
@@ -97,7 +97,7 @@ function phone({ app = false, listens = () => null, connects = () => true, sees 
         this.onmessage({ data: JSON.stringify(mine === sockets ? { type: 'session.created' } : { listens: true }) });
       });
     }
-    send(data) { assert.equal(this.readyState, 1); if (typeof data === 'string') this.sent.push(JSON.parse(data)); }
+    send(data) { assert.equal(this.readyState, 1); if (typeof data === 'string') this.sent.push(JSON.parse(data)); else this.sounds.push(data); }
     close() { if (this.readyState === 3) return; this.readyState = 3; setImmediate(() => this.onclose()); }
   }
   class AudioContext {
@@ -168,6 +168,39 @@ test('a call plays and listens with code from data: addresses: with a blob: one 
   const codes = ui.worklets.map(address => decodeURIComponent(address.slice(data.length)));
   codes.forEach(code => new vm.Script(code));
   assert.deepEqual(codes.map(code => /registerProcessor\('([^']+)'/.exec(code)[1]), ['ts-play', 'ts-capture']);
+});
+
+test('a voice that runs dry falls silent softly and waits for a little more: else it is played as it came', async () => {
+  const ui = await phone().starts(), rate = 24000;
+  let Player = null;
+  vm.runInNewContext(decodeURIComponent(ui.worklets[0].slice('data:text/javascript,'.length)), {
+    sampleRate: rate, AudioWorkletProcessor: class { constructor() { this.port = { postMessage() {} }; } }, registerProcessor: (_, made) => { Player = made; },
+  });
+  const player = new Player(), heard = [];
+  const plays = seconds => { for (let i = 0; i < seconds * rate / 128; i++) { const sound = new Float32Array(128); player.process([], [[sound]]); heard.push(...sound); } };
+  const comes = (seconds, level = 0.5) => player.port.onmessage({ data: { id: 'answer', samples: new Float32Array(seconds * rate).fill(level) } });
+  const jumps = () => Math.max(...heard.map((v, i) => Math.abs(v - (heard[i - 1] || 0))));
+  comes(0.08);
+  plays(0.05);
+  assert.ok(heard.every(v => v === 0), 'one piece is not enough');
+  comes(0.08);
+  plays(0.1);
+  comes(0.08);
+  plays(0.3);
+  const first = heard.filter(v => v !== 0);
+  assert.equal(first.length, 0.24 * rate, 'nothing is left out');
+  assert.equal(first.filter(v => v !== 0.5).length, 2 * (0.005 * rate - 1), 'only its beginning and its end are softer');
+  assert.ok(jumps() < 0.01);
+  // It goes on once there is enough again, and what follows the end of one answer does so without a gap.
+  comes(0.08);
+  plays(0.1);
+  assert.equal(heard.filter(v => v !== 0).length, first.length);
+  comes(0.08);
+  player.port.onmessage({ data: { id: 'answer' } });
+  player.port.onmessage({ data: { id: 'next', samples: new Float32Array(0.2 * rate).fill(0.5) } });
+  plays(0.16);
+  assert.ok(jumps() < 0.01);
+  assert.equal(heard.at(-1), 0.5);
 });
 
 test('a turn that runs when the call begins is its agent: the voice knows of it, adds to it and tells what came of it', async () => {
@@ -537,6 +570,37 @@ test('a microphone that does not come back ends the call, and one that is refuse
   await never.starts();
   assert.equal(never.tracks.length, 1, 'who has just begun a call is told at once');
   assert.equal(never.ended, 'The microphone could not be used: nothing to hear with');
+});
+
+test('the app\'s loudspeaker gets a little more before it begins and after it has run dry: else it would break off after each piece that comes late', async () => {
+  const ui = await phone({ app: true }).starts(), [line] = ui.app.sockets;
+  // (80 ms. The app says what was heard, here 0.2 s later.)
+  const comes = (pieces = 1) => { for (let i = 0; i < pieces; i++) ui.hears('response.output_audio.delta', { item_id: 'answer', delta: btoa('\x10\x10'.repeat(1920)) }); };
+  const given = () => line.sounds.reduce((sum, sound) => sum + sound.byteLength / 2, 0) / 1920;
+  ui.hears('response.created', { response: { id: 'reply' } });
+  ui.hears('response.output_item.added', { response_id: 'reply', item: { id: 'answer', type: 'message', role: 'assistant' } });
+  comes();
+  assert.equal(given(), 0);
+  comes();
+  assert.equal(given(), 2);
+  await ui.clock.pass(0.1);
+  comes();
+  assert.equal(given(), 3, 'in time: at once');
+  await ui.clock.pass(0.16);
+  comes();
+  assert.equal(given(), 3, 'late: one piece would be over before the next');
+  await ui.clock.pass(0.085);
+  comes();
+  assert.equal(given(), 5);
+  await ui.clock.pass(0.085);
+  comes();
+  assert.equal(given(), 6);
+  // What is left of an answer goes out with its end.
+  await ui.clock.pass(1);
+  comes();
+  assert.equal(given(), 6);
+  ui.hears('response.output_audio.done', { item_id: 'answer' });
+  assert.equal(given(), 7);
 });
 
 test('the app\'s microphone comes back after the device has slept, unless the app says why not', async () => {

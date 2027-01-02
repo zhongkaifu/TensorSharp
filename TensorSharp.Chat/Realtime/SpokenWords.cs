@@ -6,7 +6,6 @@
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -126,7 +125,7 @@ namespace TensorSharp.Server.Realtime
                 if (!(times > 1 && likely >= SureTwice) && !(n < _tokens.Count - 1 && (likely >= Sure || times >= Often))) break;
                 n++;
             }
-            while (n > 0 && (!_tokens[n - 1].Text.Any(char.IsLetterOrDigit) || n < _tokens.Count && IsOneWord(_tokens[n - 1].Text, _tokens[n].Text))) n--;
+            while (n > 0 && (!_tokens[n - 1].Text.Any(char.IsLetterOrDigit) || n < _tokens.Count && WordPieces.GoOn(_tokens[n - 1].Text, _tokens[n].Text))) n--;
             return n;
         }
 
@@ -140,13 +139,6 @@ namespace TensorSharp.Server.Realtime
                 yield return again ? _before[i].Times + 1 : 1;
             }
         }
-
-        /// <summary>A word goes on from one token to the next (one without text is a part of a character). The writings that set no words apart come after all others in
-        /// Unicode, but for the Korean one.</summary>
-        private static bool IsOneWord(string token, string next) => IsWithin(token[^1]) && (next.Length == 0 || IsWithin(next[0]));
-
-        private static bool IsWithin(char c) => c is < '\u2e80' or >= '\uac00' and <= '\ud7a3'
-            && (char.IsLetterOrDigit(c) || c is '\'' or '\u2019' || char.GetUnicodeCategory(c) is UnicodeCategory.NonSpacingMark or UnicodeCategory.SpacingCombiningMark);
 
         private void Add(WrittenToken token)
         {
