@@ -6,6 +6,7 @@
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -27,6 +28,9 @@ namespace TensorSharp.Server.Realtime
         /// <summary>Its beginning as it will stay, if the clip is one of a turn that goes on.</summary>
         string Certain { get; }
 
+        /// <summary>... and how much of it that is, from 0 to 1.</summary>
+        double Share { get; }
+
         /// <summary>Nobody wants any more of it.</summary>
         void Stop();
     }
@@ -37,15 +41,20 @@ namespace TensorSharp.Server.Realtime
     /// </summary>
     internal sealed class SpokenWords : ISpokenWords
     {
-        /// <summary>A token stays that is so likely, or that two in a row have in common where it is so likely in the second. (Of 146 recorded questions that were written
-        /// down anew after every 0.6 s more of them, 4 turned out to have another word than was told, 5 a number that is written otherwise and 9 another mark. 87% of the words,
-        /// the median, were told before the end. With all that two in a row had in common, however likely, 12 had another word.)</summary>
+        /// <summary>A token stays that is so likely, or that two in a row have in common where it is so likely in the second, or that this many have, however likely: the model wavers
+        /// between two words that sound alike, or between a comma and none, and what follows would wait for it until the user has ended. (Of 146 recorded questions that
+        /// were written down anew after every 0.6 s more of them, 7 had another word in the end, 8 a number in another writing, and 8 another mark or capital. With all that two in a
+        /// row had in common, however likely, 12 had another word. Without the last rule it was 4, but of every fifth turn of 4 s or more the larger part had to wait.)</summary>
         internal const double Sure = 0.8, SureTwice = 0.6;
+        internal const int Often = 3;
 
         private readonly List<WrittenToken> _tokens = new();
-        private readonly WrittenToken[] _before = Array.Empty<WrittenToken>();
+
+        /// <summary>The tokens of the one before it, each with the number of those in a row that had it there, and all before it.</summary>
+        private readonly (int Token, int Times)[] _before = Array.Empty<(int, int)>();
+
         private readonly StringBuilder _text = new();
-        private readonly CancellationTokenSource _stop;
+        private readonly CancellationTokenSource _stop = new();
         private TaskCompletionSource _more = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         /// <param name="language">The language the model is told it is in, or null.</param>
@@ -55,7 +64,6 @@ namespace TensorSharp.Server.Realtime
             Func<IReadOnlyList<int>, CancellationToken, IAsyncEnumerable<WrittenToken>> write)
         {
             Language = language;
-            _stop = CancellationTokenSource.CreateLinkedTokenSource(ending);
             CancellationToken stopped = _stop.Token;
             if (earlier != null)
             {
@@ -66,15 +74,21 @@ namespace TensorSharp.Server.Realtime
                     int certain = earlier.Stays();
                     _tokens.AddRange(earlier._tokens.Take(certain));
                     // (One that was stopped before it came to anything else says no more than the one before it.)
-                    _before = !whole && certain == earlier._tokens.Count ? earlier._before : earlier._tokens.ToArray();
+                    _before = !whole && certain == earlier._tokens.Count ? earlier._before : earlier._tokens.Zip(earlier.Times(), (token, times) => (token.Token, times)).ToArray();
                 }
                 foreach (WrittenToken token in _tokens) _text.Append(token.Text);
             }
             int[] begins = _tokens.Select(token => token.Token).ToArray();
             IsWhole = begins.Length == 0;
+            // (A conversation has many of these.)
+            CancellationTokenRegistration ends = ending.Register(Stop);
             Words = Task.Run(async () =>
             {
-                await foreach (WrittenToken token in write(begins, stopped).ConfigureAwait(false)) Add(token);
+                try
+                {
+                    await foreach (WrittenToken token in write(begins, stopped).ConfigureAwait(false)) Add(token);
+                }
+                finally { ends.Unregister(); }
                 lock (_tokens) return _text.ToString().Trim();
             });
             // (Perhaps nobody asks for it.)
@@ -94,6 +108,11 @@ namespace TensorSharp.Server.Realtime
             get { lock (_tokens) return string.Concat(_tokens.Take(Stays()).Select(token => token.Text)); }
         }
 
+        public double Share
+        {
+            get { lock (_tokens) return _tokens.Count == 0 ? 0 : Stays() / (double)_tokens.Count; }
+        }
+
         public void Stop() => _stop.Cancel();
 
         /// <summary>How many of its tokens stay: as many from its beginning as the model is sure of. The last one may be half a word, and stays only where the one before it
@@ -101,20 +120,33 @@ namespace TensorSharp.Server.Realtime
         private int Stays()
         {
             int n = 0;
-            for (bool again = true; n < _tokens.Count; n++)
+            foreach (int times in Times())
             {
-                again &= n < _before.Length && _tokens[n].Token == _before[n].Token;
-                if (!(again && _tokens[n].Probability >= SureTwice) && !(n < _tokens.Count - 1 && _tokens[n].Probability >= Sure)) break;
+                double likely = _tokens[n].Probability;
+                if (!(times > 1 && likely >= SureTwice) && !(n < _tokens.Count - 1 && (likely >= Sure || times >= Often))) break;
+                n++;
             }
             while (n > 0 && (!_tokens[n - 1].Text.Any(char.IsLetterOrDigit) || n < _tokens.Count && IsOneWord(_tokens[n - 1].Text, _tokens[n].Text))) n--;
             return n;
         }
 
-        /// <summary>A word goes on from one token to the next. (The writings that set no words apart come after all others in Unicode.)</summary>
-        private static bool IsOneWord(string token, string next)
-            => next.Length > 0 && IsWithin(token[^1]) && IsWithin(next[0]);
+        /// <summary>For each of its tokens, how many in a row had it there, and all before it, this one counted.</summary>
+        private IEnumerable<int> Times()
+        {
+            bool again = true;
+            for (int i = 0; i < _tokens.Count; i++)
+            {
+                again &= i < _before.Length && _tokens[i].Token == _before[i].Token;
+                yield return again ? _before[i].Times + 1 : 1;
+            }
+        }
 
-        private static bool IsWithin(char c) => c < '\u2e80' && (char.IsLetterOrDigit(c) || c is '\'' or '\u2019');
+        /// <summary>A word goes on from one token to the next (one without text is a part of a character). The writings that set no words apart come after all others in
+        /// Unicode, but for the Korean one.</summary>
+        private static bool IsOneWord(string token, string next) => IsWithin(token[^1]) && (next.Length == 0 || IsWithin(next[0]));
+
+        private static bool IsWithin(char c) => c is < '\u2e80' or >= '\uac00' and <= '\ud7a3'
+            && (char.IsLetterOrDigit(c) || c is '\'' or '\u2019' || char.GetUnicodeCategory(c) is UnicodeCategory.NonSpacingMark or UnicodeCategory.SpacingCombiningMark);
 
         private void Add(WrittenToken token)
         {

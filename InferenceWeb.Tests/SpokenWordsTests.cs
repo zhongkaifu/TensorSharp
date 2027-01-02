@@ -102,12 +102,45 @@ public sealed class SpokenWordsTests
         Assert.Equal((2, "Write an email"), (await fourth.Known, fourth.Words.Certain));
     }
 
+    /// <summary>... but what follows does not wait until the user has ended: the third time it stays.</summary>
+    [Fact]
+    public async Task WhatStaysTheSameOftenIsCertain()
+    {
+        string[] said = { "~Well", "~,", "+ can", "+ you", "+ help", "+ me" };
+        Clip clip = null;
+        for (int times = 1; times <= SpokenWords.Often; times++)
+        {
+            clip = await new Clip(clip).Says(said);
+            Assert.Equal(times < SpokenWords.Often ? ("", 0.0) : ("Well, can you help me", 1.0), (clip.Words.Certain, clip.Words.Share));
+        }
+
+        // It is counted anew where it was another in between, or where another stood before it.
+        foreach (string between in new[] { "~Wall", "Will" })
+        {
+            clip = null;
+            foreach (string begins in new[] { "~Well", "~Well", between, "~Well", "~Well" })
+            {
+                clip = await new Clip(clip).Says(begins, "~ can", "+ you", "+ help");
+                Assert.Equal("", clip.Words.Certain);
+            }
+            Assert.Equal("Well can you help", (await new Clip(clip).Says("~Well", "~ can", "+ you", "+ help")).Words.Certain);
+        }
+
+        // The last one may be half a word however often it comes.
+        clip = null;
+        for (int times = 0; times < SpokenWords.Often + 1; times++) clip = await new Clip(clip).Says("~We");
+        Assert.Equal("", clip.Words.Certain);
+    }
+
     [Theory]
     [InlineData("I", "+I", "+ don", "'t")]
     [InlineData("It costs", "+It", "+ costs", "+ ", "+1", "+2", "5")]
     [InlineData("Milli says", "+Mil", "+li", "+ says", "+ Mil", "li")]
     [InlineData("从北京", "+从", "+北京", "+12", "3")]
     [InlineData("第12号", "+第", "+12", "+号", "线")]
+    [InlineData("I like", "+I", "+ like", "+ caf", "+")]
+    [InlineData("안녕하세요", "+안녕", "+하세요", "+ 오늘", "은")]
+    [InlineData("मुझे", "+मुझे", "+ ह", "ि")]
     public async Task AWordIsNotTakenApart(string certain, params string[] tokens) => Assert.Equal(certain, (await new Clip().Says(tokens)).Words.Certain);
 
     /// <summary>A clip that ends in the middle of a sentence has a full stop at its end all the same. And a character that takes two tokens is not taken apart.</summary>

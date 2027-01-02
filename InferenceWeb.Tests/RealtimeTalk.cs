@@ -248,6 +248,8 @@ internal sealed class ScriptedRealtimeModel : IRealtimeModel
 
         public string Certain { get; private set; } = "";
 
+        public double Share => Certain.Length == 0 ? 0 : Certain.Length / (double)Math.Max(Certain.Length, _text.Length);
+
         public async IAsyncEnumerable<string> ReadAsync([EnumeratorCancellation] CancellationToken cancellationToken)
         {
             await _written.Task.WaitAsync(cancellationToken);
@@ -259,6 +261,9 @@ internal sealed class ScriptedRealtimeModel : IRealtimeModel
             (Certain, _text) = (certain, text ?? certain);
             _written.SetResult();
         }
+
+        /// <summary>It has come to that so far.</summary>
+        public void Begin(string certain) => Certain = certain;
 
         public void Stop() => _written.TrySetCanceled();
     }

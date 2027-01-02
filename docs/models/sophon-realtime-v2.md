@@ -182,8 +182,8 @@ The model then writes down each spoken turn, in `conversation.item.input_audio_t
 first words come while the user still speaks: again and again the model writes down what was said so far, and the words
 that will stay are sent. The reply does not wait for the rest, which comes in its first seconds: once the voice is a little
 ahead of its listener, or pauses. Then the model writes down the whole turn once more, and `.completed` has the result. Show
-that in place of the deltas. In 18 of 146 recordings it put something right: 9 times only a mark or a capital letter, 5 times
-how a number is written, and 4 times a word.
+that in place of the deltas. In 23 of 146 recordings it put something right: 8 times only a mark or a capital letter, 8 times
+how a number is written, and 7 times a word.
 
 The words are in the language that was spoken. Measured with 115 clips that macOS voices spoke, without noise, on a Mac
 (`ggml_metal`, Q4_K_M): 0.5% of the Chinese characters were wrong and 3.0% of the English words, all of them numbers. Most

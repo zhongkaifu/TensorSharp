@@ -60,8 +60,10 @@ namespace TensorSharp.Server.Realtime
         internal const double Pausing = 0.08, Unheard = 0.3;
 
         /// <summary>The voice never gets that far ahead where the device is slow: so long after its first sound nothing is waited for any more, and after half of that a
-        /// pause is enough for all of the turn. Nor is anything once the voice has stood still for a while: the model thinks, or works.</summary>
+        /// pause is enough for all of the turn. Nor is anything once the voice has stood still for a while: the model thinks, or works. Where no words are written while the user
+        /// speaks, the client has none yet, and waits half as long.</summary>
         internal static readonly TimeSpan WritesWithin = TimeSpan.FromSeconds(5), StandsStill = TimeSpan.FromSeconds(0.5);
+        private TimeSpan Within => _model.WritesAlong ? WritesWithin : WritesWithin / 2;
 
         /// <summary>From the user's first sound to the moment it is known for speech, with the audio on its way to them.</summary>
         private const double Reaction = 0.25;
@@ -686,7 +688,7 @@ namespace TensorSharp.Server.Realtime
             Emit(new RealtimeItemAdded(previous, question.Item));
             Emit(new RealtimeItemDone(previous, question.Item));
             if (_options.Transcription is { } options) _toTranscribe.Add((question, options));
-            else ForgetPart(question.Transcript);
+            else Unwanted(question.Transcript);
         }
 
         private void Commit()
@@ -736,7 +738,7 @@ namespace TensorSharp.Server.Realtime
             _detector.EndTurn();
             if (_turn == null) return;
             StopAsking(_turn);
-            ForgetPart(_turn.Transcript);
+            Unwanted(_turn.Transcript);
             if (_turn.Merges is { } reply) SetAside(reply, false);
             _turn = null;
         }
@@ -823,6 +825,14 @@ namespace TensorSharp.Server.Realtime
             });
         }
 
+        /// <summary>The client is told no more of a turn's words.</summary>
+        private void Unwanted(Transcript said)
+        {
+            if (said == null) return;
+            said.IsTold = true;
+            ForgetPart(said);
+        }
+
         private void ForgetPart(Transcript said)
         {
             if (said?.Part is not { } part) return;
@@ -850,7 +860,7 @@ namespace TensorSharp.Server.Realtime
             {
                 (Entry question, RealtimeTranscription options) = next;
                 Transcript said = question.Transcript;
-                if (!said.Ends && ahead >= LittleAhead && _model.WritesAlong && (said.Last is { Certain.Length: > 0 } || question.Seconds <= LittleToWrite))
+                if (!said.Ends && ahead >= LittleAhead && _model.WritesAlong && question.Seconds - (said.Last?.Share ?? 0) * said.Until / Rate <= LittleToWrite)
                 {
                     said.Ends = true;
                     WriteOn(question.Item.Id, said, question.Sound, options);
@@ -868,13 +878,13 @@ namespace TensorSharp.Server.Realtime
         {
             TimeSpan since = _time.GetElapsedTime(reply.FirstAudioAt.Value);
             bool pauses = reply.QuietSamples >= Pausing * _model.SpeechRate;
-            TranscribeWaiting(reply.SpeechSeconds - since.TotalSeconds + (pauses ? Unheard : 0), since < WritesWithin / 2 ? WellAhead : LittleAhead);
+            TranscribeWaiting(reply.SpeechSeconds - since.TotalSeconds + (pauses ? Unheard : 0), since < Within / 2 ? WellAhead : LittleAhead);
         }
 
-        /// <summary>... once its voice stands still, or at the latest (<see cref="WritesWithin"/>).</summary>
+        /// <summary>... once its voice stands still, or at the latest (<see cref="Within"/>).</summary>
         private void TranscribeWithin(Response reply)
         {
-            long now = _time.GetTimestamp(), last = reply.FirstAudioAt.Value + Ticks(WritesWithin), silent = PlayedAt(reply) + Ticks(StandsStill);
+            long now = _time.GetTimestamp(), last = reply.FirstAudioAt.Value + Ticks(Within), silent = PlayedAt(reply) + Ticks(StandsStill);
             if (now >= Math.Min(last, silent))
             {
                 TranscribeWaiting();
@@ -919,6 +929,7 @@ namespace TensorSharp.Server.Realtime
                 {
                     Post(() =>
                     {
+                        said.IsTold = true;
                         if (ex is ModelUnloadedException) ModelGone(ex);
                         else Emit(new RealtimeTranscriptFailed(id, ex is NotSupportedException ? "transcription_not_supported" : "transcription_failed", ex.Message));
                     });
